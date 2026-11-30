@@ -1,5 +1,5 @@
 --[[
-UnrealQuest / UnrealQuest.lua
+UnrealQuest / unrealQuest.lua
 
 Bootstrap. Loads last.
 

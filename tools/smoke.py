@@ -2340,13 +2340,44 @@ check("Horde V2 reward plates keep the V2 icon-and-row silhouette",
       and horde_v2_left_edge.getpixel((64, 64))[3] == 0)
 
 
+def exact_case(relative):
+    """True when every component exists on disk with exactly this case.
+
+    The Android client resolves paths case-sensitively; Windows hides a
+    mismatch, so compare with the directory listings instead of os.path.exists.
+    """
+    current = ADDONS
+    for part in relative.replace("\\", "/").split("/"):
+        if part not in os.listdir(current):
+            return False
+        current = os.path.join(current, part)
+    return True
+
+
+check("folder, .toc and entry file are spelled unrealQuest",
+      exact_case("unrealQuest/unrealQuest.toc")
+      and exact_case("unrealQuest/unrealQuest.lua"))
+case_misses = [path for path in
+               toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc"))
+               if not exact_case(os.path.relpath(path, ADDONS))]
+check("every .toc entry matches the disk case", not case_misses, str(case_misses))
+case_misses, own_paths = [], 0
+for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
+    with open(path, encoding="utf-8-sig") as handle:
+        for own in re.findall(r"AddOns[\\]+(unrealquest)[\\]", handle.read(), re.I):
+            own_paths += 1
+            if own != "unrealQuest":
+                case_misses.append(os.path.basename(path))
+check("every own texture path is spelled unrealQuest",
+      own_paths > 0 and not case_misses, "%d paths, %s" % (own_paths, case_misses))
+
 print("loading UnrealQuest (bundled world data included)")
-for path in toc_files(os.path.join(ADDONS, "unrealQuest", "UnrealQuest.toc")):
+for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
     run_file(path)
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.0'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.1'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 

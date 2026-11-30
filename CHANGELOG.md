@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.1
+
+### Fixed
+
+- Mobile: no artwork was shown; uninstall the old version, then install this one.
+
 ## 0.7.0
 
 ### Added

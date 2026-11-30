@@ -18,7 +18,7 @@ in step, and neither addon depends on the other:
     every step where the integration could fail.
 
 Detection is a POLL, not a load-order assumption or an event:
-  * UnrealQuest.toc declares no dependency, and the client's TOC dependency
+  * unrealQuest.toc declares no dependency, and the client's TOC dependency
     fields have no record in the compatibility database at all -- so nothing
     establishes that unrealUI's files run before this one.
   * IsAddOnLoaded is DOCUMENTED_NOT_RUNTIME_VERIFIED here, and in any case it

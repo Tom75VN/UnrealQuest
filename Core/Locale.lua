@@ -24,7 +24,7 @@ back to the stored language, so a standalone install and an install where
 unrealUI failed behave identically.
 
 Detection is a POLL, not a load-order assumption and not an event -- the same
-three reasons Core/Settings.lua gives: UnrealQuest.toc declares no dependency
+three reasons Core/Settings.lua gives: unrealQuest.toc declares no dependency
 and the client's TOC dependency fields have no record in the compatibility
 database, IsAddOnLoaded is DOCUMENTED_NOT_RUNTIME_VERIFIED and answers "files
 loaded" rather than "the API exists", and ADDON_LOADED has no probed record

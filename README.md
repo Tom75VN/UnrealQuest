@@ -9,9 +9,9 @@
 > [!IMPORTANT]
 > ## Install
 >
-> 1. [Download the latest release](https://github.com/Tom75VN/UnrealQuest/releases/latest/download/UnrealQuest.zip).
+> 1. [Download the latest release](https://github.com/Tom75VN/UnrealQuest/releases/latest/download/unrealQuest.zip).
 > 2. Extract it into `Azeroth\Interface\AddOns\`.
-> 3. Check that `UnrealQuest.toc` sits directly inside the `unrealQuest` folder.
+> 3. Check that `unrealQuest.toc` sits directly inside the `unrealQuest` folder.
 > 4. Launch the game, or reload the interface.
 
 ![World map with quest areas, numbered quests and the tracker window](screenshots/world-map-areas-dots-tracker.jpg)
@@ -252,7 +252,7 @@ Everything is picked from the tracker's spyglass menu and shown on both maps.
 
 ## Version
 
-Current release: **0.7.0**
+Current release: **0.7.1**
 
 ## License
 
