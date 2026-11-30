@@ -579,6 +579,13 @@ end
 
 function QuestVendorPins:DrawWorldMap()
     local visible = 0
+    -- The world map's "Quest markers" layer (Map/WorldMapPins.lua) takes
+    -- these quest pins with it; the minimap keeps them.
+    local pins = UQ:GetModule("WorldMapPins")
+    if pins and pins.QuestMarkersShown and not pins:QuestMarkersShown() then
+        self.worldVisible = HidePoolFrom(self.worldPool, 1)
+        return
+    end
     local index = 1
     local total = table.getn(self.targets)
     while index <= total do
@@ -682,10 +689,16 @@ end
 
 function QuestVendorPins:Refresh()
     if not Enabled() then
-        self:HideAll()
+        -- Hidden once, then left alone until the layer is switched back on:
+        -- nothing draws a vendor pin outside this function.
+        if not self.idleHidden then
+            self:HideAll()
+            self.idleHidden = true
+        end
         self.dirty = true
         return
     end
+    self.idleHidden = nil
 
     local mapContext = MapContext()
     if not mapContext then

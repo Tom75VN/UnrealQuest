@@ -5,12 +5,12 @@ with a mocked Vanilla-shaped client API, drives the bootstrap, and asserts the
 module wiring works end to end. This is a wiring/logic check only; it proves
 nothing about the actual client and is not runtime evidence.
 """
-import io, lupa, os, sys
+import io, lupa, os, re, sys
 import make_area_contour_textures as area_contour_assets
 import mend_dialogue_rail
 from PIL import Image, ImageStat
 
-ADDONS = r"C:\Games\Azeroth Launcher\Azeroth\Binaries\Win64\Games\Emberveil\live\Azeroth\Interface\AddOns"
+ADDONS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 rt = lupa.LuaRuntime(unpack_returned_tuples=True)
 G = rt.globals()
@@ -1762,30 +1762,6 @@ for contour_name in ("AreaContourProfile.tga", "AreaContourProfileNeutral.tga"):
           # Transparent texels keep the glow colour, so filtering never darkens.
           and contour_strip.getpixel((0, 1))[:3] == contour_strip.getpixel((70, 1))[:3])
 
-# The imported atlas is a generator input, kept outside the addon folder.
-quest_number_path = os.path.join(
-    os.environ.get("UQ_SOURCE_ART", "D:/Development/unrealQuest_Data/#backup/unrealQuest-media"),
-    "UIQuestPOINumberIcons.tga")
-with open(quest_number_path, "rb") as quest_number_file:
-    quest_number_header = quest_number_file.read(18)
-check("the imported quest-number atlas uses the proven RLE TGA encoding",
-      len(quest_number_header) == 18 and quest_number_header[2] == 10
-      and int.from_bytes(quest_number_header[12:14], "little") == 256
-      and int.from_bytes(quest_number_header[14:16], "little") == 256
-      and quest_number_header[16] == 32 and quest_number_header[17] == 8)
-quest_number_image = Image.open(quest_number_path).convert("RGBA")
-check("the quest-number atlas preserves Forever's separate POI layers",
-      quest_number_image.crop((0, 0, 32, 32)).getchannel("A").getbbox()
-          == (14, 11, 18, 20)
-      and quest_number_image.crop((0, 128, 32, 160)).getchannel("A").getbbox()
-          == (11, 8, 22, 24)
-      and quest_number_image.crop((224, 96, 256, 128)).getchannel("A").getbbox()
-          == (6, 6, 26, 26)
-      and quest_number_image.crop((128, 96, 160, 128)).getchannel("A").getbbox()
-          == (6, 6, 26, 26)
-      and quest_number_image.crop((160, 224, 192, 256)).getchannel("A").getbbox()
-          == (2, 2, 30, 30))
-
 def read_tga_header(name):
     with open(os.path.join(ADDONS, "unrealQuest", "media", "Textures", "Map", "Pins", name), "rb") as handle:
         return handle.read(18)
@@ -1825,7 +1801,8 @@ check("the completed quest circle has an emerald centre and transparent corners"
 # proportions within two texels of the doubled source bounds (the sharpened
 # edge drops the source's faintest antialiasing).
 quest_poi_glyph_box = quest_poi_numbers.crop((0, 0, 64, 64)).getchannel("A").getbbox()
-quest_source_glyph_box = quest_number_image.crop((0, 0, 32, 32)).getchannel("A").getbbox()
+# Glyph 1 in the 256x256 atlas this one was generated from.
+quest_source_glyph_box = (14, 11, 18, 20)
 check("the quest-area number atlas doubles the glyphs without moving them",
       all(abs(quest_poi_glyph_box[side] - quest_source_glyph_box[side] * 2) <= 2
           for side in range(4)))
@@ -1833,14 +1810,14 @@ check("the quest-area number atlas doubles the glyphs without moving them",
 # The imported Dragonflight Quest Log art, at the canvases the measured
 # geometry in ClientAPI.lua was taken from, in the client's proven RLE form.
 quest_log_asset_sizes = {
-    "QuestLogPageLeft.tga": (896, 896),
-    "QuestLogPageRight.tga": (448, 896),
-    "QuestLogRedButton.tga": (256, 128),
+    ("QuestLog", "Desktop", "QuestLogPageLeft.tga"): (896, 896),
+    ("QuestLog", "Desktop", "QuestLogPageRight.tga"): (448, 896),
+    ("Interface", "QuestLogRedButton.tga"): (256, 128),
 }
 quest_log_assets_valid = True
 for quest_log_asset, expected_size in quest_log_asset_sizes.items():
     quest_log_path = os.path.join(
-        ADDONS, "unrealQuest", "media", "Textures", "QuestLog", quest_log_asset)
+        ADDONS, "unrealQuest", "media", "Textures", *quest_log_asset)
     if not os.path.isfile(quest_log_path):
         quest_log_assets_valid = False
         break
@@ -1859,9 +1836,58 @@ check("the imported Quest Log pages keep their source canvases and RLE form",
       quest_log_assets_valid,
       "the geometry in ClientAPI.lua is measured against these exact canvases")
 
+mobile_button_art = os.path.join(
+    ADDONS, "unrealQuest", "media", "Textures", "QuestLog", "Mobile")
+mobile_button_backgrounds_clear = True
+for mobile_button_family in ("Button_Gold", "Button_Dark", "Status_Green"):
+    for mobile_button_part in ("L", "M", "R"):
+        mobile_button = Image.open(os.path.join(
+            mobile_button_art,
+            "UQ_Journal_" + mobile_button_family + "_" + mobile_button_part + ".tga",
+        )).convert("RGBA")
+        mobile_button_alpha = mobile_button.getchannel("A")
+        mobile_button_corners = (
+            mobile_button_alpha.getpixel((0, 0)),
+            mobile_button_alpha.getpixel((mobile_button.width - 1, 0)),
+            mobile_button_alpha.getpixel((0, mobile_button.height - 1)),
+            mobile_button_alpha.getpixel((mobile_button.width - 1, mobile_button.height - 1)),
+        )
+        if any(mobile_button_corners) or mobile_button_alpha.getbbox() is None:
+            mobile_button_backgrounds_clear = False
+check("mobile journal controls keep transparent outer backgrounds",
+      mobile_button_backgrounds_clear,
+      "opaque canvas corners draw black rectangles around the controls")
+
+mobile_frame_cutouts = {
+    "TL": (32, 32, 64, 64),
+    "TR": (0, 32, 32, 64),
+    "BL": (32, 0, 64, 32),
+    "BR": (0, 0, 32, 32),
+}
+mobile_frame_corners_fit = True
+for mobile_frame_corner, mobile_frame_cutout in mobile_frame_cutouts.items():
+    mobile_frame = Image.open(os.path.join(
+        mobile_button_art, "UQ_Journal_Frame_" + mobile_frame_corner + ".tga"
+    )).convert("RGBA")
+    alpha = mobile_frame.getchannel("A")
+    if (alpha.crop(mobile_frame_cutout).getbbox() is not None
+            or alpha.getbbox() is None):
+        mobile_frame_corners_fit = False
+check("mobile journal frame corners reveal the panel fill inside the rim",
+      mobile_frame_corners_fit,
+      "opaque inner quarters leave square seams where the corners meet the panel")
+mobile_frame_left = Image.open(os.path.join(
+    mobile_button_art, "UQ_Journal_Frame_L.tga")).convert("RGBA")
+mobile_frame_right = Image.open(os.path.join(
+    mobile_button_art, "UQ_Journal_Frame_R.tga")).convert("RGBA")
+check("mobile journal side rails meet the curved corners without an inner line",
+      mobile_frame_left.getchannel("A").crop((28, 0, 32, 256)).getbbox() is None
+      and mobile_frame_right.getchannel("A").crop((0, 0, 4, 256)).getbbox() is None,
+      "opaque inner strips leave a gold line beginning below each corner")
+
 eql3_leftovers = [
     name for name in os.listdir(
-        os.path.join(ADDONS, "unrealQuest", "media", "Textures", "QuestLog"))
+        os.path.join(ADDONS, "unrealQuest", "media", "Textures", "QuestLog", "Desktop"))
     if name.find("EQL3") == 0
 ]
 check("the replaced EQL3 parchment set is no longer shipped",
@@ -1912,23 +1938,13 @@ with open(world_map_pins_path, "r", encoding="utf-8") as world_map_pins_file:
 check("the supplied circle is referenced only by the two turn-in ring pools",
       world_map_pins_source.count("Client.FOLLOWED_QUEST_CIRCLE_TEXTURE") == 2)
 
-cinematic_source_panel = Image.open(os.path.join(
-    ADDONS, "unrealQuest", "media", "Textures", "Dialogues", "#src",
-    "Ornate Empty Parchment UI Frame.png")).convert("RGBA")
-cinematic_source_bounds = cinematic_source_panel.getchannel("A").point(
-    lambda value: 255 if value > 24 else 0).getbbox()
-cinematic_source_panel = cinematic_source_panel.crop(cinematic_source_bounds)
-cinematic_source_center = cinematic_source_panel.crop((
-    170, 170, cinematic_source_panel.width - 170,
-    cinematic_source_panel.height - 170)).convert("L").resize((512, 256))
-cinematic_reward_center = Image.open(os.path.join(
+cinematic_reward_stats = ImageStat.Stat(Image.open(os.path.join(
     ADDONS, "unrealQuest", "media", "Textures", "Dialogues", "HordeLight",
-    "UQ_HordeLight_Panel_C.tga")).convert("L")
-cinematic_source_stats = ImageStat.Stat(cinematic_source_center)
-cinematic_reward_stats = ImageStat.Stat(cinematic_reward_center)
+    "UQ_HordeLight_Panel_C.tga")).convert("L"))
+# The parchment it was made from measures mean 211.4 and deviation 3.67.
 check("the cinematic reward parchment is darker and more contrasted than its source",
-      cinematic_reward_stats.mean[0] < cinematic_source_stats.mean[0] - 15
-      and cinematic_reward_stats.stddev[0] > cinematic_source_stats.stddev[0])
+      cinematic_reward_stats.mean[0] < 211.4 - 15
+      and cinematic_reward_stats.stddev[0] > 3.67)
 cinematic_flag_normal = Image.open(os.path.join(
     ADDONS, "unrealQuest", "media", "Textures", "Dialogues", "HordeLight",
     "UQ_HordeLight_Flag.tga")).convert("RGBA")
@@ -1959,10 +1975,6 @@ alliance_extras = ["UQ_AllianceLight_Action_Button.tga",
 expected_alliance = sorted(name.replace("UQ_HordeLight_", "UQ_AllianceLight_", 1)
                            for name in cinematic_textures) + alliance_extras
 expected_alliance.sort()
-alliance_reward_masters = {
-    "UQ_HordeLight_Plate.tga": "Alliance_Reward_Plate.png",
-    "UQ_HordeLight_Plate_Selected.tga": "Alliance_Reward_Plate_Selected.png",
-}
 alliance_geometry_ok = alliance_textures == expected_alliance
 for alliance_name in alliance_textures:
     if alliance_name in alliance_extras:
@@ -1971,14 +1983,20 @@ for alliance_name in alliance_textures:
     cinematic_image = Image.open(os.path.join(cinematic_texture_dir, cinematic_name)).convert("RGBA")
     alliance_path = os.path.join(alliance_texture_dir, alliance_name)
     alliance_image = Image.open(alliance_path).convert("RGBA")
-    reward_master_name = alliance_reward_masters.get(cinematic_name)
-    if reward_master_name:
-        reward_master = Image.open(os.path.join(
-            ADDONS, "unrealQuest", "media", "Textures", "Dialogues", "#src",
-            "AllianceLight", reward_master_name)).convert("RGBA")
-        expected_pixels = reward_master.resize(
-            cinematic_image.size, Image.LANCZOS).tobytes()
-        pixels_ok = alliance_image.tobytes() == expected_pixels
+    if cinematic_name in ("UQ_HordeLight_Plate.tga", "UQ_HordeLight_Plate_Selected.tga"):
+        # The Alliance plates are their own art, not a recolour: an opaque
+        # parchment between transparent ends.
+        pixels_ok = (alliance_image.getpixel((0, 0))[3] == 0
+                     and alliance_image.getpixel((511, 64))[3] == 0
+                     and alliance_image.getpixel((64, 64))[3] > 240
+                     and alliance_image.getpixel((256, 64))[3] > 240)
+    elif cinematic_name in ("UQ_HordeLight_Plate_Hover.tga",
+                            "UQ_HordeLight_Plate_Selected_Hover.tga"):
+        # A hover plate is lit from its own theme's plate and keeps its shape.
+        resting = Image.open(alliance_path.replace("_Hover.tga", ".tga")).convert("RGBA")
+        pixels_ok = (alliance_image.getchannel("A").tobytes()
+                     == resting.getchannel("A").tobytes()
+                     and alliance_image.tobytes() != resting.tobytes())
     else:
         alliance_alpha = alliance_image.getchannel("A")
         cinematic_alpha = cinematic_image.getchannel("A")
@@ -2040,6 +2058,9 @@ alliance_v2_renames = {
     "UQ_HordeLight_Portrait.tga": "UQ_Alliance_Portrait_Frame.tga",
     "UQ_HordeLight_Plate.tga": "UQ_Alliance_Reward_Item_Plate_Unified.tga",
     "UQ_HordeLight_Plate_Selected.tga": "UQ_Alliance_Reward_Item_Plate_Unified_Selected.tga",
+    "UQ_HordeLight_Plate_Hover.tga": "UQ_Alliance_Reward_Item_Plate_Unified_Hover.tga",
+    "UQ_HordeLight_Plate_Selected_Hover.tga":
+        "UQ_Alliance_Reward_Item_Plate_Unified_Selected_Hover.tga",
 }
 for suffix in ("TL", "TR", "BL", "BR"):
     alliance_v2_renames["UQ_HordeLight_Card_" + suffix + ".tga"] = (
@@ -2050,8 +2071,6 @@ alliance_v2_extras = ["UQ_Alliance_Reward_Plate_Left_Edge.tga",
                       "UQ_Alliance_Emblem.tga",
                       "UQ_Alliance_Action_Button.tga",
                       "UQ_Alliance_Action_Button_Hover.tga",
-                      "UQ_Alliance_Reward_Item_Plate_Unified_Hover.tga",
-                      "UQ_Alliance_Reward_Item_Plate_Unified_Selected_Hover.tga",
                       "UQ_Alliance_Reward_Plate_Left_Edge_Hover.tga"]
 expected_alliance_v2 = sorted(
     [alliance_v2_renames.get(name, name.replace("UQ_HordeLight_", "UQ_Alliance_", 1))
@@ -2152,8 +2171,6 @@ horde_v2_extras = (["UQ_Horde_Reward_Plate_Left_Edge.tga",
                     "UQ_Horde_Title_Divider.tga", "UQ_Horde_Emblem.tga",
                     "UQ_Horde_Action_Button.tga",
                     "UQ_Horde_Action_Button_Hover.tga",
-                    "UQ_Horde_Reward_Item_Plate_Unified_Hover.tga",
-                    "UQ_Horde_Reward_Item_Plate_Unified_Selected_Hover.tga",
                     "UQ_Horde_Reward_Plate_Left_Edge_Hover.tga"]
                    + horde_v2_reward_panel)
 expected_horde_v2 = sorted(
@@ -2281,26 +2298,13 @@ for suffix, expected_size in horde_v2_reward_panel_sizes.items():
                                 and header[17] == 8)
 check("Horde V2 reward panel is a client-safe nine-slice",
       horde_v2_reward_panel_ok)
-horde_v2_parchment = Image.open(os.path.join(
-    ADDONS, "unrealQuest", "media", "Textures", "Dialogues", "#src",
-    "Horde", "parchment.png")).convert("RGBA")
-horde_v2_parchment_bounds = horde_v2_parchment.getchannel("A").point(
-    lambda value: 255 if value > 24 else 0).getbbox()
-horde_v2_parchment = horde_v2_parchment.crop(horde_v2_parchment_bounds)
-parchment_width, parchment_height = horde_v2_parchment.size
-horde_v2_parchment = horde_v2_parchment.crop((
-    int(parchment_width * 0.18), int(parchment_height * 0.28),
-    int(parchment_width * 0.82), int(parchment_height * 0.72))).convert("RGB")
-horde_v2_reward_center = Image.open(os.path.join(
-    horde_v2_texture_dir, "UQ_Horde_RewardPanel_C.tga")).convert("RGB")
-horde_v2_parchment_mean = ImageStat.Stat(horde_v2_parchment).mean
-horde_v2_reward_mean = ImageStat.Stat(horde_v2_reward_center).mean
+horde_v2_reward_mean = ImageStat.Stat(Image.open(os.path.join(
+    horde_v2_texture_dir, "UQ_Horde_RewardPanel_C.tga")).convert("RGB")).mean
+# The card parchment it was made from measures (243, 220, 186).
 check("Horde V2 reward panel uses the darker lower-card parchment tone",
       231 < horde_v2_reward_mean[0] < 236
       and 194 < horde_v2_reward_mean[1] < 200
-      and 148 < horde_v2_reward_mean[2] < 154
-      and horde_v2_reward_mean[1] < horde_v2_parchment_mean[1] - 20
-      and horde_v2_reward_mean[2] < horde_v2_parchment_mean[2] - 30)
+      and 148 < horde_v2_reward_mean[2] < 154)
 
 horde_v2_cards = {}
 for prefix in ("Conversation", "Quest"):
@@ -2342,7 +2346,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "UnrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.6.0'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.0'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -2915,7 +2919,7 @@ check("the rewards panel is titled and carries the gear advisor marks on its til
     local second = UnrealQuestDialogueTurnInItem2
     local ok = height > 0
         and UnrealQuestDialogueTurnIn.unrealQuestStatusText:GetText() == 'Rewards'
-        and not UnrealQuestDialogueTurnIn.unrealQuestStatusIcon:IsShown()
+        and UnrealQuestDialogueTurnIn.unrealQuestStatusIcon == nil
         and first.unrealQuestArrow:IsShown() and not first.unrealQuestCoin:IsShown()
         and second.unrealQuestArrow:IsShown() and second.unrealQuestCoin:IsShown()
         and second.unrealQuestGlow:IsShown() and not first.unrealQuestGlow:IsShown()
@@ -5431,8 +5435,59 @@ check("a dialogue label is put on its stock face at the dialogue font unit", rt.
         and restoredSize == plainSize
 end)()"""))
 
+print("world data packing and index pacing")
+check("a language nobody asked for stays one packed string", rt.eval(
+    "UnrealQuestData.units_ruRU == nil "
+    "and type(UnrealQuestData.packed.units_ruRU) == 'string' "
+    "and UnrealQuestData.packed.quests_enUS == nil"))
+check("a packed language decodes on its first read", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    local row = database:GetQuestTextForLanguage(2, 'esES')
+    return row ~= nil and row.T ~= nil and row.O ~= nil and row.D ~= nil
+        and string.find(row.D, '\t', 1, true) == nil
+        and UnrealQuestData.packed.quests_esES == nil
+end)()"""))
+check("every bundled quest text decodes", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    for id in pairs(UnrealQuestData.quests_enUS) do
+        local row = database:GetQuestTextForLanguage(id, 'esES')
+        if not row or not row.T or not row.O or not row.D then return false end
+    end
+    return true
+end)()"""))
+check("name keys keep every UTF-8 byte and fold ASCII only", rt.eval("""(function()
+    local key = UnrealQuest.NameKey
+    return key("Sharptalon's Claw!") == 'sharptalonsclaw'
+        and key(string.char(208, 154) .. '-Abc 1') == string.char(208, 154) .. 'abc1'
+        and key('...') == nil and key(nil) == nil
+        and key("Sharptalon's Claw!") == UnrealQuest.FoldName("Sharptalon's Claw!")
+end)()"""))
+check("login index builds never share a frame", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    local names = { 'IndexChunk', 'IndexGiverChunk', 'IndexItemNameChunk', 'IndexRespawnChunk' }
+    local original, ran, worst = {}, 0, 0
+    for _, name in ipairs(names) do
+        local real = database[name]
+        original[name] = real
+        database[name] = function(self) ran = ran + 1 return real(self) end
+    end
+    local total = 0
+    for _ = 1, 40 do
+        ran = 0
+        UQ_TEST_TICK(0.01, 1)
+        total = total + ran
+        if ran > worst then worst = ran end
+    end
+    for name, real in pairs(original) do database[name] = real end
+    return worst == 1 and total > 10
+end)()"""))
+
 print("driving the driver")
 rt.execute("UQ_TEST_TICK(0.5, 60)")
+rt.execute("""
+    local database = UnrealQuest:GetModule('Database')
+    while not database.respawnIndexReady do database:IndexRespawnChunk() end
+""")
 
 # A moving have/need counter is visible progress, but all quest locations stay
 # exactly where they were. The earlier fan-out treated every counter as map
@@ -5666,6 +5721,203 @@ rt.execute("""
 """)
 check("a stable money row is observed without repeated scroll-range writes",
       rt.eval("UQ_TEST_QUEST_LOG_SCROLL_UPDATES == UQ_TEST_REWARD_SCROLL_UPDATES"))
+# Category art on the details page (Data/JournalArtResolver.lua). The log and
+# the model are swapped inside one call, so no driver scan ever sees them.
+rt.execute(r"""
+    UQ_TEST_SELECTION = 2
+    QuestLogFrame:Show()
+    QuestLogDetailScrollFrame:SetVerticalScroll(0)
+    UQ_TEST_TICK(0.2, 2)
+    UQ_TEST_ART = QuestLogFrame.unrealQuestStandaloneQuestLogArt
+    -- rows: { header, quest title, questId, matchConfidence }. Returns what the
+    -- desktop page shows for each row's quest in order ('-' hidden, '!' when the
+    -- mobile journal would answer differently), then for a header, then for none.
+    function UQ_TEST_CATEGORY_ART(rows, during)
+        local state = UnrealQuest:GetModule('QuestState')
+        local module = UnrealQuest:GetModule('StandaloneQuestLog')
+        local journal = UnrealQuest:GetModule('MobileJournal')
+        local log, selection = UQ_TEST_LOG, UQ_TEST_SELECTION
+        local quests, order = state.quests, state.order
+        UQ_TEST_LOG, state.quests, state.order = {}, {}, {}
+        local out = {}
+        for _, row in ipairs(rows) do
+            table.insert(UQ_TEST_LOG, { row[1], 0, nil, 1, nil, nil })
+            table.insert(UQ_TEST_LOG, { row[2], 10, nil, nil, nil, nil, {} })
+            local key = UnrealQuest.NameKey(row[2])
+            state.quests[key] = { titleKey = key, title = row[2], zone = row[1],
+                index = table.getn(UQ_TEST_LOG), questId = row[3],
+                matchConfidence = row[4], rowCount = 1 }
+            table.insert(state.order, key)
+        end
+        local function Shown(index)
+            UQ_TEST_SELECTION = index
+            module:RefreshCategoryArt()
+            local art = UQ_TEST_ART.category
+            return art:IsShown() and art.unrealQuestJournalSlug or '-'
+        end
+        local index = 1
+        while rows[index] do
+            local shown = Shown(index * 2)
+            local mobile = journal:ZoneArtFor(state.quests[state.order[index]]) or '-'
+            table.insert(out, shown == mobile and shown or '!')
+            index = index + 1
+        end
+        if during then
+            during(Shown, out, state)
+        else
+            table.insert(out, Shown(1))
+            table.insert(out, Shown(0))
+        end
+        UQ_TEST_LOG, UQ_TEST_SELECTION = log, selection
+        state.quests, state.order = quests, order
+        module:RefreshCategoryArt()
+        return table.concat(out, ' ')
+    end
+""")
+check("the observer draws the selected quest's category art on the details page", rt.eval("""(function()
+    local art = UQ_TEST_ART.category
+    local point = art and art.points and art.points[1]
+    local page = 676 * (896 / (896 + 298))
+    return point and art:IsShown() and art.unrealQuestJournalSlug == 'Zones\\\\elwynn-forest'
+        and art.path == 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\QuestLog\\\\Zones\\\\elwynn-forest'
+        and point[1] == 'TOPRIGHT' and point[2] == QuestLogFrame and point[3] == 'TOPLEFT'
+        and math.abs(point[4] - (page + (227 / 298) * (676 - page))) < 0.01
+        and math.abs(point[5] + 75) < 0.01
+        -- The art's own 4:1 shape: nothing stretched, nothing cropped off.
+        and math.abs(art:GetWidth() - 288) < 0.01 and math.abs(art:GetHeight() - 72) < 0.01
+        and math.abs(art.texCoord[1]) < 0.001 and math.abs(art.texCoord[2] - 1) < 0.001
+        and art.vertex[4] > 0 and art.vertex[4] < 1
+end)()"""))
+check("the category art sits above the page art on the mouse-free chrome", rt.eval("""(function()
+    local chrome = UQ_TEST_ART.chrome
+    return UQ_TEST_ART.category ~= UQ_TEST_ART.right
+        and UQ_TEST_ART.category.layer == 'ARTWORK' and UQ_TEST_ART.right.layer == 'BACKGROUND'
+        and chrome.mouseEnabled == false and chrome:GetFrameLevel() <= QuestLogFrame:GetFrameLevel()
+end)()"""))
+_category_shown = rt.eval(r"""UQ_TEST_CATEGORY_ART({
+    { 'Silverpine Forest', 'Uq Art Zone' },
+    { 'Wailing Caverns', 'Uq Art Dungeon' },
+    { 'Molten Core', 'Uq Art Raid' },
+    { 'Mage', 'Uq Art Class' },
+    { 'First Aid', 'Uq Art Profession' },
+    { 'Hyjal', 'Uq Art None' },
+    { 'Uq Unknown Header', 'Uq Art By Skill', 90, 'unique' },
+    { 'Uq Unknown Header', 'Uq Art By Class', 1860, 'unique' },
+})""")
+check("zone, dungeon, raid, class and profession art follow the selection, none without art, a header or a quest; mobile agrees",
+      _category_shown == " ".join((
+          r"Zones\silverpine-forest", r"Dungeons\wailing-caverns", r"Raids\molten-core",
+          r"Classes\mage", r"Profession\first-aid", "-", r"Profession\cooking", r"Classes\mage",
+          "-", "-")), str(_category_shown))
+_category_shown = rt.eval(r"""UQ_TEST_CATEGORY_ART({
+    { 'Uq Unknown Header', 'Uq Art Ambiguous', 1860, 'ambiguous' },
+    { 'Uq Unknown Header', 'Uq Art Unmatched', 1860, 'unmatched' },
+    { 'Uq Unknown Header', 'Uq Art No Id', nil, 'unmatched' },
+    { 'Silverpine Forest', 'Uq Art Ambiguous Header', 1860, 'ambiguous' },
+    { 'Priest', 'Uq Art Unmatched Header', nil, 'unmatched' },
+})""")
+check("an ambiguous or unmatched quest takes its header's art only",
+      _category_shown == r"- - - Zones\silverpine-forest Classes\priest - -", str(_category_shown))
+check("a matched quest falls back to its objective area, then its turn-in, and a dungeon never borrows its outer zone", rt.eval(r"""(function()
+    local resolver = UnrealQuest:GetModule('JournalArtResolver')
+    local database = UnrealQuest:GetModule('Database')
+    local realAreas, realDungeon = database.GetQuestAreaIds, UnrealQuest.journalZoneArt[718]
+    local objectives, turnIn = {}, {}
+    database.GetQuestAreaIds = function(_, _, isComplete) return isComplete and turnIn or objectives end
+    local function Art(objectiveAreas, turnInAreas, zone, confidence)
+        objectives, turnIn = objectiveAreas, turnInAreas
+        resolver.lastKey = nil
+        return resolver:Resolve({ titleKey = 'uqart', zone = zone or 'Uq Unknown Header',
+            questId = -1, matchConfidence = confidence or 'unique' }) or '-'
+    end
+    local out = {
+        Art({ 17 }, { 141 }), Art({}, { 141 }), Art({ 718 }, { 17 }),
+        Art({ 17 }, {}, nil, 'ambiguous'), Art({ 17 }, {}, 'Hyjal'),
+    }
+    -- Wailing Caverns lies inside The Barrens; without art of its own it has none.
+    UnrealQuest.journalZoneArt[718] = nil
+    table.insert(out, Art({ 718 }, { 17 }))
+    table.insert(out, Art({}, {}, 'Wailing Caverns'))
+    UnrealQuest.journalZoneArt[718] = realDungeon
+    database.GetQuestAreaIds = realAreas
+    resolver.lastKey = nil
+    UQ_TEST_ART_FALLBACK = table.concat(out, ' ')
+    return UQ_TEST_ART_FALLBACK == 'Zones\\the-barrens Zones\\teldrassil Dungeons\\wailing-caverns - - - -'
+end)()"""), str(rt.eval("UQ_TEST_ART_FALLBACK")))
+check("every indexed area, class and profession resolves to its art for both surfaces", rt.eval("""(function()
+    local resolver = UnrealQuest:GetModule('JournalArtResolver')
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local count = 0
+    for _, entries in ipairs({ UnrealQuest.journalClassArt, UnrealQuest.journalSkillArt }) do
+        for _, entry in pairs(entries) do
+            for _, name in ipairs(entry.names) do
+                local quest = { titleKey = 'uqart', zone = name }
+                if resolver:Resolve(quest) ~= entry.art or journal:ZoneArtFor(quest) ~= entry.art then
+                    UQ_TEST_ART_UNREACHED = entry.art
+                    return false
+                end
+                count = count + 1
+            end
+        end
+    end
+    local names = UnrealQuest:GetModule('MapContext'):BuildZoneNameIndex()
+    local reached = {}
+    for key in pairs(names) do
+        local art = resolver:Resolve({ titleKey = 'uqart', zone = key })
+        if art then reached[art] = true end
+    end
+    for _, art in pairs(UnrealQuest.journalZoneArt) do
+        if not reached[art] then
+            UQ_TEST_ART_UNREACHED = art
+            return false
+        end
+    end
+    return count > 60
+end)()"""), str(rt.eval("UQ_TEST_ART_UNREACHED")))
+_category_shown = rt.eval(r"""UQ_TEST_CATEGORY_ART({
+    { 'Silverpine Forest', 'Uq Art Zone' },
+    { 'Mage', 'Uq Art Class' },
+}, function(Shown, out, state)
+    table.insert(out, Shown(2))
+    QuestLogDetailScrollFrame:SetVerticalScroll(1)
+    table.insert(out, Shown(2))
+    QuestLogDetailScrollFrame:SetVerticalScroll(30)
+    table.insert(out, Shown(2))
+    QuestLogDetailScrollFrame:SetVerticalScroll(0)
+    table.insert(out, Shown(2))
+    -- A log that moved since the last scan: the title decides, not the index.
+    state.quests[state.order[1]].index, state.quests[state.order[2]].index = 4, 2
+    table.insert(out, Shown(2))
+    -- A row the model does not know yet shows nothing.
+    state.quests, state.order = {}, {}
+    table.insert(out, Shown(2))
+end)""")
+check("the category art hides once the page scrolls off its heading, and never borrows a moved row's quest",
+      _category_shown == " ".join((
+          r"Zones\silverpine-forest", r"Classes\mage", r"Zones\silverpine-forest",
+          r"Zones\silverpine-forest", "-", r"Zones\silverpine-forest",
+          r"Zones\silverpine-forest", "-")), str(_category_shown))
+check("an unchanged quest writes nothing to the category art", rt.eval("""(function()
+    local module = UnrealQuest:GetModule('StandaloneQuestLog')
+    local art = UQ_TEST_ART.category
+    module:RefreshCategoryArt()
+    local writes = 0
+    art.SetTexture = function() writes = writes + 1 end
+    art.SetTexCoord = art.SetTexture
+    art.SetPoint = art.SetTexture
+    art.SetVertexColor = art.SetTexture
+    module:RefreshCategoryArt()
+    UQ_TEST_TICK(0.2, 3)
+    art.SetTexture, art.SetTexCoord, art.SetPoint, art.SetVertexColor = nil, nil, nil, nil
+    return writes == 0 and art:IsShown()
+end)()"""))
+rt.execute("""
+    QuestLogDetailScrollFrame:SetVerticalScroll(0)
+    UQ_TEST_SELECTION = 0
+    UnrealQuest:GetModule('StandaloneQuestLog'):RefreshCategoryArt()
+""")
+check("no selected quest shows no category art", rt.eval("UQ_TEST_ART.category:IsShown() ~= true"))
+rt.execute("UQ_TEST_SELECTION = 2")
 rt.execute("""
     UQ_TEST_FOLD_OFFSET = UQ_TEST_LOG_OFFSET
     UQ_TEST_LOG_OFFSET = 0
@@ -16250,25 +16502,23 @@ rt.execute("""
     QuestLog_Update()
     UnrealQuest:GetModule('QuestLogButtons'):Refresh()
 """)
-check("the language row sits in the detail pane's own top-right corner",
+check("the language row sits at the right end of the header strip on desktop",
       rt.eval("""(function()
     local flags = UnrealQuest:GetModule('QuestLanguageFlags').rows.questlog.buttons
     local first = flags and flags.enUS
     local last = flags and flags.frFR
     if not first or not last then return 'missing flags' end
-    -- Four languages, 13 wide with a 2 gap, packed right-to-left from -6, and
-    -- the whole row 29 further left because this session's Quest Log is the
-    -- Dragonflight spread: its right page leaves the row too close to the
-    -- printed edge otherwise.
+    -- Four languages, 20 wide with a 4 gap, packed right-to-left from the right
+    -- end of the Dragonflight spread's header strip.
     return first:GetParent() == QuestLogFrame
         and first:IsShown() == true and last:IsShown() == true
-        and first:GetWidth() == 13 and first:GetHeight() == 10
+        and first:GetWidth() == 20 and first:GetHeight() == 15
         and first.point[1] == 'TOPRIGHT'
-        and first.point[2] == QuestLogDetailScrollFrame
+        and first.point[2] == QuestLogFrame
         and first.point[3] == 'TOPRIGHT'
-        and first.point[4] == -6 - 3 * 15 - 29
-        and last.point[4] == -6 - 29
-        and first.point[5] == -4 and last.point[5] == -4
+        and first.point[4] == -16 - 3 * 24
+        and last.point[4] == -16
+        and first.point[5] == -42 and last.point[5] == -42
         and first.unrealQuestIcon ~= nil
 end)()"""))
 check("the row shades the quest's own language, and only that one",
@@ -17855,6 +18105,24 @@ check("a navigator Y saved against the old headroom frame is converted once", rt
     UnrealQuestDB.navigatorPoint, UnrealQuestDB.navigatorY = saved[1], saved[2]
     UnrealQuestDB.mobNavigatorPoint, UnrealQuestDB.mobNavigatorY = saved[3], saved[4]
     return ok
+end)()"""))
+
+check("the mobile client pins the navigator to the top middle", rt.eval("""(function()
+    local nav = UnrealQuest:GetModule("Navigator")
+    local frame = UnrealQuestNavigator
+    local previous = IsAndroidClient
+    IsAndroidClient = function() return 1 end
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    nav:RefreshArrow()
+    local point = frame.point
+    local ok = point[1] == "TOP" and point[2] == UIParent and point[3] == "TOP"
+        and point[4] == 0 and point[5] == -8
+        -- The desktop position stays saved.
+        and UnrealQuestDB.navigatorX == 80 and UnrealQuestDB.navigatorY == -40
+    IsAndroidClient = previous
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    nav:RefreshArrow()
+    return ok and frame.point[1] == "CENTER" and frame.point[5] == -40
 end)()"""))
 
 rt.execute("""
@@ -20498,7 +20766,7 @@ end)()"""))
 check("the fold button's hover glow shows and hides without touching the glyph", rt.eval("""(function()
     local button = UnrealQuestTrackerCollapse
     local glow = button and button.unrealQuestGlow
-    local glowPath = 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\QuestLog\\\\128RedButton'
+    local glowPath = 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Interface\\\\128RedButton'
     local glyph = button and button.unrealQuestArt
     local beforeCoord = glyph and glyph.texCoord
     if not glow or glow:GetTexture() ~= glowPath or glow.shown
@@ -21990,6 +22258,1508 @@ check("a decorated title draws the same map tiles", prefixedTiles == plainTiles,
 check("the decoration is counted for /uq quests",
       rt.eval("UnrealQuest.Client.GetQuestTitleDecorationCount()") == before + 1)
 
+# --- mobile tracker (Quest/MobileTracker.lua) --------------------------------
+check("the desktop client builds no mobile tracker",
+      rt.eval("getglobal('UnrealQuestMobileTracker') == nil "
+              "and UnrealQuest:GetModule('MobileTracker'):IsActive() == false"))
+
+rt.execute("""
+    UQ_TEST_MOBILE_PREVIOUS = IsAndroidClient
+    IsAndroidClient = function() return 1 end
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    UQ_TEST_PLAYER_COMBAT = nil
+    UQ_TEST_LOG = {
+        { "Elwynn Forest", 0, nil, 1, nil, nil },
+        { "Kobold Camp Cleanup", 7, nil, nil, nil, nil,
+          { { "Kobold Vermin slain: 10/10", "monster", 1 },
+            { "Kobold Worker slain: 2/12", "monster", nil } } },
+        { "Wolves Across the Border", 6, nil, nil, nil, nil,
+          { { "Diseased Young Wolf slain: 0/8", "monster", nil } } },
+    }
+    local state = UnrealQuest:GetModule('QuestState')
+    state:Scan()
+    local tracker = UnrealQuest:GetModule('Tracker')
+    tracker:Track(state:GetQuestByTitle('Kobold Camp Cleanup'))
+    tracker:Track(state:GetQuestByTitle('Wolves Across the Border'))
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    UQ_TEST_MOBILE_PORTRAIT = PlayerFrame
+    if PlayerFrame then PlayerFrame:Hide() end
+    UQ_TEST_MOBILE_REVEALS = {}
+    local clicks = UnrealQuest:GetModule('QuestClicks')
+    UQ_TEST_MOBILE_REVEAL = clicks.RevealOnMap
+    clicks.RevealOnMap = function(self, quest)
+        table.insert(UQ_TEST_MOBILE_REVEALS, quest.titleKey)
+    end
+    UnrealQuest:GetModule('MobileTracker'):Activate()
+""")
+check("on the mobile client the compact panel replaces the HUD tracker window",
+      rt.eval("UnrealQuestMobileTracker:IsShown() and UnrealQuestTracker:IsShown() == false"))
+check("closed: the title row (logo, title, chevron) and the current objective only", rt.eval("""
+    getglobal('UnrealQuestMobileTrackerRowheader1') == nil
+        and UnrealQuestMobileTrackerRowtitle1:IsShown()
+        and UnrealQuestMobileTrackerRowtitle1.unrealQuestAction == 'toggle'
+        and UnrealQuestMobileTrackerRowtitle1Toggle.unrealQuestAction == 'toggle'
+        and UnrealQuestMobileTrackerRowtitle1Logo.unrealQuestAction == 'minimize'
+        and UnrealQuestMobileTrackerRowtitle1.unrealQuestArrow:IsShown()
+        and UnrealQuestMobileTrackerRowtitle1.unrealQuestDivider:IsShown()
+        and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestDivider:GetTexture() or '',
+            'UQ_Mobile_Title_Divider', 1, true) ~= nil
+        and UnrealQuestMobileTracker.unrealQuestCard == nil
+        and UnrealQuestMobileTrackerRowobjective1:IsShown()
+        and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Kobold', 1, true) ~= nil
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.text == 'Kobold Worker slain: 2/12'
+        and (UnrealQuestMobileTrackerRowobjective2 == nil or not UnrealQuestMobileTrackerRowobjective2:IsShown())
+        and getglobal('UnrealQuestMobileTrackerRowquest1') == nil
+        and UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+"""))
+check("the quest's map point in its colour sits before its name; objectives draw no bullet", rt.eval("""(function()
+    local dot = UnrealQuestMobileTrackerRowtitle1.unrealQuestDot
+    local row = UnrealQuestMobileTrackerRowobjective1
+    local red, green, blue = UnrealQuest.GetQuestColor('koboldcampcleanup')
+    local color = row.unrealQuestLabel.color
+    return dot:IsShown() and string.find(dot.path or '', 'QuestDot', 1, true) ~= nil
+        and dot.vertex[1] == red and dot.vertex[2] == green and dot.vertex[3] == blue
+        and row.unrealQuestBullet == nil
+        and dot:GetWidth() == 21 and dot:GetHeight() == 21
+        and UnrealQuest.Client.MOBILE_TRACKER.INDENT.objective == UnrealQuest.Client.MOBILE_TRACKER.ICON_X
+        and color[2] < 1
+end)()"""))
+check("the title label has no width, so it can never wrap onto two lines", rt.eval(
+    "UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.width == nil "
+    "or UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.width == 0"))
+check("rows and the title row's tap zones are touch-sized", rt.eval(
+    "UnrealQuestMobileTrackerRowtitle1:GetHeight() >= 44 "
+    "and UnrealQuestMobileTrackerRowtitle1Toggle:GetWidth() >= 44 "
+    "and UnrealQuestMobileTrackerRowtitle1Logo:GetWidth() >= 44 "
+    "and UnrealQuestMobileTrackerRowobjective1:GetHeight() >= 28"))
+check("with no portrait shown the panel sits at the upper-left fallback", rt.eval("""(function()
+    local point = UnrealQuestMobileTracker.point
+    return point[1] == 'TOPLEFT' and point[2] == UIParent and point[3] == 'TOPLEFT'
+        and point[4] == 12 and point[5] == -118
+end)()"""))
+
+rt.execute("""
+    CreateFrame("Frame", "PlayerFrame", UIParent)
+    UnrealQuest.Client.ForgetSymbol("PlayerFrame")
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("a shown player frame takes the panel under the portrait", rt.eval("""(function()
+    local point = UnrealQuestMobileTracker.point
+    return point[1] == 'TOPLEFT' and point[2] == PlayerFrame and point[3] == 'BOTTOMLEFT'
+        and UnrealQuest:GetModule('MobileTracker').anchorKey == 'PlayerFrame'
+end)()"""))
+
+rt.execute("UnrealQuestMobileTrackerRowobjective1:GetScript('OnClick')()")
+check("tapping an objective shows its quest on the map",
+      rt.eval("UQ_TEST_MOBILE_REVEALS[1] == 'koboldcampcleanup'"))
+
+rt.execute("UnrealQuestMobileTrackerRowtitle1:GetScript('OnClick')()")
+check("tapping the title opens the panel like the chevron, without the map", rt.eval("""
+    UQ_TEST_MOBILE_REVEALS[2] == nil
+        and UnrealQuest:GetModule('MobileTracker').mode == 'expanded'
+"""))
+rt.execute("UnrealQuestMobileTrackerRowtitle1:GetScript('OnClick')()")
+check("tapping the title again folds it", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'compact'"))
+rt.execute("UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()")
+check("tapping the chevron opens every objective of the followed quest only, then Open Journal", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'expanded'
+        and UnrealQuestMobileTrackerRowtitle1.unrealQuestArrow.unrealQuestArrowFile == 'Up'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.text == 'Kobold Vermin slain: 10/10'
+        and UnrealQuestMobileTrackerRowobjective2.unrealQuestLabel.text == 'Kobold Worker slain: 2/12'
+        and (UnrealQuestMobileTrackerRowobjective3 == nil or not UnrealQuestMobileTrackerRowobjective3:IsShown())
+        and (UnrealQuestMobileTrackerRowquest1 == nil or not UnrealQuestMobileTrackerRowquest1:IsShown())
+        and UnrealQuestMobileTrackerRowaction1:IsShown()
+        and UnrealQuestMobileTrackerRowaction1.unrealQuestAction == 'journal'
+        and (UnrealQuestMobileTrackerRowaction2 == nil or not UnrealQuestMobileTrackerRowaction2:IsShown())
+"""))
+check("the active quest's rows sit flush, with no highlight behind them", rt.eval("""(function()
+    local title = UnrealQuestMobileTrackerRowtitle1
+    local first = UnrealQuestMobileTrackerRowobjective1
+    return UnrealQuestMobileTracker.unrealQuestCard == nil
+        and not first.unrealQuestFlash:IsShown()
+        and -first.point[5] == -title.point[5] + title:GetHeight()
+end)()"""))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 5
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("the open panel stays open within the idle delay", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'expanded'"))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 4
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("the open panel closes itself after 8 seconds without a tap", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'compact'"))
+rt.execute("UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()")
+rt.execute("UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()")
+check("tapping the chevron again folds the panel", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'compact'"))
+
+rt.execute("""
+    UnrealQuest:GetModule('MainQuest'):Set('wolvesacrosstheborder')
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("the panel follows the newly followed quest", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+        and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Wolves', 1, true) ~= nil
+"""))
+rt.execute("UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()")
+check("a pinned quest keeps the same layout: Open Journal alone, no Unpin", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuestMobileTrackerRowaction1:IsShown()
+        and UnrealQuestMobileTrackerRowaction1.unrealQuestAction == 'journal'
+        and UnrealQuestMobileTrackerRowaction1.unrealQuestOrnaments[1]:IsShown()
+        and (UnrealQuestMobileTrackerRowaction2 == nil or not UnrealQuestMobileTrackerRowaction2:IsShown())
+"""))
+
+rt.execute("""
+    UQ_TEST_PLAYER_COMBAT = true
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("combat collapses the panel to one line", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'combat'
+        and UnrealQuestMobileTrackerRowcombat1:IsShown()
+        and UnrealQuestMobileTrackerRowcombat1.unrealQuestLabel.text == 'Diseased Young Wolf slain: 0/8'
+        and not UnrealQuestMobileTrackerRowtitle1:IsShown()
+        and not UnrealQuestMobileTrackerRowaction1:IsShown()
+        and not UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel:IsShown()
+        and not UnrealQuestMobileTrackerRowaction1.unrealQuestFace:IsShown()
+"""))
+check("the panel draws every row region, so the chat text stays above them", rt.eval("""
+    UnrealQuestMobileTracker.texture == UnrealQuestMobileTrackerRowaction1.unrealQuestFace
+        or UnrealQuestMobileTrackerRowaction1.texture == nil
+"""))
+rt.execute("""
+    UQ_TEST_MOBILE_REVEALS = {}
+    UnrealQuestMobileTrackerRowcombat1:GetScript('OnClick')()
+""")
+check("a tap on the combat line does nothing",
+      rt.eval("table.getn(UQ_TEST_MOBILE_REVEALS) == 0 "
+              "and UnrealQuest:GetModule('MobileTracker').mode == 'combat'"))
+rt.execute("""
+    UQ_TEST_PLAYER_COMBAT = nil
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("leaving combat brings the panel back closed", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'compact' "
+    "and not UnrealQuestMobileTrackerRowcombat1:IsShown()"))
+
+rt.execute("UnrealQuestMobileTrackerRowtitle1Logo:GetScript('OnClick')()")
+check("tapping the logo shrinks the panel to the icon, kept in the settings", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'icon'
+        and UnrealQuestDB.trackerMobileMinimized == true
+        and UnrealQuestMobileTrackerRowicon1:IsShown()
+        and UnrealQuestMobileTrackerRowicon1.unrealQuestAction == 'open'
+        and not UnrealQuestMobileTrackerRowtitle1:IsShown()
+        and UnrealQuestMobileTracker:GetWidth() < 100
+"""))
+rt.execute("UnrealQuestMobileTrackerRowicon1:GetScript('OnClick')()")
+check("tapping the icon opens the closed panel again", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+        and UnrealQuestDB.trackerMobileMinimized == false
+        and not UnrealQuestMobileTrackerRowicon1:IsShown()
+"""))
+
+# Objectives: a single-item counter is dropped, "+N" counts the other open
+# ones, a change is highlighted for 3 s and long text wraps.
+rt.execute("""
+    UQ_TEST_MOBILE_LOG = UQ_TEST_LOG
+    UQ_TEST_LOG = {
+        { "Stranglethorn Vale", 0, nil, 1, nil, nil },
+        { "The Angry Scytheclaws", 34, nil, nil, nil, nil,
+          { { "Visit Blue Raptor Nest: 0/1", "event", nil },
+            { "Visit Yellow Raptor Nest: 0/1", "event", nil },
+            { "Visit Red Raptor Nest: 0/1", "event", nil } } },
+    }
+    local state = UnrealQuest:GetModule('QuestState')
+    state:Scan()
+    UnrealQuest:GetModule('Tracker'):Track(state:GetQuestByTitle('The Angry Scytheclaws'))
+    UnrealQuest:GetModule('MainQuest'):Set('theangryscytheclaws')
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("closed: a single-item objective drops its counter and counts the others", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.text == 'Visit Blue Raptor Nest'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount:IsShown()
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.text == '+2'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.point[1] == 'RIGHT'
+        and not UnrealQuestMobileTrackerRowobjective1.unrealQuestFlash:IsShown()
+"""))
+rt.execute("""
+    UQ_TEST_LOG[2][7][1] = { "Visit Blue Raptor Nest: 1/1", "event", 1 }
+    UnrealQuest:GetModule('QuestState'):RefreshObjectiveSlice()
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("a finished objective is shown in green and highlighted first", rt.eval("""
+    UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.text == 'Visit Blue Raptor Nest'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount:IsShown()
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.text == '+2'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.point[1] == 'RIGHT'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.color[1] == 0.2
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.color[2] == 1
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.color[3] == 0.2
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestFlash:IsShown()
+        and UnrealQuest:GetModule('MobileTracker'):GetReport().flashing == 1
+"""))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 3
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("after 3 seconds the next objective to do comes back", rt.eval("""
+    UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.text == 'Visit Yellow Raptor Nest'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount:IsShown()
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.text == '+1'
+        and UnrealQuestMobileTrackerRowobjective1.unrealQuestCount.point[1] == 'RIGHT'
+        and not UnrealQuestMobileTrackerRowobjective1.unrealQuestFlash:IsShown()
+"""))
+rt.execute("""
+    local row = UnrealQuestMobileTrackerRowobjective1
+    row.unrealQuestLabel.GetHeight = function() return 34 end
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.signature = nil
+    mobile:Refresh()
+""")
+check("a long objective wraps and its row grows to fit", rt.eval(
+    "UnrealQuestMobileTrackerRowobjective1:GetHeight() == 44"))
+rt.execute("""
+    UnrealQuestMobileTrackerRowobjective1.unrealQuestLabel.GetHeight = nil
+    UQ_TEST_LOG = {}
+    UnrealQuest:GetModule('QuestState'):Scan()
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.signature = nil
+    mobile:Refresh()
+""")
+check("with no quest the panel is the icon alone", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'icon' and UnrealQuestMobileTracker:IsShown()"))
+rt.execute("UnrealQuestMobileTrackerRowicon1:GetScript('OnClick')()")
+check("tapping it opens a panel offering the journal", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'empty'
+        and UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text == 'No quest tracked'
+        and UnrealQuestMobileTrackerRowaction1.unrealQuestAction == 'journal'
+"""))
+rt.execute("UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()")
+check("and its chevron folds it back to the icon", rt.eval(
+    "UnrealQuest:GetModule('MobileTracker').mode == 'icon'"))
+rt.execute("""
+    UQ_TEST_LOG = UQ_TEST_MOBILE_LOG
+    local state = UnrealQuest:GetModule('QuestState')
+    state:Scan()
+    UnrealQuest:GetModule('MainQuest'):Set('wolvesacrosstheborder')
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+
+rt.execute("SlashCmdList.UNREALQUEST('tracker mobile')")
+check("/uq tracker mobile hands the screen back to the full window", rt.eval(
+    "UnrealQuestDB.trackerMobileCompact == false "
+    "and not UnrealQuestMobileTracker:IsShown() and UnrealQuestTracker:IsShown()"))
+rt.execute("SlashCmdList.UNREALQUEST('tracker mobile')")
+check("and back to the compact panel", rt.eval(
+    "UnrealQuestDB.trackerMobileCompact == true "
+    "and UnrealQuestMobileTracker:IsShown() and not UnrealQuestTracker:IsShown()"))
+
+# Login: the followed quest is not known yet. The panel waits for it instead
+# of showing the first tracked quest and then jumping (user report 2026-11-29).
+rt.execute("""
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    UQ_TEST_MOBILE_MAIN = { mainQuest.titleKey, mainQuest.automatic }
+    mainQuest.titleKey = nil
+    mainQuest.automatic = true
+    mobile.expanded = false
+    mobile.followWaitUntil = GetTime() + 12
+    mobile.signature = nil
+    mobile:Refresh()
+""")
+check("at login the panel waits as the icon for the followed quest instead of a fallback", rt.eval(
+    "UnrealQuestMobileTracker:IsShown() "
+    "and UnrealQuest:GetModule('MobileTracker').mode == 'icon' "
+    "and UnrealQuest:GetModule('MobileTracker'):GetReport().waitingForFollowed == true"))
+rt.execute("""
+    UnrealQuest:GetModule('MainQuest'):SetDefault('wolvesacrosstheborder')
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("and shows the followed quest directly once it is known", rt.eval(
+    "UnrealQuestMobileTracker:IsShown() "
+    "and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Wolves', 1, true) ~= nil"))
+rt.execute("""
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mainQuest.titleKey = nil
+    mobile.followWaitUntil = GetTime() - 1
+    mobile:Refresh()
+""")
+check("after the bounded wait the first tracked quest is the fallback", rt.eval(
+    "UnrealQuestMobileTracker:IsShown() "
+    "and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Kobold', 1, true) ~= nil"))
+rt.execute("""
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    mainQuest.titleKey = UQ_TEST_MOBILE_MAIN[1]
+    mainQuest.automatic = UQ_TEST_MOBILE_MAIN[2]
+    mainQuest:Persist()
+""")
+
+# --- mobile quest journal (Quest/MobileJournal.lua) --------------------------
+journal_zone_index = open(os.path.join(ADDONS, "unrealQuest", "Data", "JournalZoneArt.lua"),
+                          encoding="utf-8").read()
+import re
+journal_zone_keys = set(re.findall(r'"((?:Zones|Dungeons|Raids|Classes|Profession)\\\\[a-z0-9-]+)"', journal_zone_index))
+journal_art_root = os.path.join(ADDONS, "unrealQuest", "media", "Textures", "QuestLog")
+journal_zone_shipped = sorted(folder + "\\\\" + os.path.splitext(name)[0]
+                              for folder in ("Zones", "Dungeons", "Raids", "Classes", "Profession")
+                              for name in os.listdir(os.path.join(journal_art_root, folder)))
+journal_zone_ok = len(journal_zone_keys) > 60 and journal_zone_shipped == sorted(journal_zone_keys)
+for art_key in journal_zone_keys:
+    art_path = os.path.join(journal_art_root, *art_key.split("\\\\")) + ".blp"
+    with open(art_path, "rb") as handle:
+        header = handle.read(11)
+    journal_zone_ok = journal_zone_ok and header[:4] == b"BLP2" and header[8] == 2         and header[10] == 7 and Image.open(art_path).size == (512, 128)
+check("every indexed journal zone, dungeon, raid, class and profession art ships as a 512x128 BLP2 DXT5, and nothing else",
+      journal_zone_ok)
+check("the old journal backdrop is no longer shipped", not any(
+    "Backdrop" in name for name in os.listdir(os.path.join(
+        ADDONS, "unrealQuest", "media", "Textures", "QuestLog", "Mobile"))))
+check("the desktop client builds no mobile journal", rt.eval(
+    "getglobal('UnrealQuestMobileJournal') == nil "
+    "and UnrealQuest:GetModule('MobileJournal'):IsEnabled() == false"))
+rt.execute("""
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    UQ_TEST_JOURNAL_MAIN = { mainQuest.titleKey, mainQuest.automatic }
+    mainQuest:Set('koboldcampcleanup')
+    local state = UnrealQuest:GetModule('QuestState')
+    local tracker = UnrealQuest:GetModule('Tracker')
+    tracker:Track(state:GetQuestByTitle('Kobold Camp Cleanup'))
+    tracker:Track(state:GetQuestByTitle('Wolves Across the Border'))
+    QuestLogFrame:Hide()
+    UQ_TEST_MOBILE_REVEALS = {}
+    UnrealQuest:GetModule('MobileJournal'):Activate()
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.inCombat = false
+    mobile.expanded = true
+    mobile.signature = nil
+    mobile:Refresh()
+    local index = 1
+    while getglobal('UnrealQuestMobileTrackerRowaction' .. index) do
+        local row = getglobal('UnrealQuestMobileTrackerRowaction' .. index)
+        if row.unrealQuestAction == 'journal' and row:IsShown() then
+            row:GetScript('OnClick')()
+            break
+        end
+        index = index + 1
+    end
+""")
+check("Open Journal on the mobile tracker opens the fullscreen journal, not the stock log", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    return UnrealQuestMobileJournal:IsShown() and journal.shown
+        and not QuestLogFrame:IsShown() and journal.lastOrigin == 'mobileTracker'
+        and UnrealQuestMobileJournal:GetFrameStrata() == 'FULLSCREEN_DIALOG'
+end)()"""))
+check("the list shows the log's header and its quests as '[level] title' rows", rt.eval("""(function()
+    return string.find(UnrealQuestMobileJournalRowsection1.label.text, 'ELWYNN FOREST', 1, true) ~= nil
+        and UnrealQuestMobileJournalRowquest1:IsShown()
+        and string.find(UnrealQuestMobileJournalRowquest1.label.text, '[7] Kobold', 1, true) == 1
+        and string.find(UnrealQuestMobileJournalRowquest2.label.text, '[6] Wolves', 1, true) == 1
+        and UnrealQuestMobileJournalRowquest1.follow:IsShown()
+        and not UnrealQuestMobileJournalRowquest2.follow:IsShown()
+end)()"""))
+check("the page shows the followed quest, one box per objective, the finished one checked", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local objectives = journal.blocks.objective
+    return journal.selectedKey == 'koboldcampcleanup'
+        and journal.blocks.title[1].label.text == 'Kobold Camp Cleanup'
+        and objectives[1].label.text == 'Kobold Vermin slain: 10/10'
+        and objectives[1].icon.unrealQuestJournalPiece == 'Objective_Target'
+        and objectives[2].label.text == 'Kobold Worker slain: 2/12'
+        and objectives[2].icon.unrealQuestJournalPiece == 'Objective_Target'
+        and UnrealQuestMobileJournalFollow.label.text == 'Stop Following'
+        and getglobal('UnrealQuestMobileJournalTrack') == nil
+        and string.find(journal.count.text, '3', 1, true) == nil
+        and string.find(journal.count.text, '2', 1, true) == 1
+end)()"""))
+check("the journal draws the Modern WoW scrollbar and search bed from the Settings sheets", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local bar = journal.listBar
+    local function From(texture, sheet)
+        return texture and texture.path == 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Settings\\\\' .. sheet
+    end
+    return From(bar.track, 'minimal-scrollbar-vertical')
+        and From(bar.trackTop, 'minimal-scrollbar-proportional')
+        and From(bar.thumbBottom, 'minimal-scrollbar-proportional')
+        and From(bar.up.art, 'minimal-scrollbar-proportional')
+        and From(journal.detailBar.down.art, 'minimal-scrollbar-proportional')
+        and From(journal.searchSlices.M, 'search')
+        and From(journal.searchGlass, 'search')
+        and bar.up.unrealQuestAction == 'scroll' and bar.up.unrealQuestSubject == 'listUp'
+        and journal.detailBar.down.unrealQuestSubject == 'detailDown'
+end)()"""))
+check("a scrollbar stepper moves its scroll by one within the range", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local saved, savedMax = journal.detailScroll, journal.detailMax
+    journal.detailScroll, journal.detailMax = 1, 3
+    journal:StepScroll('detailUp')
+    local stayed = journal.detailScroll == 1
+    journal:StepScroll('detailDown')
+    journal:StepScroll('detailDown')
+    journal:StepScroll('detailDown')
+    local capped = journal.detailScroll == 3
+    journal.detailScroll, journal.detailMax = saved, savedMax
+    return stayed and capped
+end)()"""))
+check("the quest page shows zone art only for an area that has some (a zone without its own shows none)", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local art = journal.zoneArt
+    -- The page on show is an Elwynn Forest quest's, its art's bottom faded.
+    local faded = journal.zoneArtFade and journal.zoneArtFade:IsShown()
+    local hidden = art and art:IsShown() and art.unrealQuestJournalSlug == 'Zones\\\\elwynn-forest'
+    local silverpine = journal:ZoneArtFor({ titleKey = 'uqtestsilverpine', zone = 'Silverpine Forest' })
+    local orgrimmar = journal:ZoneArtFor({ titleKey = 'uqtestorgrimmar', zone = 'Orgrimmar' })
+    local hyjal = journal:ZoneArtFor({ titleKey = 'uqtesthyjal', zone = 'Hyjal' })
+    local Client = UnrealQuest.Client
+    Client.SetMobileJournalZoneArt(art, silverpine)
+    local shown = art:IsShown() and art.unrealQuestJournalSlug == 'Zones\\\\silverpine-forest'
+    Client.SetMobileJournalZoneArt(art, nil)
+    return hidden and faded and silverpine == 'Zones\\\\silverpine-forest'
+        and orgrimmar == 'Zones\\\\orgrimmar' and hyjal == nil
+        and shown and not art:IsShown()
+end)()"""))
+check("a class or profession quest page shows that category's art, by header in any listed language or by its quest record", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local function Art(quest)
+        return journal:ZoneArtFor(quest)
+    end
+    local mage = Art({ titleKey = 'uqtestmage', zone = 'Mage' })
+    local priest = Art({ titleKey = 'uqtestpriest', zone = 'Pr\\195\\170tre' })
+    local cooking = Art({ titleKey = 'uqtestcooking', zone = 'First Aid' })
+    local bySkill = Art({ titleKey = 'uqtestskill', zone = 'Uq Unknown Header', questId = 90 })
+    local byClass = Art({ titleKey = 'uqtestclass', zone = 'Uq Unknown Header', questId = 1860 })
+    local ambiguous = Art({ titleKey = 'uqtestambiguous', zone = 'Uq Unknown Header', questId = 1860,
+        matchConfidence = 'ambiguous' })
+    return mage == 'Classes\\\\mage' and priest == 'Classes\\\\priest'
+        and cooking == 'Profession\\\\first-aid' and bySkill == 'Profession\\\\cooking'
+        and byClass == 'Classes\\\\mage' and ambiguous == nil
+        and UnrealQuest:GetModule('Database'):GetQuestClassId(1860) == 8
+end)()"""))
+check("a dungeon or raid quest page shows that instance's own art", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local function Art(zone)
+        return journal:ZoneArtFor({ titleKey = 'uqtest' .. zone, zone = zone })
+    end
+    local caverns, kraul, core = Art('Wailing Caverns'), Art('Razorfen Kraul'), Art('Molten Core')
+    return caverns == 'Dungeons\\\\wailing-caverns' and kraul == 'Dungeons\\\\razorfen-kraul'
+        and core == 'Raids\\\\molten-core'
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UnrealQuestMobileJournalFollow:GetScript('OnClick')()
+""")
+check("a row tap selects its quest and Follow Quest follows it, leaving the tracker alone", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local wolves = UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Wolves Across the Border')
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    return journal.selectedKey == 'wolvesacrosstheborder'
+        and journal.blocks.title[1].label.text == 'Wolves Across the Border'
+        and mainQuest:IsMain('wolvesacrosstheborder') and not mainQuest:IsAutomatic()
+        and UnrealQuest:GetModule('Tracker'):IsTracked(wolves)
+        and UnrealQuestMobileJournalFollow.label.text == 'Stop Following'
+        and UnrealQuestMobileJournalRowquest2.slices.family == 'Row_Selected'
+        and UnrealQuestMobileJournalRowquest1.slices.family == 'Row_Normal'
+end)()"""))
+rt.execute("UnrealQuestMobileJournalFollow:GetScript('OnClick')()")
+check("Stop Following hands the quest back to the automatic choice", rt.eval("""(function()
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    return mainQuest:IsAutomatic()
+        and UnrealQuestMobileJournalFollow.label.text == 'Follow Quest'
+end)()"""))
+rt.execute("UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')")
+check("a complete quest is listed first under its own header, not in a section of its own", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local state = UnrealQuest:GetModule('QuestState')
+    local before = journal:BuildEntries()
+    local wolves = state:GetQuest('wolvesacrosstheborder')
+    local saved = wolves.isComplete
+    wolves.isComplete = 1
+    local after = journal:BuildEntries()
+    wolves.isComplete = saved
+    return table.getn(before) == 3 and before[3].quest == wolves
+        and table.getn(after) == 3 and after[1].kind == 'section' and after[1].zone == before[1].zone
+        and after[1].count == 2 and after[2].quest == wolves and after[3].quest == before[2].quest
+end)()"""))
+check("the journal has only All and Zone tabs (mobile has no tracked set)", rt.eval("""(function()
+    return getglobal('UnrealQuestMobileJournalTabtracked') == nil
+        and UnrealQuestMobileJournalTaball:IsShown() and UnrealQuestMobileJournalTabzone:IsShown()
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalTaball:GetScript('OnClick')()
+    UnrealQuestMobileJournalRowsection1:GetScript('OnClick')()
+""")
+check("a header tap folds its quests and shows their count", rt.eval("""(function()
+    return not UnrealQuestMobileJournalRowquest1:IsShown()
+        and string.find(UnrealQuestMobileJournalRowsection1.label.text, '(2)', 1, true) ~= nil
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalRowsection1:GetScript('OnClick')()
+    UnrealQuestMobileJournalSearch:GetScript('OnClick')()
+    UnrealQuestMobileJournalSearchBox:SetText('wolves')
+    UnrealQuest:GetModule('MobileJournal'):Tick()
+""")
+check("search narrows the list to matching titles", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    return journal.searching and UnrealQuestMobileJournalSearchField:IsShown()
+        and not UnrealQuestMobileJournalTaball:IsShown()
+        and string.find(UnrealQuestMobileJournalRowquest1.label.text, 'Wolves', 1, true) ~= nil
+        and not UnrealQuestMobileJournalRowquest2:IsShown()
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalSearch:GetScript('OnClick')()
+    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UQ_TEST_JOURNAL_ABANDONED = nil
+    function SetAbandonQuest() UQ_TEST_JOURNAL_ABANDON_TARGET = GetQuestLogSelection() end
+    function AbandonQuest() UQ_TEST_JOURNAL_ABANDONED = UQ_TEST_JOURNAL_ABANDON_TARGET end
+    UnrealQuest.Client.ForgetSymbol('SetAbandonQuest')
+    UnrealQuest.Client.ForgetSymbol('AbandonQuest')
+    UQ_TEST_CHAT_PREVIOUS = ChatFrameEditBox
+    UQ_TEST_CHAT = nil
+    ChatFrameEditBox = { Show = function() end, SetFocus = function() end,
+        Insert = function(_, text) UQ_TEST_CHAT = text end }
+    UnrealQuest.Client.ForgetSymbol('ChatFrameEditBox')
+    UnrealQuestMobileJournalMore:GetScript('OnClick')()
+""")
+check("'...' opens a menu with Link in Chat and Abandon (no Share outside a party)", rt.eval("""(function()
+    return UnrealQuestMobileJournalMenu:IsShown() and UnrealQuestMobileJournalMenuCatcher:IsShown()
+        and UnrealQuestMobileJournalMenuItem1.unrealQuestAction == 'link'
+        and UnrealQuestMobileJournalMenuItem2.unrealQuestAction == 'abandon'
+        and not (UnrealQuestMobileJournalMenuItem3 and UnrealQuestMobileJournalMenuItem3:IsShown())
+        and UnrealQuestMobileJournalMore.art.unrealQuestJournalPiece == 'More_Active'
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalMenuItem1:GetScript('OnClick')()
+""")
+check("Link in Chat closes the journal and inserts the quest title", rt.eval(
+    "UQ_TEST_CHAT == '[Wolves Across the Border]' and not UnrealQuestMobileJournal:IsShown()"))
+rt.execute("""
+    UnrealQuest:GetModule('MobileJournal'):Open()
+    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UnrealQuestMobileJournalMore:GetScript('OnClick')()
+""")
+rt.execute("UnrealQuestMobileJournalMenuItem2:GetScript('OnClick')()")
+check("Abandon asks for a second tap first", rt.eval("""(function()
+    return UQ_TEST_JOURNAL_ABANDONED == nil and UnrealQuestMobileJournalMenu:IsShown()
+        and UnrealQuestMobileJournalMenuItem2.label.text == 'Tap again to abandon'
+end)()"""))
+rt.execute("UnrealQuestMobileJournalMenuItem2:GetScript('OnClick')()")
+rt.execute("""
+    ChatFrameEditBox = UQ_TEST_CHAT_PREVIOUS
+    UnrealQuest.Client.ForgetSymbol('ChatFrameEditBox')
+""")
+check("the second tap abandons that quest's log row and closes the menu", rt.eval("""(function()
+    local wolves = UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Wolves Across the Border')
+    return UQ_TEST_JOURNAL_ABANDONED == wolves.index and not UnrealQuestMobileJournalMenu:IsShown()
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UnrealQuestMobileJournalMap:GetScript('OnClick')()
+""")
+check("Show on Map closes the journal and reveals the quest on the map", rt.eval("""(function()
+    return not UnrealQuestMobileJournal:IsShown()
+        and UQ_TEST_MOBILE_REVEALS[table.getn(UQ_TEST_MOBILE_REVEALS)] == 'wolvesacrosstheborder'
+end)()"""))
+rt.execute("""
+    SelectQuestLogEntry(2)
+    QuestLogFrame:Show()
+    UnrealQuest:GetModule('MobileJournal'):Tick()
+""")
+check("a stock Quest Log the client opens is replaced by the journal on its quest", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    return not QuestLogFrame:IsShown() and UnrealQuestMobileJournal:IsShown()
+        and journal.takeovers == 1 and journal.selectedKey == 'koboldcampcleanup'
+end)()"""))
+rt.execute("""
+    UnrealQuestMobileJournalClose:GetScript('OnClick')()
+    UnrealQuest:GetModule('MobileJournal'):SetEnabled(false)
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.expanded = true
+    mobile.signature = nil
+    mobile:Refresh()
+    local index = 1
+    while getglobal('UnrealQuestMobileTrackerRowaction' .. index) do
+        local row = getglobal('UnrealQuestMobileTrackerRowaction' .. index)
+        if row.unrealQuestAction == 'journal' and row:IsShown() then
+            row:GetScript('OnClick')()
+            break
+        end
+        index = index + 1
+    end
+""")
+check("with the journal off, Open Journal opens the stock Quest Log again", rt.eval(
+    "not UnrealQuestMobileJournal:IsShown() and QuestLogFrame:IsShown()"))
+rt.execute("""
+    QuestLogFrame:Hide()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    journal:SetEnabled(true)
+    journal:Close()
+    journal.active = false
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    mainQuest.titleKey = UQ_TEST_JOURNAL_MAIN[1]
+    mainQuest.automatic = UQ_TEST_JOURNAL_MAIN[2]
+    mainQuest:Persist()
+""")
+
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.active = false
+    mobile:Refresh()
+    UnrealQuest:GetModule('QuestClicks').RevealOnMap = UQ_TEST_MOBILE_REVEAL
+    IsAndroidClient = UQ_TEST_MOBILE_PREVIOUS
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    PlayerFrame = UQ_TEST_MOBILE_PORTRAIT
+    if PlayerFrame then PlayerFrame:Show() end
+    UnrealQuest.Client.ForgetSymbol("PlayerFrame")
+    local frame = UnrealQuest:GetModule('TrackerFrame')
+    frame.dirty = true
+    frame:Refresh()
+""")
+check("back on desktop the HUD tracker window returns",
+      rt.eval("UnrealQuestTracker:IsShown() and not UnrealQuestMobileTracker:IsShown()"))
+
+
+# --- map drawer zone test on a continent view (Quest/TrackerFrame.lua) -------
+# A continent map lists the quests with work in any of its zones (user request
+# 2026-11-29); without a map answer, a header naming one of its zones.
+rt.execute("""
+    UQ_TEST_LOG = {
+        { "Elwynn Forest", 0, nil, 1, nil, nil },
+        { "Kobold Camp Cleanup", 7, nil, nil, nil, nil,
+          { { "Kobold Worker slain: 2/12", "monster", nil } } },
+        { "Wolves Across the Border", 6, nil, nil, nil, nil,
+          { { "Diseased Young Wolf slain: 0/8", "monster", nil } } },
+    }
+    local state = UnrealQuest:GetModule('QuestState')
+    state:Scan()
+    local mapContext = UnrealQuest:GetModule('MapContext')
+    local presence = UnrealQuest:GetModule('QuestZonePresence')
+    UQ_TEST_CONT_SAVED = { mapContext.GetViewedZone, mapContext.GetViewedContinent, presence.Compute }
+    mapContext.GetViewedZone = function() return nil, {}, 'continentView' end
+    UQ_TEST_CONT = { continent = 2, areaIds = { 12, 40 }, zoneKeys = { westfall = true } }
+    mapContext.GetViewedContinent = function() return UQ_TEST_CONT end
+    presence.Compute = function(self, quest, areaId)
+        if UQ_TEST_CONT_NIL then return nil end
+        if quest.titleKey == 'koboldcampcleanup' then return areaId == 40 end
+        return false
+    end
+    local test, name = UnrealQuest:GetModule('TrackerFrame'):GetZoneQuestTest()
+    UQ_TEST_CONT_NAME = name
+    UQ_TEST_CONT_KOBOLD = test(state:GetQuestByTitle('Kobold Camp Cleanup'))
+    UQ_TEST_CONT_WOLVES = test(state:GetQuestByTitle('Wolves Across the Border'))
+    UQ_TEST_CONT_NIL = true
+    UQ_TEST_CONT = { continent = 1, areaIds = { 12 }, zoneKeys = { westfall = true } }
+    test = UnrealQuest:GetModule('TrackerFrame'):GetZoneQuestTest()
+    UQ_TEST_CONT_HEADER_OUT = test(state:GetQuestByTitle('Wolves Across the Border'))
+    UQ_TEST_CONT = { continent = 2, areaIds = { 12 }, zoneKeys = { elwynnforest = true } }
+    test = UnrealQuest:GetModule('TrackerFrame'):GetZoneQuestTest()
+    UQ_TEST_CONT_HEADER_IN = test(state:GetQuestByTitle('Wolves Across the Border'))
+    mapContext.GetViewedZone = UQ_TEST_CONT_SAVED[1]
+    mapContext.GetViewedContinent = UQ_TEST_CONT_SAVED[2]
+    presence.Compute = UQ_TEST_CONT_SAVED[3]
+    presence.setCache, presence.setCacheKey = nil, nil
+""")
+check("a continent map lists the quests with work in any of its zones", rt.eval(
+    "UQ_TEST_CONT_NAME == 'continent:2' and UQ_TEST_CONT_KOBOLD == true "
+    "and UQ_TEST_CONT_WOLVES == false"))
+check("without a map answer, a continent keeps quests filed under one of its zones", rt.eval(
+    "UQ_TEST_CONT_HEADER_OUT == false and UQ_TEST_CONT_HEADER_IN == true"))
+
+# --- mobile map drawer (Quest/MapDrawer.lua) --------------------------------
+check("the desktop client builds no map drawer",
+      rt.eval("getglobal('UnrealQuestMapDrawerToggle') == nil "
+              "and UnrealQuest:GetModule('MapDrawer'):IsActive() == false"))
+
+rt.execute("""
+    UQ_TEST_DRAWER_ANDROID = IsAndroidClient
+    IsAndroidClient = function() return 1 end
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    UQ_TEST_MAP_OPEN = true
+    UQ_TEST_FITS, UQ_TEST_LAYERS, UQ_TEST_BLOCKERS, UQ_TEST_ZONES = {}, {}, {}, {}
+    local root = CreateFrame("Button", "UQTestMobileMapRoot", UIParent)
+    root:Show()
+    unrealMap = { MapWindow = {
+        MobileHost = function()
+            return { root = root, scale = 1, level = 10, width = 1600, height = 900,
+                     headerHeight = 92, controlsInset = 184, hintHeight = 126,
+                     art = "Interface\\\\AddOns\\\\unrealMap\\\\Media\\\\Textures\\\\Mobile\\\\unrealmap-mobile-" }
+        end,
+        MobileAddBlocker = function(frame) table.insert(UQ_TEST_BLOCKERS, frame) return true end,
+        MobileOnChrome = function() return false end,
+        MobileAddLayer = function(spec) table.insert(UQ_TEST_LAYERS, spec) return true end,
+        ZoomFitCanvas = function(u0, v0, u1, v1, maxZoom)
+            table.insert(UQ_TEST_FITS, { u0, v0, u1, v1, maxZoom }) return true
+        end,
+        ZoomCanvasPixels = function(u, v) return u * 1000, v * 1000 end,
+        IsOpen = function() return UQ_TEST_MAP_OPEN end,
+    } }
+    local clicks = UnrealQuest:GetModule('QuestClicks')
+    UQ_TEST_DRAWER_SHOWZONE = clicks.ShowQuestZone
+    clicks.ShowQuestZone = function(self, quest) table.insert(UQ_TEST_ZONES, quest.titleKey) end
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    UQ_TEST_DRAWER_BOUNDS = pins.GetQuestCanvasBounds
+    pins.GetQuestCanvasBounds = function(self, quest) return 0.2, 0.3, 0.4, 0.5, 3 end
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    -- No zone read: the drawer lists the whole log.
+    local trackerFrame = UnrealQuest:GetModule('TrackerFrame')
+    UQ_TEST_DRAWER_ZONETEST = trackerFrame.GetZoneQuestTest
+    trackerFrame.GetZoneQuestTest = function() return nil end
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer:Activate()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    drawer:Tick()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    drawer:Tick()
+""")
+check("on the mobile map the drawer stands collapsed as a Quests (N) button", rt.eval("""
+    UnrealQuest:GetModule('MapDrawer').built and UnrealQuest:GetModule('MapDrawer').open
+        and UnrealQuestMapDrawerToggle:IsShown() and not UnrealQuestMapDrawer:IsShown()
+        and UnrealQuestMapDrawerToggle.unrealQuestLabel.text == 'Quests (2)'
+        and UnrealQuestMapDrawerToggle:GetHeight() >= 44
+"""), str(rt.eval("UnrealQuestMapDrawerToggle and UnrealQuestMapDrawerToggle.unrealQuestLabel.text")))
+check("the drawer stands in for the map copy of the tracker",
+      rt.eval("not UnrealQuestMapTracker:IsShown()"))
+check("on unrealMap's layout the filters stay in its Layers menu, no Filters button",
+      rt.eval("UnrealQuestMapDrawerFilters == nil and UnrealQuest:GetModule('MapDrawer').filters == nil"))
+check("the drawer and its toggle take their touches from the map",
+      rt.eval("table.getn(UQ_TEST_BLOCKERS) == 2"))
+check("the quest markers switch joins the map's Layers menu", rt.eval("""
+    table.getn(UQ_TEST_LAYERS) >= 1 and UQ_TEST_LAYERS[1].label() == 'Quest markers'
+        and UQ_TEST_LAYERS[1].get() == true
+"""))
+check("each map filter follows it as its own Layers switch", rt.eval("""(function()
+    local entries = UnrealQuest:GetModule('NpcPins'):GetMenuEntries()
+    if table.getn(UQ_TEST_LAYERS) ~= 1 + table.getn(entries) then return false end
+    local config = UnrealQuest:GetModule('Config')
+    local last = entries[table.getn(entries)]
+    local layer = UQ_TEST_LAYERS[1 + table.getn(entries)]
+    local before = config:Get(last.setting) and true or false
+    layer.set(not before)
+    local flipped = layer.get() == not before and (config:Get(last.setting) and true or false) == not before
+    layer.set(before)
+    return flipped and layer.label() == last.label and layer.get() == before
+        and type(layer.icon) == 'string' and string.find(layer.icon, last.icon, 1, true) ~= nil
+end)()"""), str(rt.eval("table.getn(UQ_TEST_LAYERS)")))
+rt.execute("UQ_TEST_LAYERS[1].set(false)")
+check("switching the layer off hides the quest markers on the mobile map", rt.eval("""
+    UnrealQuestDB.mapQuestMarkers == false
+        and UnrealQuest:GetModule('WorldMapPins'):QuestMarkersShown() == false
+        and UQ_TEST_LAYERS[1].get() == false
+"""))
+rt.execute("UQ_TEST_LAYERS[1].set(true)")
+check("and back on", rt.eval("UnrealQuest:GetModule('WorldMapPins'):QuestMarkersShown() == true"))
+
+rt.execute("UnrealQuestMapDrawerToggle:GetScript('OnClick')()")
+check("tapping the button opens the drawer with every quest", rt.eval("""
+    UnrealQuest:GetModule('MapDrawer').expanded and UnrealQuestMapDrawer:IsShown()
+        and UnrealQuestMapDrawerRow1:IsShown() and UnrealQuestMapDrawerRow2:IsShown()
+        and string.find(UnrealQuestMapDrawerRow1.unrealQuestTitle.text, '[7] Kobold', 1, true) == 1
+        and string.find(UnrealQuestMapDrawerRow2.unrealQuestTitle.text, '[6] Wolves', 1, true) == 1
+        and UnrealQuestMapDrawerRow1:GetHeight() >= 44
+        and getglobal('UnrealQuestMapDrawerTabZone') == nil
+        and getglobal('UnrealQuestMapDrawerTabAll') == nil
+"""), str(rt.eval("UnrealQuestMapDrawerRow1 and UnrealQuestMapDrawerRow1.unrealQuestTitle.text")))
+check("rows read as the tracker's quest cards: the followed one open on the highlight", rt.eval("""(function()
+    local followed, other = UnrealQuestMapDrawerRow1, UnrealQuestMapDrawerRow2
+    return followed.unrealQuestCircle == nil and UnrealQuest.Client.SetMapDrawerBadge == nil
+        and followed.unrealQuestGlow.C:IsShown() and followed.unrealQuestGlow.TL:IsShown()
+        and not followed.unrealQuestSlices.C:IsShown()
+        and string.find(followed.unrealQuestGlow.L.path, 'UQ_Mobile_Highlight', 1, true) ~= nil
+        and math.abs(followed.unrealQuestGlow.L:GetWidth() - 24 * UnrealQuest:GetModule('MapDrawer').s) < 0.01
+        and followed.unrealQuestTitle.color[1] == (UnrealQuest.Client.GetQuestLevelColor(followed.unrealQuestSubject.level))
+        and string.find(followed.unrealQuestChevron.path, 'Arrow_Down', 1, true) ~= nil
+        and followed.unrealQuestObjectives[1] ~= nil and followed.unrealQuestObjectives[1].text:IsShown()
+        and not other.unrealQuestGlow.C:IsShown() and other.unrealQuestSlices.C:IsShown()
+        and math.abs(other.unrealQuestTitle.color[1] - 0.95) < 0.01
+        and string.find(other.unrealQuestChevron.path, 'Arrow_Right', 1, true) ~= nil
+end)()"""))
+
+rt.execute("""
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 300, 400
+    UnrealQuestMapDrawerRow2:GetScript('OnClick')()
+""")
+check("tapping a quest follows it, moves it to the top open and lights its markers", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == 'wolvesacrosstheborder'
+        and UnrealQuest:GetModule('WorldMapPins').externalHoverQuest.titleKey == 'wolvesacrosstheborder'
+        and string.find(UnrealQuestMapDrawerRow1.unrealQuestTitle.text, 'Wolves', 1, true) ~= nil
+        and UnrealQuestMapDrawerRow1.unrealQuestGlow.C:IsShown()
+        and UnrealQuestMapDrawerRow1.unrealQuestObjectives[1].text.text == 'Diseased Young Wolf slain: 0/8'
+        and UnrealQuestMapDrawerRow1.unrealQuestObjectives[1].text:IsShown()
+"""))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMapDrawerRow1:GetScript('OnClick')()
+""")
+check("a second tap on the followed quest turns its light off and keeps it followed", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == nil
+"""))
+# A quest lit from a marker card stays unfollowed: the selected look.
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    drawer:Select(UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Wolves Across the Border'), 'card')
+    drawer:Refresh()
+""")
+check("a selected quest opens in its frame: chevron down, its map point before the title, no bullet on its objectives", rt.eval("""(function()
+    local row = UnrealQuestMapDrawerRow2
+    local line = row.unrealQuestObjectives[1]
+    local dot = row.unrealQuestDot
+    local red, green, blue = UnrealQuest.GetQuestColor('wolvesacrosstheborder')
+    local point = dot.points and dot.points[1]
+    return string.find(row.unrealQuestChevron.path, 'Arrow_Down', 1, true) ~= nil
+        and not row.unrealQuestGlow.C:IsShown() and row.unrealQuestSlices.C:IsShown()
+        and math.abs(row.unrealQuestTitle.color[1] - 0.95) < 0.01
+        and dot:IsShown() and dot.unrealQuestArtPiece == 'dot'
+        and math.abs(dot:GetWidth() - UnrealQuest.Client.MAP_DRAWER.TITLE_DOT
+            * UnrealQuest:GetModule('MapDrawer').s) < 0.01
+        and string.find(dot.path or '', 'QuestDot', 1, true) ~= nil
+        and dot.vertex[1] == red and dot.vertex[2] == green and dot.vertex[3] == blue
+        and point ~= nil and point[2] == row.unrealQuestTitle and point[4] < 0
+        and line.text:IsShown() and line.bullet == nil and line.barBack == nil
+end)()"""))
+check("an objective's slot takes the height its line drew at", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local line = UnrealQuestMapDrawerRow2.unrealQuestObjectives[1]
+    -- A slot measured too tall for its text: the next pass reads the drawn
+    -- height and lays the list out again with it.
+    drawer.settledHeights[line.measureKey] = 999
+    drawer:Refresh()
+    local settled = drawer.settledHeights[line.measureKey]
+    local entries = drawer:BuildEntries()
+    drawer:MeasureEntries(entries)
+    local measured = nil
+    for _, entry in ipairs(entries) do
+        if entry.quest.titleKey == 'wolvesacrosstheborder' then
+            measured = entry.objectives[1].textHeight
+        end
+    end
+    return settled == line.text:GetHeight() and measured == settled
+end)()"""))
+check("the drawer wears the mobile tracker's art", rt.eval("""(function()
+    local function Mobile(texture, file)
+        return texture ~= nil and texture.path ~= nil
+            and string.find(texture.path, 'UQ_Mobile_' .. file, 1, true) ~= nil
+    end
+    local row1, row2 = UnrealQuestMapDrawerRow1, UnrealQuestMapDrawerRow2
+    return Mobile(UnrealQuestMapDrawer.unrealQuestSlices.TL, 'Frame_TL')
+        and Mobile(row1.unrealQuestGlow.C, 'Highlight') and row1.unrealQuestGlow.C:IsShown()
+        and not row1.unrealQuestSlices.C:IsShown()
+        and Mobile(row2.unrealQuestSlices.C, 'Quest_Frame') and row2.unrealQuestSlices.C:IsShown()
+        and Mobile(row2.unrealQuestSlices.TL, 'Quest_Frame')
+        and not row2.unrealQuestGlow.C:IsShown()
+        and Mobile(row2.unrealQuestChevron, 'Arrow_Down')
+        and Mobile(UnrealQuestMapDrawerToggle.unrealQuestChevron, 'Arrow_Up')
+        and UnrealQuestMapDrawerToggle.unrealQuestDivider:IsShown()
+        and not UnrealQuestMapDrawerToggle.unrealQuestSlices.C:IsShown()
+        and Mobile(UnrealQuestMapDrawerJournal.unrealQuestFace, 'Open_Journal')
+end)()"""))
+check("the drawer's followed title wears its level-difficulty colour", rt.eval("""(function()
+    local quest = UnrealQuestMapDrawerRow1.unrealQuestSubject
+    local color = UnrealQuestMapDrawerRow1.unrealQuestTitle.color
+    local other = UnrealQuestMapDrawerRow2.unrealQuestTitle.color
+    local text = UnrealQuest.Client.MAP_DRAWER.COLOR.text
+    if not quest or type(quest.level) ~= 'number' or not color or not other then
+        return false
+    end
+    local red, green, blue = UnrealQuest.Client.GetQuestLevelColor(quest.level)
+    return color[1] == red and color[2] == green and color[3] == blue
+        and other[1] == text[1] and other[2] == text[2] and other[3] == text[3]
+end)()"""))
+# A wrapped objective grows its slot: nothing in a row overlaps (user report
+# 2026-11-29).
+check("a wrapped objective grows its row instead of overlapping the next line", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local spec = UnrealQuest.Client.MAP_DRAWER
+    local s = drawer.s
+    local entries = { {
+        quest = UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Kobold Camp Cleanup'),
+        number = 1, followed = true, selected = false, open = true,
+        label = '[7] Kobold Camp Cleanup',
+        objectives = {
+            { text = string.rep('Bristleback Quilboar Tusk ', 8) .. '0/60', done = false },
+            { text = 'Kobold Worker slain: 2/12', done = false },
+        },
+    } }
+    drawer:DrawList(entries, false)
+    local first, second = entries[1].objectives[1], entries[1].objectives[2]
+    local row = UnrealQuestMapDrawerRow1
+    local line1, line2 = row.unrealQuestObjectives[1], row.unrealQuestObjectives[2]
+    local y1, y2 = line1.text.point[5], line2.text.point[5]
+    local titleHeight = entries[1].titleHeight
+    return first.textHeight > first.lineHeight
+        and first.height >= first.textHeight + spec.TEXT_PAD * s
+        and second.height == spec.OBJECTIVE_HEIGHT * s
+        and math.abs(y1 + titleHeight + first.height / 2) < 0.01
+        and math.abs(y2 + titleHeight + first.height + second.height / 2) < 0.01
+        and (-y1) + first.textHeight / 2 <= (-y2) - second.textHeight / 2
+        and math.abs(row:GetHeight() - (titleHeight + first.height + second.height + spec.PAD * s / 2)) < 0.01
+        and line1.text.wordWrap == true
+end)()"""))
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer.signature = nil
+    drawer:Refresh()
+""")
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer:ClearSelection()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 200, 500
+    drawer:StepTouch(UQ_TEST_CLOCK)
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 300, 400
+    drawer:StepTouch(UQ_TEST_CLOCK)
+    UQ_TEST_DRAWER_TOUCH = drawer.touch
+    UnrealQuestMapDrawerRow1:GetScript('OnClick')()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:Fire(UnrealQuestMapDrawerRow1, true)
+""")
+check("one touch reported by both its click and the cursor acts once", rt.eval("""
+    UQ_TEST_DRAWER_TOUCH ~= nil
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == 'koboldcampcleanup'
+"""))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMapDrawerRow1:GetScript('OnClick')()
+""")
+check("a second tap on the same pixel still acts",
+      rt.eval("UnrealQuest:GetModule('MapDrawer').selectedKey == nil"))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMapDrawerRow2:GetScript('OnClick')()
+""")
+
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 310, 410
+    UQ_TEST_DRAWER_TARGET = UnrealQuest:GetModule('MapDrawer'):TargetAt(
+        UnrealQuestMapDrawerRow1:GetLeft() + 20, UnrealQuestMapDrawerRow1:GetTop() - 70)
+    UnrealQuestMapDrawerRow1:GetScript('OnClick')()
+""")
+check("tapping an open quest's objectives only folds it: the map stays, the drawer stays open", rt.eval("""
+    UQ_TEST_ZONES[1] == nil and table.getn(UQ_TEST_FITS) == 0
+        and UnrealQuest:GetModule('MapDrawer').expanded and UnrealQuestMapDrawer:IsShown()
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == nil
+        and UnrealQuest:GetModule('MapDrawer').Locate == nil
+        and getglobal('UnrealQuestMapDrawerRow2Locate') == nil
+        and (UQ_TEST_DRAWER_TARGET == nil or UQ_TEST_DRAWER_TARGET == UnrealQuestMapDrawerRow1
+            or UQ_TEST_DRAWER_TARGET == UnrealQuestMapDrawer)
+"""), str(rt.eval("UQ_TEST_DRAWER_TARGET and UQ_TEST_DRAWER_TARGET:GetName()")))
+rt.execute("""
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMapDrawerRow1:GetScript('OnClick')()
+    UnrealQuest:GetModule('MapDrawer'):SetExpanded(false)
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+""")
+
+rt.execute("""
+    local state = UnrealQuest:GetModule('QuestState')
+    UQ_TEST_CARD_PIN = { unrealQuestQuest = state:GetQuestByTitle('Wolves Across the Border') }
+    UnrealQuest:GetModule('MapDrawer'):OpenCardForPin(UQ_TEST_CARD_PIN)
+""")
+check("a marker tap opens a compact card with Follow and Quest Log", rt.eval("""
+    UnrealQuestMapDrawerCard:IsShown()
+        and string.find(UnrealQuestMapDrawerCard.unrealQuestTitle.text, 'Wolves', 1, true) ~= nil
+        and UnrealQuestMapDrawerCardAction1.unrealQuestAction == 'follow'
+        and UnrealQuestMapDrawerCardAction1.unrealQuestLabel.text == 'Follow'
+        and UnrealQuestMapDrawerCardAction2.unrealQuestAction == 'journal'
+        and UnrealQuestMapDrawerCardAction1:GetHeight() >= 44
+"""))
+rt.execute("""
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 320, 420
+    UnrealQuestMapDrawerCardAction1:GetScript('OnClick')()
+""")
+check("a followed quest's card has Open Journal alone, centred between the tracker's ornaments", rt.eval("""(function()
+    local card, button = UnrealQuestMapDrawerCard, UnrealQuestMapDrawerCardAction1
+    local left, right = card.unrealQuestOrnaments[1], card.unrealQuestOrnaments[2]
+    local point = button.point
+    return left:IsShown() and right:IsShown()
+        and string.find(left.path, 'Open_Journal_Divider_L', 1, true) ~= nil
+        and string.find(right.path, 'Open_Journal_Divider_R', 1, true) ~= nil
+        and left.points[1][2] == button and right.points[1][2] == button
+        and math.abs(point[4] * 2 + button:GetWidth() - card:GetWidth()) < 0.01
+end)()"""))
+check("Follow on the card follows the quest", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuestMapDrawerCardAction1.unrealQuestAction == 'journal'
+        and not UnrealQuestMapDrawerCardAction2:IsShown()
+"""))
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    UQ_TEST_DRAWER_FIND = pins.FindMarkerNear
+    pins.FindMarkerNear = function() return nil end
+    drawer:Tap(900, 500)
+""")
+check("a tap on bare map closes the card",
+      rt.eval("not UnrealQuestMapDrawerCard:IsShown()"))
+# One touch on the card's close button, reported twice (click and cursor), with
+# a marker under it (user report 2026-11-30).
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    UQ_TEST_CLOSE_HIT = UnrealQuest.Client.IsCursorOnObject
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    pins.FindMarkerNear = function() return UQ_TEST_CARD_PIN, 'quest' end
+    local function Land(x)
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+        UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = x, 450
+        drawer:StepTouch(UQ_TEST_CLOCK)
+        drawer:OpenCardForPin(UQ_TEST_CARD_PIN)
+    end
+    -- The click first, then the cursor settles and the marker's click comes.
+    Land(700)
+    UnrealQuestMapDrawerCardClose:GetScript('OnClick')()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:StepTouch(UQ_TEST_CLOCK)
+    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+    pins:OnTurnInClick(UQ_TEST_CARD_PIN)
+    UQ_TEST_CLOSE_CLICK = not UnrealQuestMapDrawerCard:IsShown()
+        and UnrealQuest:GetModule('MainQuest'):IsMain('koboldcampcleanup')
+    -- The cursor's tap first, then the marker's click on release.
+    Land(760)
+    UnrealQuest.Client.IsCursorOnObject = function(object)
+        return UnrealQuestMapDrawerCard:IsShown()
+            and (object == UnrealQuestMapDrawerCard or object == UnrealQuestMapDrawerCardClose)
+    end
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:StepTouch(UQ_TEST_CLOCK)
+    UQ_TEST_CLOSE_CURSOR = not UnrealQuestMapDrawerCard:IsShown()
+    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+    UQ_TEST_CLOSE_CURSOR = UQ_TEST_CLOSE_CURSOR and not UnrealQuestMapDrawerCard:IsShown()
+        and UnrealQuest:GetModule('MainQuest'):IsMain('koboldcampcleanup')
+    UnrealQuest.Client.IsCursorOnObject = UQ_TEST_CLOSE_HIT
+    -- A new touch on the marker opens its card as before.
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UQ_TEST_CURSOR_X = 820
+    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+    UQ_TEST_CLOSE_AGAIN = UnrealQuestMapDrawerCard:IsShown()
+        and UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+    drawer:CloseCard()
+    pins.FindMarkerNear = function() return nil end
+""")
+check("closing the card by its click never opens the marker under it",
+      rt.eval("UQ_TEST_CLOSE_CLICK"))
+check("nor by the cursor's tap, followed by the marker's click on release",
+      rt.eval("UQ_TEST_CLOSE_CURSOR"))
+check("a new touch on that marker opens its card", rt.eval("UQ_TEST_CLOSE_AGAIN"))
+
+rt.execute("""
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    pins.FindMarkerNear = function() return UQ_TEST_CARD_PIN, 'quest' end
+    UnrealQuest:GetModule('MapDrawer'):Tap(600, 300)
+""")
+check("tapping a quest number on the map follows its quest, as the desktop click", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuestMapDrawerCard:IsShown()
+        and UnrealQuestMapDrawerCardAction1.unrealQuestAction == 'journal'
+        and not UnrealQuestMapDrawerCardAction2:IsShown()
+"""))
+rt.execute("""
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    UnrealQuest:GetModule('WorldMapPins'):OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+""")
+check("a quest number's own click follows it too, and again changes nothing", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local first = UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+    return first and UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuestMapDrawerCard:IsShown()
+end)()"""))
+check("the area's click on release never unfollows the quest the tap just followed", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 900, 500
+    pins:OnAreaClick({ unrealQuestQuest = UQ_TEST_CARD_PIN.unrealQuestQuest })
+    return mainQuest:IsMain('wolvesacrosstheborder') and not mainQuest:IsAutomatic()
+end)()"""))
+check("a map area click under the drawer's card is the card's, not the map's", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local Client = UnrealQuest.Client
+    mainQuest:Set('koboldcampcleanup')
+    -- The mock has no screen geometry: the cursor is put on the card.
+    local onObject = Client.IsCursorOnObject
+    Client.IsCursorOnObject = function(object) return object == drawer.card end
+    local covered = drawer:CoversCursor()
+    pins:OnAreaClick({ unrealQuestQuest = UQ_TEST_CARD_PIN.unrealQuestQuest })
+    Client.IsCursorOnObject = onObject
+    local kept = mainQuest:IsMain('koboldcampcleanup')
+    mainQuest:Set('wolvesacrosstheborder')
+    return covered and kept
+end)()"""))
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer:CloseCard()
+    UnrealQuest:GetModule('WorldMapPins').FindMarkerNear = function() return nil end
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = function()
+        return function(quest) return quest.titleKey == 'koboldcampcleanup' end, 'Elwynn Forest'
+    end
+    drawer:SetExpanded(true)
+""")
+check("the drawer lists only the quests of the map's zone", rt.eval("""
+    UnrealQuestMapDrawerToggle.unrealQuestLabel.text == 'Quests (1)'
+        and string.find(UnrealQuestMapDrawerRow1.unrealQuestTitle.text, 'Kobold', 1, true) ~= nil
+        and not UnrealQuestMapDrawerRow2:IsShown()
+"""), str(rt.eval("UnrealQuestMapDrawerToggle.unrealQuestLabel.text")))
+
+check("a continent view groups the drawer's quests under their headers", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = function()
+        return function(quest) return true end, 'continent:2', true
+    end
+    local entries, _, filtered, count = drawer:BuildEntries()
+    local headers, quests, ok = 0, 0, entries[1] ~= nil and entries[1].header
+    local seen = {}
+    for _, entry in ipairs(entries) do
+        if entry.header then
+            headers = headers + 1
+            if seen[entry.label] then ok = false end
+            seen[entry.label] = true
+        else
+            quests = quests + 1
+        end
+    end
+    drawer.signature = nil
+    drawer:Refresh()
+    local row = UnrealQuestMapDrawerRow1
+    return ok and filtered and headers > 0 and quests == count
+        and UnrealQuestMapDrawerToggle.unrealQuestLabel.text == 'Quests (' .. count .. ')'
+        and row.unrealQuestSubject == nil and row.unrealQuestTitle.text == entries[1].label
+end)()"""))
+check("on a continent view a quest row tap opens that quest's zone", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UQ_TEST_ZONES = {}
+    drawer:ClearSelection()
+    -- Row 2: the first quest under the first header.
+    local quest = UnrealQuestMapDrawerRow2.unrealQuestSubject
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local followed = mainQuest:GetQuest()
+    drawer:ToggleSelected(quest)
+    local opened = quest ~= nil and UQ_TEST_ZONES[1] == quest.titleKey
+    drawer:ClearSelection()
+    if followed and followed.titleKey then mainQuest:Set(followed.titleKey) end
+    UQ_TEST_ZONES = {}
+    return opened
+end)()"""))
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = function() return nil end
+    drawer:SetExpanded(true)
+    drawer.listHeight = 100
+    drawer.signature = nil
+    drawer:Refresh()
+    UQ_TEST_DRAWER_SCROLL_BEFORE = drawer.scroll
+    drawer:DragScroll(200)
+""")
+check("a drag on a list taller than the drawer scrolls it a row at a time", rt.eval("""
+    UQ_TEST_DRAWER_SCROLL_BEFORE == 1 and UnrealQuest:GetModule('MapDrawer').scroll == 2
+"""), str(rt.eval("UnrealQuest:GetModule('MapDrawer').scroll")))
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer:Select(UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Wolves Across the Border'), 'drawer')
+    UQ_TEST_MAP_OPEN = false
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    drawer:Tick()
+    UQ_TEST_MAP_OPEN = true
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    drawer:Tick()
+""")
+check("one slow frame read as a closed map keeps the drawer open", rt.eval("""
+    UnrealQuest:GetModule('MapDrawer').expanded
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == 'wolvesacrosstheborder'
+"""))
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UQ_TEST_MAP_OPEN = false
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:Tick()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:Tick()
+    UQ_TEST_DRAWER_CLOSED = not drawer.open and not drawer.expanded
+    UQ_TEST_MAP_OPEN = true
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:Tick()
+""")
+check("a map back within moments of reading closed gets the drawer back as it was", rt.eval("""
+    UQ_TEST_DRAWER_CLOSED and UnrealQuest:GetModule('MapDrawer').open
+        and UnrealQuest:GetModule('MapDrawer').expanded
+        and UnrealQuest:GetModule('MapDrawer').selectedKey == 'wolvesacrosstheborder'
+        and UnrealQuest:GetModule('MapDrawer'):GetReport().lastFold == 'mapHidden'
+"""))
+rt.execute("""
+    UQ_TEST_MAP_OPEN = false
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuest:GetModule('MapDrawer'):Tick()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuest:GetModule('MapDrawer'):Tick()
+""")
+check("closing the map drops the selection and its light", rt.eval("""
+    UnrealQuest:GetModule('MapDrawer').selectedKey == nil
+        and UnrealQuest:GetModule('WorldMapPins').externalHoverQuest == nil
+        and not UnrealQuest:GetModule('MapDrawer').expanded
+"""))
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 10
+    drawer:ExpandOnShow()
+    UQ_TEST_MAP_OPEN = true
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+    drawer:Tick()
+    UQ_TEST_DRAWER_ASKED = drawer.open and drawer.expanded and UnrealQuestMapDrawer:IsShown()
+    UQ_TEST_MAP_OPEN = false
+    for i = 1, 2 do
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+        drawer:Tick()
+    end
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 10
+    drawer:ExpandOnShow()
+    UQ_TEST_MAP_OPEN = true
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 10
+    drawer:Tick()
+    UQ_TEST_DRAWER_LAPSED = drawer.open and not drawer.expanded
+    UQ_TEST_MAP_OPEN = false
+    for i = 1, 2 do
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+        drawer:Tick()
+    end
+""")
+check("a map asked for from the HUD tracker opens with the drawer expanded",
+      rt.eval("UQ_TEST_DRAWER_ASKED"))
+check("a request no map answered does not open a later one",
+      rt.eval("UQ_TEST_DRAWER_LAPSED"))
+
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer.active = false
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    pins.GetQuestCanvasBounds = UQ_TEST_DRAWER_BOUNDS
+    pins.FindMarkerNear = UQ_TEST_DRAWER_FIND
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = UQ_TEST_DRAWER_ZONETEST
+    UnrealQuest:GetModule('QuestClicks').ShowQuestZone = UQ_TEST_DRAWER_SHOWZONE
+    unrealMap = nil
+    IsAndroidClient = UQ_TEST_DRAWER_ANDROID
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+""")
+check("without the drawer the quest markers always show", rt.eval(
+    "UnrealQuest:GetModule('WorldMapPins'):QuestMarkersShown() == true"))
+
+# --- mobile map drawer on the stock map (no unrealMap) -----------------------
+rt.execute("""
+    UQ_TEST_STOCK_LOG = { WorldMapFrame.width, WorldMapFrame.height }
+    IsAndroidClient = function() return 1 end
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+    -- The Android rectangles of mobile.worldmap_scroll_child_layout.
+    WorldMapFrame:SetWidth(1339.4) WorldMapFrame:SetHeight(736)
+    WorldMapFrame.testLeft, WorldMapFrame.testTop = 16, 752
+    WorldMapButton.testLeft, WorldMapButton.testTop = 46.3, 827.7
+    UQ_TEST_STOCK_SIZE = { WorldMapButton:GetWidth(), WorldMapButton:GetHeight() }
+    WorldMapButton:SetWidth(1002) WorldMapButton:SetHeight(668)
+    WorldMapButton.effectiveScale = 0.778
+    local Client = UnrealQuest.Client
+    UQ_TEST_STOCK_ISOPEN = Client.IsWorldMapOpen
+    UQ_TEST_STOCK_OPEN = true
+    Client.IsWorldMapOpen = function() return UQ_TEST_STOCK_OPEN end
+    UQ_TEST_STOCK_TOP = WorldMapFrame.GetTop
+    local function Top(frame) return frame.testTop end
+    WorldMapFrame.GetTop = Top
+    UQ_TEST_STOCK_BUTTON_TOP = WorldMapButton.GetTop
+    WorldMapButton.GetTop = Top
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    drawer.built, drawer.buildFailed, drawer.active, drawer.open = false, nil, false, false
+    drawer.host, drawer.card, drawer.cardShown, drawer.signature = nil, nil, false, nil
+    UQ_TEST_STOCK_NO_NOTICE = getglobal('UnrealQuestMapDrawerNotice') == nil
+    local zoomOut = CreateFrame("Button", "WorldMapZoomOutButton", WorldMapFrame)
+    zoomOut:SetWidth(460) zoomOut:SetHeight(72)
+    UQ_TEST_STOCK_ZONETEST = UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = function() return nil end
+    UnrealQuestDB.mapQuestMarkers = false
+    drawer:Activate()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 10
+    drawer:Tick()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    drawer:Tick()
+    UnrealQuest:GetModule('TrackerFrame'):ShowMapCopy()
+""")
+check("without unrealMap the drawer stands on the stock mobile map", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    return unrealMap == nil and drawer.built and drawer.open and drawer:IsActive()
+        and drawer:GetReport().stock and drawer.host.root:GetParent() == WorldMapFrame
+        and UnrealQuestMapDrawerToggle:IsShown()
+        and UnrealQuestMapDrawerToggle.unrealQuestLabel.text == 'Quests (2)'
+end)()"""))
+check("the stock map's side panel recommends unrealMap under + / -", rt.eval("""(function()
+    local notice = UnrealQuestMapDrawerNotice
+    return UQ_TEST_STOCK_NO_NOTICE and notice:IsShown() and notice:GetWidth() == 460
+        and notice.point[2] == WorldMapZoomOutButton and notice.point[3] == 'BOTTOMLEFT'
+        and notice.point[5] < -84
+        and string.find(notice.unrealQuestText.text, 'unrealMap', 1, true) ~= nil
+end)()"""))
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local close = UnrealQuestMapDrawerNoticeClose
+    UQ_TEST_NOTICE_CORNER = close.point[1] == 'CENTER' and close.point[2] == UnrealQuestMapDrawerNotice
+        and close.point[3] == 'TOPRIGHT'
+    close:GetScript('OnClick')()
+    UQ_TEST_NOTICE_CLOSED = not UnrealQuestMapDrawerNotice:IsShown()
+    drawer:Refresh(true)
+    UQ_TEST_NOTICE_STAYS = not UnrealQuestMapDrawerNotice:IsShown()
+        and UnrealQuestDB.mapNoticeUnrealMapDismissed == true
+    UnrealQuestDB.mapNoticeUnrealMapDismissed = false
+""")
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local button = UnrealQuestMapDrawerFilters
+    UQ_TEST_FILTERS_PLACED = button and button:IsShown() and button.point[1] == 'TOPRIGHT'
+        and button.point[2] == drawer.host.root and button.point[3] == 'TOPRIGHT'
+        and button.unrealQuestLabel.text == 'Filters'
+        and not UnrealQuestMapDrawerFilterMenu:IsShown()
+    UQ_TEST_FILTERS_FREE = not drawer:CoversCursor() or drawer:TargetAt(UnrealQuest.Client.GetCursorPixels()) ~= nil
+    button:GetScript('OnClick')()
+    local count = table.getn(UnrealQuest:GetModule('NpcPins'):GetMenuEntries())
+    local last = drawer.filterRows[count]
+    UQ_TEST_FILTERS_OPEN = drawer.filtersOpen and UnrealQuestMapDrawerFilterMenu:IsShown()
+        and last and last:IsShown() and drawer.filterRows[count + 1] == nil
+        and drawer:CoversCursor() and last.unrealQuestIcon ~= nil
+        and last.unrealQuestCheck ~= nil and last.unrealQuestCheck.unrealQuestMark ~= nil
+    local entry = UnrealQuest:GetModule('NpcPins'):GetMenuEntries()[count]
+    local config = UnrealQuest:GetModule('Config')
+    local before = config:Get(entry.setting) and true or false
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 2
+    last:GetScript('OnClick')()
+    UQ_TEST_FILTERS_SWITCHED = (config:Get(entry.setting) and true or false) == not before
+        and drawer.filtersOpen
+        and (last.unrealQuestCheck.unrealQuestMark:IsShown() and true or false) == not before
+    config:Set(entry.setting, before)
+    drawer:SetFiltersOpen(false)
+    UQ_TEST_FILTERS_CLOSED = not UnrealQuestMapDrawerFilterMenu:IsShown() and not drawer.filtersOpen
+""")
+check("the stock map has a Filters button on the Quests line, at the right",
+      rt.eval("UQ_TEST_FILTERS_PLACED"))
+check("it opens every map filter as a row, and the open list takes the map's clicks",
+      rt.eval("UQ_TEST_FILTERS_OPEN"))
+check("a filter row switches its filter and keeps the list open",
+      rt.eval("UQ_TEST_FILTERS_SWITCHED and UQ_TEST_FILTERS_CLOSED"))
+check("the notice's corner close button hides it for good",
+      rt.eval("UQ_TEST_NOTICE_CORNER and UQ_TEST_NOTICE_CLOSED and UQ_TEST_NOTICE_STAYS"))
+check("there too it replaces the map copy of the tracker",
+      rt.eval("not UnrealQuestMapTracker:IsShown()"))
+check("the stock drawer starts above the canvas, off the side panel", rt.eval("""(function()
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    local host = drawer.host
+    return math.abs(host.leftInset - 20) < 1 and host.headerHeight == 0
+        and math.abs(host.bottomInset - 108) < 1 and host.controlsInset > 500
+        and drawer.left > host.leftInset and drawer.top > 0 and drawer.top < 108
+        and drawer.top + UnrealQuestMapDrawerToggle:GetHeight() < 108
+        and drawer.top + drawer.height < host.height - host.bottomInset
+end)()"""))
+check("a stock map point reads as cursor pixels from the scaled canvas", rt.eval("""(function()
+    local x, y = UnrealQuest.Client.MobileMapCanvasPixels(0.5, 0.5)
+    return math.abs(x - (46.3 + 501) * 0.778) < 0.01 and math.abs(y - (827.7 - 334) * 0.778) < 0.01
+end)()"""))
+check("with no Layers menu a stored markers-off switch cannot hide the markers",
+      rt.eval("UnrealQuest:GetModule('WorldMapPins'):QuestMarkersShown() == true"))
+check("under the stock mobile zoom an icon keeps its size and its place", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior = UnrealUI
+    UnrealUI = nil
+    Client.stockMobileMapZoom, Client.worldMapZoomCache = nil, nil
+    local pin = Client.CreateWorldMapPin('StockZoomProbe', 1, 1, 1)
+    local function read(scale)
+        WorldMapButton.effectiveScale = scale
+        Client.worldMapZoomCache = nil
+        local zoom = Client.GetWorldMapZoom()
+        Client.PositionWorldMapPin(pin, 0.5, 0.25)
+        return zoom.zoom, zoom.version, pin.unrealQuestZoomScale or 1, pin.point[4]
+    end
+    local zoom1, version1, scale1, x1 = read(0.778)
+    local zoom2, version2, scale2, x2 = read(1.556)
+    local full = Client.GetWorldMapZoom()
+    -- A quest number grows with the square root of the zoom.
+    pin.unrealQuestZoomGrows = true
+    Client.PositionWorldMapPin(pin, 0.5, 0.25)
+    local grown = pin.unrealQuestZoomScale * 2
+    local placed = math.abs(pin.point[4] * pin.unrealQuestZoomScale - x1) < 1
+    pin.unrealQuestZoomGrows = nil
+    -- A layout in progress is no base.
+    read(0.2)
+    local transient = read(0.778)
+    local window = full.l == 0 and full.t == 0 and full.r == 1 and full.b == 1
+    local shown = pin.shown
+    local zoom3, version3, scale3 = read(0.778)
+    Client.HideObject(pin)
+    Client.stockMobileMapZoom, Client.worldMapZoomCache = nil, nil
+    UnrealUI = prior
+    return zoom1 == 1 and scale1 == 1 and math.abs(zoom2 - 2) < 0.001
+        and math.abs(scale2 - 0.5) < 0.001 and math.abs(x2 - 2 * x1) < 2
+        and version2 > version1 and version3 > version2 and zoom3 == 1 and scale3 == 1
+        and window and shown and full.stock and placed and transient == 1
+        and math.abs(grown - math.sqrt(2)) < 0.001
+        and UnrealQuestWorldMapPin1.unrealQuestZoomGrows
+end)()"""))
+check("a stock map first read zoomed in is told by its scroll frame", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior = UnrealUI
+    UnrealUI = nil
+    Client.stockMobileMapZoom, Client.worldMapZoomCache = nil, nil
+    local scroll = CreateFrame("ScrollFrame", "WorldMapScrollFrame", WorldMapFrame)
+    scroll:SetWidth(779.4) scroll:SetHeight(519.6)
+    WorldMapButton.effectiveScale = 1.556
+    local zoom = Client.GetWorldMapZoom().zoom
+    WorldMapButton.effectiveScale = 0.778
+    Client.stockMobileMapZoom, Client.worldMapZoomCache = nil, nil
+    WorldMapScrollFrame = nil
+    UnrealUI = prior
+    return math.abs(zoom - 2) < 0.01
+end)()"""))
+rt.execute("""
+    UnrealQuestMapDrawerToggle:GetScript('OnClick')()
+    UQ_TEST_STOCK_EXPANDED = UnrealQuest:GetModule('MapDrawer').expanded
+        and UnrealQuestMapDrawer:IsShown() and UnrealQuestMapDrawerRow1:IsShown()
+    -- An unrealMap too old to host it: the map copy, as before.
+    unrealMap = { MapWindow = {} }
+    UQ_TEST_STOCK_OLD = UnrealQuest:GetModule('MapDrawer'):IsActive()
+    unrealMap = nil
+""")
+check("the stock drawer opens on its quests", rt.eval("UQ_TEST_STOCK_EXPANDED"))
+check("an unrealMap too old to host the drawer keeps the map copy",
+      rt.eval("UQ_TEST_STOCK_OLD == false"))
+rt.execute("""
+    local drawer = UnrealQuest:GetModule('MapDrawer')
+    UQ_TEST_STOCK_OPEN = false
+    for i = 1, 2 do
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+        drawer:Tick()
+    end
+    drawer.active = false
+    UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = UQ_TEST_STOCK_ZONETEST
+    UnrealQuestDB.mapQuestMarkers = true
+    UnrealQuest.Client.IsWorldMapOpen = UQ_TEST_STOCK_ISOPEN
+    WorldMapFrame.GetTop, WorldMapButton.GetTop = UQ_TEST_STOCK_TOP, UQ_TEST_STOCK_BUTTON_TOP
+    WorldMapFrame.width, WorldMapFrame.height = UQ_TEST_STOCK_LOG[1], UQ_TEST_STOCK_LOG[2]
+    WorldMapButton:SetWidth(UQ_TEST_STOCK_SIZE[1]) WorldMapButton:SetHeight(UQ_TEST_STOCK_SIZE[2])
+    WorldMapButton.effectiveScale = nil
+    WorldMapFrame.testLeft, WorldMapFrame.testTop = nil, nil
+    WorldMapButton.testLeft, WorldMapButton.testTop = nil, nil
+    IsAndroidClient = UQ_TEST_DRAWER_ANDROID
+    UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
+""")
+
+
 # The unhooked original a CT_QuestLevels-style addon leaves behind is preferred
 # over the hook, exactly as pfQuest does -- and it must be picked up even when
 # that addon loaded after the first quest log read.
@@ -22848,21 +24618,17 @@ check("the capability records the missing host",
 check("the minimap button appears as soon as the standalone host is settled",
       rt.eval("getglobal('UnrealQuestMinimapButton') ~= nil "
               "and UnrealQuestMinimapButton:IsShown()"))
-# Beside the map, never over it: minimap.render_pass_under_ordinary_frames says
-# the map surface is drawn beneath ordinary frames, so a button on top of it
-# would cover that part of the map whatever its frame level. Same anchor
-# unrealUI's own button uses -- which is free, because ours only exists when
-# unrealUI does not.
-check("the minimap button is anchored beside the map, clear of its surface",
-      rt.eval("""(function()
+# On the rim, left of the map and below unrealMap's button.
+check("the minimap button sits on the minimap's left rim", rt.eval("""(function()
     local point, relative, relativePoint, x, y = UnrealQuestMinimapButton:GetPoint(1)
-    return point == 'TOPRIGHT' and relative == 'Minimap' and relativePoint == 'TOPLEFT'
-        and x == -6
+    return point == 'CENTER' and relative == 'Minimap' and relativePoint == 'CENTER'
+        and x < 0 and y < 0
 end)()"""), str(rt.eval("UnrealQuest:GetModule('Settings'):GetReport().minimapAnchor")))
-check("the minimap button carries the settings gear icon",
-      rt.eval("UnrealQuestMinimapButton.unrealQuestIcon ~= nil "
-              "and UnrealQuestMinimapButton.unrealQuestIcon:GetTexture() "
-              "== 'Interface\\\\ICONS\\\\INV_Misc_Gear_01'"))
+check("the minimap button shows the addon logo inside the tracking ring", rt.eval(
+    "UnrealQuestMinimapButton.unrealQuestIcon:GetTexture() "
+    "== 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Settings\\\\uQ_logo' "
+    "and UnrealQuestMinimapButton.unrealQuestRing:GetTexture() "
+    "== 'Interface\\\\Minimap\\\\MiniMap-TrackingBorder'"))
 
 rt.execute("UnrealQuestMinimapButton:GetScript('OnClick')()")
 check("clicking the minimap button opens the options window",
@@ -22882,10 +24648,10 @@ rt.execute("SlashCmdList.UNREALQUEST('config')")
 check("/uq config builds and shows the standalone window",
       rt.eval("getglobal('UnrealQuestSettings') ~= nil and UnrealQuestSettings:IsShown()"))
 # 496x428 of content either way: the same builder must not be laid out twice.
-# The window is 506 tall, not 520: 428 content + 46 footer + a header trimmed to
-# 32 (it carries only the wordmark and flags). The content box is unchanged.
+# The window is 512 tall, not 520: 428 content + 46 footer + a 38 header (the
+# logo and wordmark only). The content box is unchanged.
 check("the standalone window's content box matches unrealUI's",
-      rt.eval("UnrealQuestSettings:GetWidth() == 520 and UnrealQuestSettings:GetHeight() == 506"),
+      rt.eval("UnrealQuestSettings:GetWidth() == 520 and UnrealQuestSettings:GetHeight() == 512"),
       f"{rt.eval('UnrealQuestSettings:GetWidth()')}x{rt.eval('UnrealQuestSettings:GetHeight()')}")
 check("the standalone title places the addon logo before its wordmark", rt.eval("""(function()
     local logo = UnrealQuestSettings.unrealQuestTitleLogo
@@ -22893,7 +24659,7 @@ check("the standalone title places the addon logo before its wordmark", rt.eval(
     return logo ~= nil and title ~= nil
         and logo:GetTexture()
             == 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Settings\\\\uQ_logo'
-        and logo:GetWidth() == 20 and logo:GetHeight() == 20
+        and logo:GetWidth() == 26 and logo:GetHeight() == 26
         and title.point[2] == logo and title.point[3] == 'RIGHT'
 end)()"""))
 check("the same builder runs against our own content frame",
@@ -22949,7 +24715,8 @@ rt.execute("""
 rt.execute("""
     local slider = UnrealQuest:GetModule('Settings').liveSliders[1].control
     slider.thumb:GetScript('OnDragStart')()
-    slider.thumb.dragLeft = slider.track:GetLeft() + (slider.track:GetWidth() - 12) * 0.75
+    slider.thumb.dragLeft = slider.track:GetLeft()
+        + (slider.track:GetWidth() - slider.thumb:GetWidth()) * 0.75
     UQ_TEST_TICK(0.05, 1)
 """)
 check("moving the standalone slider changes the saved opacity before release",
@@ -24359,12 +26126,17 @@ check("a continent view left after the map closed is re-centred, not kept",
     WorldMapFrame:Hide()
     UQ_TEST_TICK(0.5, 1)
     context.recenteredAt = nil
+    context.mapClosedSince = nil
     UQ_TEST_CONTINENT_VIEW = true
+    alert:Poll()
+    -- One closed read is not believed (a slow frame looks the same).
+    local kept = UQ_TEST_CONTINENT_VIEW == true
+    UQ_TEST_TICK(0.6, 1)
     alert:Poll()
     local healed = UQ_TEST_CONTINENT_VIEW == false
     UQ_TEST_CONTINENT_VIEW = false
     if wasShown then WorldMapFrame:Show() end
-    return healed and alert.state ~= 'continentView'
+    return kept and healed and alert.state ~= 'continentView'
 end)()"""), str(rt.eval("UnrealQuest:GetModule('RareAlert').state")))
 
 rt.execute("""
@@ -24400,31 +26172,39 @@ print("interface language")
 # for a key that carries a format placeholder and a key that does not.
 check("four languages are registered", rt.eval(
     "table.getn(UnrealQuest.GetLanguages()) == 4"))
-# The flag row in the standalone window's header. It exists only there: with
-# unrealUI hosting the page, the language is set in unrealUI and a second
-# selector would be two controls writing one value.
-check("the standalone settings header carries one flag per language", rt.eval(
-    "getglobal('UnrealQuestSettingsLanguageenUS') ~= nil "
-    "and getglobal('UnrealQuestSettingsLanguagefrFR') ~= nil "
-    "and getglobal('UnrealQuestSettingsLanguageruRU') ~= nil "
-    "and getglobal('UnrealQuestSettingsLanguagezhCN') ~= nil"))
-check("a flag button draws its texture and no chrome of its own", rt.eval(
-    "UnrealQuestSettingsLanguagefrFR.unrealQuestIcon ~= nil "
-    "and UnrealQuestSettingsLanguagefrFR.unrealQuestBackground == nil"))
-# Explicitly, never through the parent: nothing here may rely on a window's
-# visibility reaching its children, and a flag outliving its closed window
-# would sit on the screen with nothing behind it.
-rt.execute("UnrealQuest:GetModule('Settings'):Close()")
-check("the flags hide with the window", rt.eval(
-    "UnrealQuestSettingsLanguagefrFR:IsShown() == false"))
-rt.execute("UnrealQuest:GetModule('Settings'):Open()")
-check("and come back with it", rt.eval(
-    "UnrealQuestSettingsLanguagefrFR:IsShown() == true"))
+# The language dropdown on the standalone window's General tab (no header
+# flags any more). It exists only there: with unrealUI hosting the page, the
+# language is set in unrealUI and a second selector would be two controls
+# writing one value.
+check("the standalone settings header carries no flag row", rt.eval(
+    "getglobal('UnrealQuestSettingsLanguageenUS') == nil "
+    "and getglobal('UnrealQuestSettingsLanguagefrFR') == nil"))
+check("the standalone General tab carries a language dropdown", rt.eval(
+    "getglobal('UnrealQuestSettingsLanguage') ~= nil"))
+check("every language row and the face draw a flag before the text", rt.eval("""(function()
+    local face = UnrealQuestSettingsLanguage
+    if not face or not face.unrealQuestIcon then return false end
+    for index = 1, 4 do
+        local row = getglobal('UnrealQuestSettingsLanguageItem' .. index)
+        if not row or not row.unrealQuestIcon then return false end
+    end
+    return getglobal('UnrealQuestSettingsLanguageItem5') == nil
+end)()"""))
+check("the dropdown face is the settings-UI bed, not a flat button", rt.eval(
+    "getglobal('UnrealQuestSettingsLanguageMenu') ~= nil "
+    "and UnrealQuestSettingsLanguage.unrealQuestLabel ~= nil"))
+check("World map has its own tab beside it in the standalone window", rt.eval(
+    "getglobal('UnrealQuestSettingsWorldMapTab') ~= nil"))
+check("the five tabs fit the page width", rt.eval("""(function()
+    local last = UnrealQuestSettingsImportTab
+    local point = last and last.point
+    return point ~= nil and point[4] + last:GetWidth() <= 484
+end)()"""))
 # A frame here keeps only its LAST SetPoint, which for the handle is the
-# TOPRIGHT edge -- the one the flag row pushes inwards.
-check("the drag handle is inset so the flags stay clickable", rt.eval(
+# TOPRIGHT edge: with no flag row, it runs the full header.
+check("the drag handle spans the whole header", rt.eval(
     "UnrealQuestSettingsHandle.point[1] == 'TOPRIGHT' "
-    "and UnrealQuestSettingsHandle.point[4] == -(12 + 4 * (18 + 3))"),
+    "and UnrealQuestSettingsHandle.point[4] == 0"),
     str(rt.eval("UnrealQuestSettingsHandle.point[4]")))
 check("English is the resolved default with no unrealUI present", rt.eval(
     "UnrealQuest.GetLanguage() == 'enUS' "

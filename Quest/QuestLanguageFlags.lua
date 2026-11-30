@@ -215,6 +215,7 @@ end
 --                    CanChooseLanguage / SetQuestLanguage for that panel
 --   spec.onChanged   called after a click actually changed the language
 --   spec.insetX/Y    optional, overriding the row's own corner inset
+--   spec.width/height/gap  optional flag size and spacing, for an unframed row
 --   spec.framed      gives this row the Cinematic overlay rim
 --
 -- The whole row is drawn only when there is a choice: an unambiguous quest ID
@@ -276,9 +277,9 @@ function Flags:Refresh(spec)
     local insetX = spec.insetX or FLAG_INSET_X
     local insetY = spec.insetY or FLAG_INSET_Y
     local framed = spec.framed and true or false
-    local flagWidth = framed and CINEMATIC_FLAG_WIDTH or FLAG_WIDTH
-    local flagHeight = framed and CINEMATIC_FLAG_HEIGHT or FLAG_HEIGHT
-    local flagGap = framed and CINEMATIC_FLAG_GAP or FLAG_GAP
+    local flagWidth = framed and CINEMATIC_FLAG_WIDTH or spec.width or FLAG_WIDTH
+    local flagHeight = framed and CINEMATIC_FLAG_HEIGHT or spec.height or FLAG_HEIGHT
+    local flagGap = framed and CINEMATIC_FLAG_GAP or spec.gap or FLAG_GAP
     row.idleShade = framed and CINEMATIC_FLAG_SHADE_IDLE or FLAG_SHADE_IDLE
     local current = translation:GetQuestLanguage(quest)
     local count = table.getn(shown)

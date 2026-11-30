@@ -252,8 +252,8 @@ Everything is picked from the tracker's spyglass menu and shown on both maps.
 
 ## Version
 
-Current release: **0.6.0**
+Current release: **0.7.0**
 
 ## License
 
-UnrealQuest is released under the MIT License. Bundled world data originates from VMaNGOS and was packaged by pfQuest under the MIT License. Imported artwork keeps its own provenance; see [LICENSE](LICENSE), [Database/CREDITS.md](Database/CREDITS.md) and [media/Textures/QuestLog/ATTRIBUTION.md](media/Textures/QuestLog/ATTRIBUTION.md).
+UnrealQuest is released under the MIT License. Bundled world data originates from VMaNGOS and was packaged by pfQuest under the MIT License. Imported artwork keeps its own provenance; see [LICENSE](LICENSE), [Database/CREDITS.md](Database/CREDITS.md) and [media/Textures/QuestLog/Desktop/ATTRIBUTION.md](media/Textures/QuestLog/Desktop/ATTRIBUTION.md).

@@ -1732,6 +1732,8 @@ function Client.SetWorldMapView(continent, zoneIndex)
         return false
     end
     Client.InvalidateMapZoneNames()
+    -- MapContext:Inspect caches per frame; the view just moved.
+    Client.mapViewStamp = (Client.mapViewStamp or 0) + 1
     return true
 end
 
@@ -1751,6 +1753,7 @@ function Client.SetMapToCurrentZone()
     -- Same reason as Client.SetWorldMapView: this can change which continent
     -- is selected, so the name lists cached per continent stop being trustable.
     Client.InvalidateMapZoneNames()
+    Client.mapViewStamp = (Client.mapViewStamp or 0) + 1
     return true
 end
 
@@ -1874,6 +1877,24 @@ function Client.IsWorldMapDragging()
         return false
     end
     local ok, dragging = pcall(ui.WorldMapZoomDragging)
+    return ok and dragging and true or false
+end
+
+-- Whether unrealUI is dragging the Quest Log by its header. Every rect in a
+-- moving window is stale each frame, so a poll that reads one makes the client
+-- lay the window out again (frames.anchor_chain_layout_cost), and unrealUI
+-- holds the page's anchors pinned until release: Quest Log polls wait for it.
+-- False without unrealUI, where nothing moves this window.
+function Client.IsQuestLogDragging()
+    local ui = ResolveObject("UnrealUI")
+    if not ui or type(ui.IsWindowDragging) ~= "function" then
+        return false
+    end
+    local frame = ResolveObject("QuestLogFrame")
+    if not frame then
+        return false
+    end
+    local ok, dragging = pcall(ui.IsWindowDragging, frame)
     return ok and dragging and true or false
 end
 
@@ -2247,7 +2268,8 @@ end
 -- by `zoom` and only the window l..r x t..b (canvas fractions) of it is
 -- drawn. With both installed unrealMap runs the zoom and unrealUI forwards
 -- to it, so unrealUI is asked first, then unrealMap.MapWindow. Read once per
--- frame; with neither, or no zoom, it is 1 and the whole canvas. Fields live
+-- frame; with neither, or no zoom, it is 1 and the whole canvas -- but for the
+-- stock Android map's own zoom (Client.ReadStockMobileMapZoom). Fields live
 -- on Client: this file is at its file-scope local budget.
 function Client.GetWorldMapZoom()
     local now = Client.Now()
@@ -2260,6 +2282,7 @@ function Client.GetWorldMapZoom()
     cache.zoom, cache.l, cache.t, cache.r, cache.b = 1, 0, 0, 1, 1
     cache.version, cache.moveVersion = 0, 0
     cache.markersHidden = false
+    cache.stock = false
     local zoomState, zoomWindow, markersHidden
     local ui = ResolveObject("UnrealUI")
     if ui and type(ui.WorldMapZoomState) == "function"
@@ -2298,6 +2321,7 @@ function Client.GetWorldMapZoom()
             end
         end
     end
+    Client.ReadStockMobileMapZoom(cache, ui)
     Client.worldMapZoomCache = cache
     return cache
 end
@@ -2313,7 +2337,18 @@ function Client.WorldMapPinZoom(frame, x, y)
     local area = type(frame.unrealQuestAreaWidthPercent) == "number"
     local scale, multiplier = 1, 1
     if zoom.zoom > 1 and not area then
-        scale, multiplier = 1 / zoom.zoom, zoom.zoom
+        multiplier = zoom.zoom
+        -- The stock mobile map draws icons small (0.778 of their size): kept
+        -- at that size, quest numbers were lost on the zoomed map (user
+        -- report 2026-11-30), so they grow with the square root of its zoom.
+        if zoom.stock and frame.unrealQuestZoomGrows then
+            local growth = math.sqrt(zoom.zoom)
+            if growth > Client.STOCK_MAP_ICON_GROWTH then
+                growth = Client.STOCK_MAP_ICON_GROWTH
+            end
+            multiplier = zoom.zoom / growth
+        end
+        scale = 1 / multiplier
     end
     if frame.unrealQuestZoomScale ~= scale and type(frame.SetScale) == "function" then
         pcall(frame.SetScale, frame, scale)
@@ -2565,6 +2600,7 @@ function Client.ReapplyWorldMapStrokeLayer()
     if type(worldMapStrokeLayer.SetAllPoints) == "function" then
         pcall(worldMapStrokeLayer.SetAllPoints, worldMapStrokeLayer, canvas)
     end
+    Client.KeepAboveWorldMapCanvas(worldMapStrokeLayer, canvas)
     if type(worldMapStrokeLayer.Show) == "function"
         and not Client.worldMapMarkersHidden then
         pcall(worldMapStrokeLayer.Show, worldMapStrokeLayer)
@@ -2740,12 +2776,45 @@ function Client.RestyleWorldMapAreaPatches(textures, count, path, red, green, bl
     end) and true or false
 end
 
+-- Keeps a canvas-level layer (area group, stroke layer) above the canvas.
+-- Its level is set once, at creation, from the canvas's level then. On the
+-- mobile client unrealMap lays an opaque fullscreen backdrop over the native
+-- map and lifts the canvas above it with SetFrameLevel
+-- (unrealMap MapMobile.lua root, MapZoom.lua fillArea floor;
+-- mobile.worldmap_scroll_child_layout). A layer created before that lift
+-- stayed under the backdrop and the map tiles (user report 2026-11-28: no
+-- quest area on the mobile world map, pins at >= 120 unaffected). Whether
+-- this client shifts children with a parent's SetFrameLevel is unprobed, so
+-- this only raises a layer that is not already above the canvas; a flash
+-- boost on top of it is left alone. A Client field: file-scope local budget.
+function Client.KeepAboveWorldMapCanvas(frame, canvas)
+    if not frame or not canvas or type(canvas.GetFrameLevel) ~= "function"
+        or type(frame.GetFrameLevel) ~= "function"
+        or type(frame.SetFrameLevel) ~= "function" then
+        return false
+    end
+    local canvasOk, canvasLevel = pcall(canvas.GetFrameLevel, canvas)
+    local ownOk, ownLevel = pcall(frame.GetFrameLevel, frame)
+    if not canvasOk or not ownOk or type(canvasLevel) ~= "number"
+        or type(ownLevel) ~= "number" then
+        return false
+    end
+    if ownLevel > canvasLevel then
+        return true
+    end
+    if frame.unrealQuestBaseFrameLevel then
+        frame.unrealQuestBaseFrameLevel = canvasLevel + 1
+    end
+    return pcall(frame.SetFrameLevel, frame, canvasLevel + 1) and true or false
+end
+
 function Client.ReapplyWorldMapAreaGroup(group)
     local canvas = Client.GetWorldMapCanvas()
     if not group or not canvas then return false end
     if type(group.SetAllPoints) == "function" then
         pcall(group.SetAllPoints, group, canvas)
     end
+    Client.KeepAboveWorldMapCanvas(group, canvas)
     if type(group.Show) ~= "function" then return false end
     if Client.worldMapMarkersHidden then return true end
     return pcall(group.Show, group) and true or false
@@ -2811,6 +2880,18 @@ local function PixelAlignedOffset(value)
         return -math.floor(-value + 0.5)
     end
     return math.floor(value + 0.5)
+end
+
+-- The most an icon grows under the stock mobile map's zoom
+-- (Client.WorldMapPinZoom).
+Client.STOCK_MAP_ICON_GROWTH = 2
+
+-- Marks an icon that grows there: quest numbers, "?" and "!" and their rings.
+-- Dots keep their size.
+function Client.SetWorldMapPinZoomGrows(frame)
+    if frame then
+        frame.unrealQuestZoomGrows = true
+    end
 end
 
 function Client.SetWorldMapPinPixelAligned(frame, enabled)
@@ -3326,6 +3407,11 @@ function Client.SetWorldMapPinHandlers(frame, onEnter, onLeave, onClick, allowRi
         local enter, leave = onEnter, onLeave
         frame.unrealQuestOnLeave = leave
         onEnter = function(a1, a2, a3)
+            -- No hover on the mobile client: the cursor follows the finger
+            -- (mobile.touch_drag_no_mouse_events), so a drag across the map
+            -- entered every marker under it, opening tooltips and revealing
+            -- areas (user report 2026-11-28). A tap still clicks.
+            if Client.IsMobile() then return end
             Client.worldMapHoveredPin = frame
             if enter then return enter(a1, a2, a3) end
         end
@@ -3357,8 +3443,26 @@ function Client.SetWorldMapPinMouseEnabled(frame, enabled)
             return true
         end
     end
+    -- A touch-inert frame (objective area cells and dots) never takes a touch
+    -- on the mobile client: a drag across the map would otherwise land on it,
+    -- and a tap on it is not how an area is opened there (the quest number
+    -- icon is). Client.MarkWorldMapPinTouchInert.
+    if enabled and frame.unrealQuestTouchInert and Client.IsMobile() then
+        enabled = false
+    end
     local ok = pcall(frame.EnableMouse, frame, enabled and true or false)
     return ok and true or false
+end
+
+function Client.MarkWorldMapPinTouchInert(frame)
+    if not frame then
+        return false
+    end
+    frame.unrealQuestTouchInert = true
+    if Client.IsMobile() then
+        return Client.SetWorldMapPinMouseEnabled(frame, false)
+    end
+    return true
 end
 
 -- Sets a pin's layer relative to the level chosen by CreateWorldMapPin. This
@@ -3967,6 +4071,11 @@ local function PinFloorLevel(canvas)
         end
     end
     return level
+end
+
+-- A Client field, not a local, for the stock map host far below.
+function Client.GetWorldMapPinFloorLevel()
+    return PinFloorLevel(Client.GetWorldMapCanvas())
 end
 
 local function ResolveGiverMenu()
@@ -5342,6 +5451,10 @@ function Client.PrepareWorldMapQuestNumber(frame, index)
     frame.unrealQuestCircleLayer = circleLayer
     frame.unrealQuestHoverLayer = hoverLayer
     frame.unrealQuestLinkedLayers = { glowLayer, circleLayer, hoverLayer }
+    Client.SetWorldMapPinZoomGrows(frame)
+    Client.SetWorldMapPinZoomGrows(glowLayer)
+    Client.SetWorldMapPinZoomGrows(circleLayer)
+    Client.SetWorldMapPinZoomGrows(hoverLayer)
     return QuestPOI.SetGlow(glowLayer.unrealQuestTexture)
         and QuestPOI.SetCircle(hoverLayer.unrealQuestTexture, QuestPOI.HOVER)
 end
@@ -7284,7 +7397,7 @@ local TRACKER_NPC_FINDER_ICON_TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\
 -- unchanged -- no crop,
 -- resize or repack -- as a 32-bit RLE type-10 TGA, the encoding of
 -- textures.rle_512_tga_atlas_four_arg_supported (1024x512 rather than
--- 512x512, as media/Textures/QuestLog/128RedButton's 512x2048 RLE sheet already is). Each
+-- 512x512, as media/Textures/Interface/128RedButton's 512x2048 RLE sheet already is). Each
 -- piece is drawn at the tracker's own sizes, so the client now does the
 -- halving to the interface's scale that the old repacked atlas baked in.
 -- The header's fold button wears Blizzard's plus/minus tree control
@@ -7374,7 +7487,7 @@ local TrackerArt = {
     -- game-settings menu puts over this same +/- toggle (user request
     -- 2026-09-27; unrealUI modules/modernwow.lua mw.RedButtonGlow with
     -- core/media.lua M.modernWow.button128Red). Same cell of the same file
-    -- (media/Textures/QuestLog/128RedButton, already shipped for the quest log's red buttons),
+    -- (media/Textures/Interface/128RedButton, already shipped for the quest log's red buttons),
     -- drawn ADD on OVERLAY over the untinted glyph at 0.8 vertex light. ADD
     -- works on the updated client (rendering.setblendmode_add_inert,
     -- superseded 2026-08-28) and unrealUI's settings menu draws it that way;
@@ -7384,7 +7497,7 @@ local TrackerArt = {
     -- inset 4 from a 14 toggle holding a 10 face -- 2 inside the face -- so
     -- here it is inset `foldHoverMargin` from the glyph itself. Table fields,
     -- not file-scope locals: this file's main chunk is at the 200-local limit.
-    foldHoverTexture = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\128RedButton",
+    foldHoverTexture = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Interface\\128RedButton",
     foldHoverCell = { 15 / 512, 418 / 512, 424 / 2048, 490 / 2048 },
     foldHoverMargin = -2,
     foldHoverIntensity = 0.8,
@@ -9442,13 +9555,13 @@ local QuestLogSkin = {
     labelOffsetY = 0,
     skins = {
         red = {
-            path = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\128RedButton",
+            path = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Interface\\128RedButton",
             atlasHeight = 2048,
             normal = { barTop = 523, capLeft = 392, capTop = 913 },
             hover = { barTop = 783, capLeft = 378, capTop = 1043 },
         },
         gold = {
-            path = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\128GoldRedButton",
+            path = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Interface\\128GoldRedButton",
             atlasHeight = 1024,
             normal = { barTop = 523, capLeft = 296, capTop = 523 },
             hover = { barTop = 783, capLeft = 296, capTop = 783 },
@@ -10206,7 +10319,7 @@ end
 -- book portrait inside its gold ring.
 --
 -- The artwork is the geometry authority. Every proportional number below was
--- measured off these exact canvases (media/Textures/QuestLog/ATTRIBUTION.md) and is
+-- measured off these exact canvases (media/Textures/QuestLog/Desktop/ATTRIBUTION.md) and is
 -- recomputed from the window's live size, so the seam, the button beds, the
 -- channel and the ring stay where the art puts them.
 --
@@ -10233,10 +10346,11 @@ end
 -- One table rather than a few dozen file-scope locals: this file sits close to
 -- Lua's 200-local limit for a main chunk.
 local STANDALONE_QUEST_LOG = {
-    textureRoot = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\",
+    textureRoot = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\Desktop\\",
     pageLeft = "QuestLogPageLeft",
     pageRight = "QuestLogPageRight",
-    redButton = "QuestLogRedButton",
+    -- Shared interface art (media/Textures/Interface), not a quest-log page.
+    redButton = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Interface\\QuestLogRedButton",
     -- The window the measurements below were taken at. The layout follows the
     -- live size; this is what the window is set to.
     width = 676,
@@ -10319,6 +10433,19 @@ local STANDALONE_QUEST_LOG = {
         x = 2,
         y = -2,
         grow = 4,
+    },
+    -- The quest's category art (Data/JournalArtResolver.lua) along the top of
+    -- the details parchment, which starts on the left piece: `right` is a
+    -- fraction of the right piece's visible width, the rest of the window. The
+    -- box keeps the art's own 4:1 shape, so its faded left and bottom edges are
+    -- what meets the title and the text. `alpha` goes through SetVertexColor
+    -- (rendering.texture_setalpha_darkens_not_translucent).
+    categoryArt = {
+        right = 227 / 298,
+        top = 75 / 440,
+        width = 288 / 676,
+        height = 72 / 440,
+        alpha = 0.55,
     },
     -- Clearance between the ring and the first control beside it, the gap that
     -- control keeps above the list page, and the header strip's own inset for
@@ -10714,7 +10841,48 @@ function STANDALONE_QUEST_LOG.PlacePages(frame, art)
         and SetStandaloneAnchor(art.right, "TOPRIGHT", frame,
             "TOPRIGHT", 0, 0)
     STANDALONE_QUEST_LOG.PlaceBook(frame, art.book)
+    STANDALONE_QUEST_LOG.PlaceCategoryArt(frame, art)
     return placed
+end
+
+-- Puts the category art on the details parchment and returns the size it is
+-- drawn at, which its crop is computed from.
+function STANDALONE_QUEST_LOG.PlaceCategoryArt(frame, art)
+    if not art or not art.category then
+        return nil
+    end
+    local token = STANDALONE_QUEST_LOG.categoryArt
+    local width, height = STANDALONE_QUEST_LOG.Size(frame)
+    local page = width * STANDALONE_QUEST_LOG.split
+    local artWidth, artHeight = token.width * width, token.height * height
+    Client.SetObjectSize(art.category, artWidth, artHeight)
+    SetStandaloneAnchor(art.category, "TOPRIGHT", frame, "TOPLEFT",
+        page + token.right * (width - page), -(token.top * height))
+    return artWidth, artHeight
+end
+
+-- The art key to show on the details page, nil for none. Nothing is written
+-- while the key is the one already applied.
+function Client.SetStandaloneQuestLogCategoryArt(slug)
+    local frame = ResolveObject("QuestLogFrame")
+    local art = frame and frame.unrealQuestStandaloneQuestLog == true
+        and frame.unrealQuestStandaloneQuestLogArt
+    if not art or not art.category then
+        return false
+    end
+    if art.categorySlug == (slug or false) then
+        return true
+    end
+    local width, height = STANDALONE_QUEST_LOG.PlaceCategoryArt(frame, art)
+    if not Client.SetMobileJournalZoneArt(art.category, slug, width, height) then
+        return false
+    end
+    if slug and type(art.category.SetVertexColor) == "function" then
+        pcall(art.category.SetVertexColor, art.category, 1, 1, 1,
+            STANDALONE_QUEST_LOG.categoryArt.alpha)
+    end
+    art.categorySlug = slug or false
+    return true
 end
 
 -- The quest list's bar, inside the gutter the left page leaves for it. Both
@@ -10787,7 +10955,7 @@ function STANDALONE_QUEST_LOG.SetCloseFace(button, setter, getter, cell)
         return false
     end
     if not pcall(button[setter], button,
-        STANDALONE_QUEST_LOG.textureRoot .. STANDALONE_QUEST_LOG.redButton) then
+        STANDALONE_QUEST_LOG.redButton) then
         return false
     end
     local ok, texture = pcall(button[getter], button)
@@ -10973,6 +11141,11 @@ function Client.ApplyStandaloneQuestLog()
     -- widget of the window.
     art.book = STANDALONE_QUEST_LOG.CreateTexture(chrome, "ARTWORK",
         STANDALONE_QUEST_LOG.bookIcon.path)
+    -- ARTWORK, never BACKGROUND, so it is above the page it is drawn on.
+    art.category = Client.AddMobileJournalArt(chrome, "ARTWORK", nil)
+    if art.category then
+        Client.HideObject(art.category)
+    end
 
     Client.SetObjectSize(frame, STANDALONE_QUEST_LOG.width,
         STANDALONE_QUEST_LOG.height)
@@ -12360,6 +12533,12 @@ local QuestRewardGear = {
     coinInset = 5,
     fallbackIcon = 39,
     maxButtons = 10,
+    -- Mark frame name prefix per reward-button surface
+    -- (QuestLogRewardRows.surfaces): the completion window and the Quest Log.
+    framePrefix = { complete = "UnrealQuestGearMark", log = "UnrealQuestLogGearMark" },
+    -- Coin width as a share of the icon when it sits on the icon itself
+    -- (Client.SetIconGearMark), as on the dialogue's reward tiles.
+    iconCoinShare = 0.5,
 }
 
 function QuestRewardGear.Scanner()
@@ -12448,6 +12627,80 @@ function Client.GetQuestGiverItemTooltipLines(rewardType, index)
     return lines
 end
 
+-- Runs read() with quest-log entry `questIndex` selected. The selection is
+-- only swapped (and put back) when another entry is selected, so a poll on
+-- the open Quest Log never re-selects the row the player is reading.
+function QuestRewardGear.OnLogEntry(questIndex, read)
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    local swap = not (previousOk and previous == questIndex)
+    if swap then
+        Call1("SelectQuestLogEntry", questIndex)
+    end
+    local ok, result = pcall(read)
+    if swap then
+        RestoreQuestLogSelection(previousOk, previous)
+    end
+    if ok then
+        return result
+    end
+    return nil
+end
+
+-- A quest-log entry's item rewards for GearAdvisor, in client order:
+-- { choices = {...}, rewards = {...} } of { name, usable, index }, or nil
+-- while one is not cached (no name). The fifth return isUsable of
+-- GetQuestLogChoiceInfo / GetQuestLogRewardInfo is true/false or 1/nil
+-- (OFFICIAL_CLIENT_DOCUMENTATION, not probed).
+function Client.GetQuestLogItemDetails(questIndex)
+    if type(questIndex) ~= "number" or questIndex < 1 then
+        return nil
+    end
+    return QuestRewardGear.OnLogEntry(questIndex, function()
+        local choices, rewards = Client.GetQuestLogRewardCounts()
+        local function Read(apiName, count)
+            local list = {}
+            local index = 1
+            while index <= count do
+                local ok, name, _, _, _, usable = Call1(apiName, index)
+                if not ok or type(name) ~= "string" or name == "" then
+                    return nil
+                end
+                list[index] = { name = name, usable = usable == true or usable == 1, index = index }
+                index = index + 1
+            end
+            return list
+        end
+        local choiceList = Read("GetQuestLogChoiceInfo", choices)
+        local rewardList = Read("GetQuestLogRewardInfo", rewards)
+        if not choiceList or not rewardList then
+            return nil
+        end
+        return { choices = choiceList, rewards = rewardList }
+    end)
+end
+
+-- A quest-log reward's tooltip rows, read with GameTooltip:SetQuestLogItem
+-- (OFFICIAL_CLIENT_DOCUMENTATION; the mobile journal's reward tap shows it,
+-- mobile.tooltip_tap_hide_needs_reset), or nil.
+function Client.GetQuestLogItemTooltipLines(questIndex, rewardType, index)
+    if type(questIndex) ~= "number" or questIndex < 1 then
+        return nil
+    end
+    local lines = QuestRewardGear.OnLogEntry(questIndex, function()
+        return QuestRewardGear.Scan("SetQuestLogItem", rewardType, index)
+    end)
+    if lines and table.getn(lines) == 0 then
+        return nil
+    end
+    return lines
+end
+
+-- Whether the Quest Log's detail pane, which holds its reward buttons, is up.
+function Client.IsQuestLogRewardPaneShown()
+    return Client.IsObjectVisible(
+        ResolveObject(QuestLogRewardRows.surfaces.log.dock)) and true or false
+end
+
 -- The equipped item's link in a paper-doll slot ("HeadSlot"), false for an
 -- empty slot, nil when it cannot be read. This client answers an empty gear
 -- slot with an "item:0" link rather than nil
@@ -12510,11 +12763,16 @@ function Client.IsQuestGiverCompletionShown()
         ResolveObject(QuestLogRewardRows.surfaces.complete.dock))
 end
 
--- The name a completion-window reward button shows, or nil when it is hidden.
+-- The name a reward button shows, or nil when it is hidden. `surfaceName` is
+-- "complete" (the default, the completion window) or "log" (the Quest Log).
 -- The native string recorded by Quest/QuestGiverTranslation.lua wins over the
 -- translated one on screen, as in Client.SetQuestRewardItemQualityColors.
-function Client.GetQuestRewardButtonText(index)
-    local name = QuestLogRewardRows.surfaces.complete.item .. tostring(index)
+function Client.GetQuestRewardButtonText(index, surfaceName)
+    local surface = QuestLogRewardRows.surfaces[surfaceName or "complete"]
+    if not surface then
+        return nil
+    end
+    local name = surface.item .. tostring(index)
     if not Client.IsObjectShown(ResolveObject(name)) then
         return nil
     end
@@ -12539,8 +12797,8 @@ end
 -- up, so it scrolls and hides with it. Anchored to <button>IconTexture when
 -- that region exists (the name unrealUI's quest styling also resolves), else
 -- to the button's left square, where the stock template draws the icon.
-function QuestRewardGear.Mark(index)
-    local name = QuestLogRewardRows.surfaces.complete.item .. tostring(index)
+function QuestRewardGear.Mark(index, surfaceName)
+    local name = QuestLogRewardRows.surfaces[surfaceName].item .. tostring(index)
     local button = ResolveObject(name)
     if not button then
         return nil
@@ -12552,7 +12810,8 @@ function QuestRewardGear.Mark(index)
     if not create then
         return nil
     end
-    local ok, frame = pcall(create, "Frame", "UnrealQuestGearMark" .. tostring(index), button)
+    local ok, frame = pcall(create, "Frame",
+        QuestRewardGear.framePrefix[surfaceName] .. tostring(index), button)
     if not ok or not frame then
         return nil
     end
@@ -12601,10 +12860,16 @@ function QuestRewardGear.Mark(index)
 end
 
 -- arrow: "best", "second", "worse" or nil; coin: true for the best resale.
+-- surfaceName: "complete" (default) or "log", as Client.GetQuestRewardButtonText.
 -- Nothing to draw hides the button's mark without creating one.
-function Client.SetQuestRewardGearMark(index, arrow, coin)
+function Client.SetQuestRewardGearMark(index, arrow, coin, surfaceName)
+    surfaceName = surfaceName or "complete"
+    local surface = QuestLogRewardRows.surfaces[surfaceName]
+    if not surface or not QuestRewardGear.framePrefix[surfaceName] then
+        return false
+    end
     local cell = arrow and QuestRewardGear.cells[arrow] or nil
-    local button = ResolveObject(QuestLogRewardRows.surfaces.complete.item .. tostring(index))
+    local button = ResolveObject(surface.item .. tostring(index))
     local mark = button and button.unrealQuestGearMark
     if not cell and not coin then
         if mark then
@@ -12612,7 +12877,7 @@ function Client.SetQuestRewardGearMark(index, arrow, coin)
         end
         return true
     end
-    mark = mark or QuestRewardGear.Mark(index)
+    mark = mark or QuestRewardGear.Mark(index, surfaceName)
     if not mark then
         return false
     end
@@ -12632,12 +12897,65 @@ function Client.SetQuestRewardGearMark(index, arrow, coin)
     return true
 end
 
-function Client.ClearQuestRewardGearMarks()
+function Client.ClearQuestRewardGearMarks(surfaceName)
     local index = 1
     while index <= QuestRewardGear.maxButtons do
-        Client.SetQuestRewardGearMark(index, nil, false)
+        Client.SetQuestRewardGearMark(index, nil, false, surfaceName)
         index = index + 1
     end
+end
+
+-- A gear mark over an addon-drawn icon texture (the mobile journal's reward
+-- rows): an arrow and a coin texture on `host`, OVERLAY so they draw over the
+-- icon, hidden until Client.SetIconGearMark. nil when they cannot be made.
+function Client.CreateIconGearMark(host, icon)
+    if not host or not icon or type(host.CreateTexture) ~= "function" then
+        return nil
+    end
+    local arrow = QuestRewardGear.Texture(host)
+    local coin = QuestRewardGear.Texture(host)
+    if not arrow or not coin then
+        return nil
+    end
+    local cell = QuestRewardGear.coinCell
+    pcall(coin.SetTexCoord, coin, cell[1], cell[2], cell[3], cell[4])
+    Client.HideObject(arrow)
+    Client.HideObject(coin)
+    return { arrow = arrow, coin = coin, icon = icon }
+end
+
+-- Shows GearAdvisor's `advisor` ({ arrow, coin }, nil for none) on an icon of
+-- `size` pixels: the arrow in its bottom-right corner, the coin in its
+-- top-right, as on the dialogue's reward tiles.
+function Client.SetIconGearMark(mark, size, advisor)
+    if not mark then
+        return false
+    end
+    local cell = advisor and advisor.arrow and QuestRewardGear.cells[advisor.arrow] or nil
+    local sized = type(size) == "number" and size > 0
+    local arrow = mark.arrow
+    if cell and sized then
+        local arrowSize = math.floor(size * QuestRewardGear.arrowShare + 0.5)
+        Client.SetObjectSize(arrow, arrowSize, arrowSize)
+        pcall(arrow.ClearAllPoints, arrow)
+        pcall(arrow.SetPoint, arrow, "BOTTOMRIGHT", mark.icon, "BOTTOMRIGHT", 1, 0)
+        pcall(arrow.SetTexCoord, arrow, cell[1], cell[2], cell[3], cell[4])
+        Client.ShowObject(arrow)
+    else
+        Client.HideObject(arrow)
+    end
+    local coin = mark.coin
+    if advisor and advisor.coin and sized then
+        local coinWidth = math.floor(size * QuestRewardGear.iconCoinShare + 0.5)
+        Client.SetObjectSize(coin, coinWidth,
+            math.floor(coinWidth * QuestRewardGear.coinAspect + 0.5))
+        pcall(coin.ClearAllPoints, coin)
+        pcall(coin.SetPoint, coin, "TOPRIGHT", mark.icon, "TOPRIGHT", 1, 0)
+        Client.ShowObject(coin)
+    else
+        Client.HideObject(coin)
+    end
+    return true
 end
 
 function Client.IsStandaloneQuestLogShown()
@@ -13364,6 +13682,12 @@ end
 -- anchored there would sit on a button the player needs.
 function Client.GetQuestLogDetailAnchor()
     return ResolveObject("QuestLogDetailScrollFrame")
+end
+
+-- The Quest Log window itself, for the flag row in the Dragonflight spread's
+-- header strip: its right edge is measured off the art, which fills the window.
+function Client.GetQuestLogHeaderAnchor()
+    return ResolveObject("QuestLogFrame")
 end
 
 -- How far that viewport has been scrolled, for the caller that draws in its
@@ -14976,6 +15300,2329 @@ function Client.ResolveClickButton(first)
     return "LeftButton"
 end
 
+-- Mobile quest tracker (Quest/MobileTracker.lua) --------------------------------
+--
+-- The compact panel that stands in for the HUD tracker window on the Android
+-- client. Every target is a plain Button: a still tap fires OnMouseDown,
+-- OnMouseUp and OnClick on the frame under it, EnableMouse is enough
+-- (mobile.touch_drag_no_mouse_events). Text renders larger there and small
+-- controls are hard to tap (mobile-client layout notes), so rows are tall and
+-- the panel is wider than the desktop default. Fields, not locals: this
+-- chunk is at the 200-local limit.
+--
+-- Art: media/Textures/Tracker/Mobile (ATTRIBUTION.md there), every file a
+-- 32-bit RLE type-10 TGA selected with four-argument SetTexCoord only
+-- (textures.rle_512_tga_atlas_four_arg_supported); the turned chevrons are
+-- separate files because the eight-value form is ignored
+-- (textures.settexcoord_rotated_8_value_form_ignored). Extensionless paths:
+-- a ".tga" suffix draws nothing on this client.
+Client.MOBILE_TRACKER = {
+    MIN_WIDTH = 250,
+    MAX_WIDTH = 330,
+    -- Share of the screen width (UIParent's edge span) the panel takes.
+    WIDTH_SHARE = 0.24,
+    -- Inside the panel's nine-slice frame.
+    PADDING = 10,
+    GAP = 4,
+    -- `icon` is the logo alone (the shrunk panel), a square; the title row is
+    -- 44 tall so its logo and chevron tap zones are finger-sized.
+    HEIGHT = { icon = 44, title = 44, quest = 38, objective = 28, combat = 30, action = 36 },
+    -- Quest names and the buttons drew too big in the large face (user
+    -- request 2026-11-29).
+    FONT = {
+        title = "GameFontNormal",
+        quest = "GameFontNormal",
+        objective = "GameFontHighlight",
+        combat = "GameFontHighlight",
+        action = "GameFontNormal",
+    },
+    -- The title starts after the logo and the quest's map point (TITLE_DOT_X).
+    -- Objectives carry no bullet: their text starts under the logo's left
+    -- edge (ICON_X), a finished one told by its green text (user request
+    -- 2026-11-29).
+    INDENT = { title = 77, quest = 16, objective = 10, combat = 12, action = 0 },
+    -- The quest's map point before its title: centre, after the logo; half
+    -- as large again as the 14px bullet it was (user request 2026-11-29).
+    TITLE_DOT_X = 60,
+    TITLE_DOT_SIZE = 21,
+    -- Text is fitted to this share of its label: mobile draws wider than
+    -- GetStringWidth reports, and a measured fit still wrapped a large-font
+    -- title onto two lines (user report 2026-11-29).
+    FIT_SHARE = 0.85,
+    -- The title's own share: its label carries no width, so it can never
+    -- wrap (widgets.fontstring_stringwidth_clamped_by_setwidth), and the room
+    -- before the chevron absorbs what mobile draws wider.
+    TITLE_FIT_SHARE = 0.95,
+    -- Room kept right of an objective that carries a "+N" count; the count
+    -- itself is right-aligned under the chevron (ARROW_INSET).
+    COUNT_WIDTH = 34,
+    -- Objective labels wrap at spaces instead of being cut; the row grows to
+    -- the label's Region:GetHeight (documented to cover the measured text,
+    -- as the HUD window's wrapped rows) plus this padding.
+    WRAP_PADDING = 10,
+    -- The title row's tap zones: the logo on the left shrinks the panel to
+    -- the icon, the chevron on the right folds it; the rest shows the map.
+    -- Covers the logo (ICON_X + ICON_SIZE) and stops before the map point.
+    LOGO_ZONE = 49,
+    TOGGLE_ZONE = 52,
+    -- A changed objective's highlight, a flat gold wash behind its row.
+    FLASH_COLOR = { 1, 0.82, 0, 0.22 },
+    -- Kinds that carry a chevron on their right, and the room kept for it.
+    ARROW_KINDS = { title = true, quest = true },
+    MARKER_WIDTH = 34,
+    ARROW_SIZE = 20,
+    ARROW_INSET = 10,
+    TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Tracker\\Mobile\\UQ_Mobile_",
+    -- The header's emblem: the addon logo (the settings button's own file).
+    ICON = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\uQ_logo",
+    -- The logo nearly fills its row: 85% of the 44 tall title row and
+    -- shrunk panel's cell (user requests 2026-11-30).
+    ICON_SIZE = 37,
+    ICON_X = 10,
+    -- Nine-slice corner and edge size, drawn: the panel and the cards. The
+    -- HD frame's 128px slices hold the bronze rim (29%) and its inner
+    -- shadow; 12/8 drew a hairline in game (user report 2026-11-29). Twice
+    -- PANEL_EDGE stays under the combat row's panel height (30 + 2 x 10).
+    PANEL_EDGE = 24,
+    CARD_EDGE = 16,
+    SLICES = { "TL", "T", "TR", "L", "C", "R", "BL", "B", "BR" },
+    -- Visible boxes of the padded files, as four-argument SetTexCoord.
+    -- HIGHLIGHT_COORDS: the map drawer's followed row; the HUD panel draws no
+    -- highlight (it shows only the followed quest).
+    HIGHLIGHT_COORDS = { 0, 1, 0, 1 },
+    -- The header's divider: the rim in miniature, faded at both ends
+    -- (tools/make_mobile_frame_art.py), kept DIVIDER_INSET clear of the rim.
+    -- Drawn under the HUD panel's title row and the map drawer's header.
+    DIVIDER_COORDS = { 0, 1, 0, 1 },
+    DIVIDER_HEIGHT = 4,
+    DIVIDER_INSET = 8,
+    BUTTON_COORDS = { 0, 197 / 256, 0, 40 / 64 },
+    -- A lone action button's share of the row, centred between ornaments.
+    BUTTON_SHARE = 0.56,
+    ORNAMENT_COORDS = { 0, 60 / 128, 0, 1 },
+    ORNAMENT_WIDTH = 44,
+    ORNAMENT_HEIGHT = 12,
+    ORNAMENT_GAP = 4,
+    PORTRAIT_GAP = 6,
+    -- Upper-left, roughly where a player portrait ends, when none is shown.
+    FALLBACK_X = 12,
+    FALLBACK_Y = -118,
+    COMBAT_ALPHA = 0.8,
+    -- unrealUI's player frame first, then the stock one. Neither has a
+    -- compatibility record on the Android client: only its presence and
+    -- visibility are read, and an unread one falls back to FALLBACK_X/Y.
+    PORTRAIT_FRAMES = { "UnrealUIUnitPlayer", "PlayerFrame" },
+}
+
+-- One art texture of the mobile tracker: `file` under TEXTURE, optional
+-- four-argument coords.
+function Client.CreateMobileTrackerArt(owner, layer, file, coords)
+    local texture = CreateSolid(owner, layer, 1, 1, 1, 1)
+    if not texture then
+        return nil
+    end
+    pcall(texture.SetTexture, texture, Client.MOBILE_TRACKER.TEXTURE .. file)
+    if coords and type(texture.SetTexCoord) == "function" then
+        pcall(texture.SetTexCoord, texture, coords[1], coords[2], coords[3], coords[4])
+    end
+    return texture
+end
+
+-- Points `texture` at another file under TEXTURE (the arrows turn by file,
+-- not by SetTexCoord); skipped when it already shows that file.
+function Client.SetMobileTrackerArtFile(texture, file)
+    if not texture or type(texture.SetTexture) ~= "function" or type(file) ~= "string" then
+        return false
+    end
+    if texture.unrealQuestArtFile ~= file then
+        pcall(texture.SetTexture, texture, Client.MOBILE_TRACKER.TEXTURE .. file)
+        texture.unrealQuestArtFile = file
+    end
+    return true
+end
+
+-- The nine-slice frame `owner` draws over the whole of `target` (itself when
+-- nil): fixed `edge`-sized corners, edges and centre stretched between them by
+-- two-point anchors.
+function Client.BuildMobileTrackerSlices(owner, layer, edge, target)
+    local spec = Client.MOBILE_TRACKER
+    target = target or owner
+    local slices = {}
+    local index = 1
+    while spec.SLICES[index] do
+        local name = spec.SLICES[index]
+        slices[name] = Client.CreateMobileTrackerArt(owner, layer, "Frame_" .. name)
+        index = index + 1
+    end
+    local function Point(name, point, relative, relativePoint, x, y)
+        local texture = slices[name]
+        if texture then
+            pcall(texture.SetPoint, texture, point, relative, relativePoint, x or 0, y or 0)
+        end
+    end
+    local function Size(name, width, height)
+        local texture = slices[name]
+        if texture then
+            if width then
+                pcall(texture.SetWidth, texture, width)
+            end
+            if height then
+                pcall(texture.SetHeight, texture, height)
+            end
+        end
+    end
+    Point("TL", "TOPLEFT", target, "TOPLEFT")
+    Point("TR", "TOPRIGHT", target, "TOPRIGHT")
+    Point("BL", "BOTTOMLEFT", target, "BOTTOMLEFT")
+    Point("BR", "BOTTOMRIGHT", target, "BOTTOMRIGHT")
+    Size("TL", edge, edge)
+    Size("TR", edge, edge)
+    Size("BL", edge, edge)
+    Size("BR", edge, edge)
+    if slices.TL and slices.TR and slices.BL and slices.BR then
+        Point("T", "TOPLEFT", slices.TL, "TOPRIGHT")
+        Point("T", "TOPRIGHT", slices.TR, "TOPLEFT")
+        Size("T", nil, edge)
+        Point("B", "BOTTOMLEFT", slices.BL, "BOTTOMRIGHT")
+        Point("B", "BOTTOMRIGHT", slices.BR, "BOTTOMLEFT")
+        Size("B", nil, edge)
+        Point("L", "TOPLEFT", slices.TL, "BOTTOMLEFT")
+        Point("L", "BOTTOMLEFT", slices.BL, "TOPLEFT")
+        Size("L", edge, nil)
+        Point("R", "TOPRIGHT", slices.TR, "BOTTOMRIGHT")
+        Point("R", "BOTTOMRIGHT", slices.BR, "TOPRIGHT")
+        Size("R", edge, nil)
+        Point("C", "TOPLEFT", slices.TL, "BOTTOMRIGHT")
+        Point("C", "BOTTOMRIGHT", slices.BR, "TOPLEFT")
+    end
+    return slices
+end
+
+function Client.CreateMobileTracker(name)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent or type(name) ~= "string" then
+        return nil
+    end
+    local ok, frame = pcall(create, "Frame", name, parent)
+    if not ok or not frame then
+        return nil
+    end
+    -- HUD furniture, as the desktop window: every panel the player opens wins.
+    if type(frame.SetFrameStrata) == "function" then
+        pcall(frame.SetFrameStrata, frame, "BACKGROUND")
+    end
+    if type(frame.EnableMouse) == "function" then
+        pcall(frame.EnableMouse, frame, false)
+    end
+    local spec = Client.MOBILE_TRACKER
+    Client.SetObjectSize(frame, spec.MIN_WIDTH, spec.HEIGHT.title)
+    frame.unrealQuestSlices = Client.BuildMobileTrackerSlices(frame, "BACKGROUND", spec.PANEL_EDGE)
+    frame.unrealQuestName = name
+    frame.unrealQuestRows = {}
+    Client.SetObjectClampedToScreen(frame, true)
+    pcall(frame.Hide, frame)
+    return frame
+end
+
+-- Pooled per kind, because a FontString keeps the template it was created
+-- with (SetFont can fail silently here). `onClick(row)` is installed once, at
+-- creation: SetScript(type, nil) does not detach a handler on this client.
+function Client.GetMobileTrackerRow(frame, kind, index, onClick)
+    local pools = frame and frame.unrealQuestRows
+    local spec = Client.MOBILE_TRACKER
+    if not pools or not spec.HEIGHT[kind] or type(index) ~= "number" then
+        return nil
+    end
+    local pool = pools[kind]
+    if not pool then
+        pool = {}
+        pools[kind] = pool
+    end
+    if pool[index] then
+        return pool[index]
+    end
+    local create = Resolve("CreateFrame")
+    if not create then
+        return nil
+    end
+    local ok, row = pcall(create, "Button", frame.unrealQuestName .. "Row" .. kind .. index, frame)
+    if not ok or not row then
+        return nil
+    end
+    SetTrackerChildLayer(row, frame)
+    if type(row.EnableMouse) == "function" then
+        pcall(row.EnableMouse, row, true)
+    end
+    if type(row.RegisterForClicks) == "function" then
+        pcall(row.RegisterForClicks, row, "LeftButtonUp")
+    end
+    -- Every region is drawn by the panel, anchored to the row: the row is a
+    -- bare tap target one level up. Regions on the row itself drew over the
+    -- chat while the panel's own stayed under it (user report 2026-11-29);
+    -- on the panel's level the whole tracker sits under the chat text.
+    -- Layers: panel frame BACKGROUND, cards and button face BORDER, art
+    -- ARTWORK, chevrons and text OVERLAY.
+    row.unrealQuestRegions = {}
+    row.unrealQuestSteady = {}
+    local function Own(region, steady)
+        if region then
+            table.insert(row.unrealQuestRegions, region)
+            if steady then
+                table.insert(row.unrealQuestSteady, region)
+            end
+            pcall(region.Hide, region)
+        end
+        return region
+    end
+    if kind == "action" then
+        -- The button face, and the ornaments outside the row on either side
+        -- while it is the lone action.
+        local face = Own(Client.CreateMobileTrackerArt(frame, "BORDER", "Open_Journal", spec.BUTTON_COORDS), true)
+        if face and type(face.SetAllPoints) == "function" then
+            pcall(face.SetAllPoints, face, row)
+        end
+        row.unrealQuestFace = face
+        row.unrealQuestOrnaments = {}
+        local sides = { { "L", "RIGHT", "LEFT", -spec.ORNAMENT_GAP }, { "R", "LEFT", "RIGHT", spec.ORNAMENT_GAP } }
+        local side = 1
+        while sides[side] do
+            local entry = sides[side]
+            local ornament = Own(Client.CreateMobileTrackerArt(frame, "ARTWORK",
+                "Open_Journal_Divider_" .. entry[1], spec.ORNAMENT_COORDS))
+            if ornament then
+                pcall(ornament.SetPoint, ornament, entry[2], row, entry[3], entry[4], 0)
+                Client.SetObjectSize(ornament, spec.ORNAMENT_WIDTH, spec.ORNAMENT_HEIGHT)
+                table.insert(row.unrealQuestOrnaments, ornament)
+            end
+            side = side + 1
+        end
+    elseif kind == "quest" then
+        row.unrealQuestSlices = Client.BuildMobileTrackerSlices(frame, "BORDER", spec.CARD_EDGE, row)
+        local slice = 1
+        while spec.SLICES[slice] do
+            Own(row.unrealQuestSlices[spec.SLICES[slice]], true)
+            slice = slice + 1
+        end
+    elseif kind == "title" or kind == "icon" then
+        -- The addon logo: at the title row's left, or alone in the icon.
+        local logo = Own(CreateSolid(frame, "ARTWORK", 1, 1, 1, 1), true)
+        if logo then
+            pcall(logo.SetTexture, logo, spec.ICON)
+            if kind == "icon" then
+                pcall(logo.SetPoint, logo, "CENTER", row, "CENTER", 0, 0)
+            else
+                pcall(logo.SetPoint, logo, "LEFT", row, "LEFT", spec.ICON_X, 0)
+            end
+            Client.SetObjectSize(logo, spec.ICON_SIZE, spec.ICON_SIZE)
+        end
+        if kind == "title" then
+            -- The quest's map point before its title (user request
+            -- 2026-11-29); drawn only for a quest (PlaceMobileTrackerRow `dot`).
+            local dot = Own(CreateSolid(frame, "ARTWORK", 1, 1, 1, 1))
+            if dot then
+                pcall(dot.SetPoint, dot, "CENTER", row, "LEFT", spec.TITLE_DOT_X, 0)
+                Client.SetObjectSize(dot, spec.TITLE_DOT_SIZE, spec.TITLE_DOT_SIZE)
+            end
+            row.unrealQuestDot = dot
+            -- The map drawer's header divider under the title (user request
+            -- 2026-11-29): on the row's bottom edge, DIVIDER_INSET clear of
+            -- the panel's rim as in the drawer (the row sits PADDING in).
+            local divider = Own(Client.CreateMobileTrackerArt(frame, "ARTWORK", "Title_Divider",
+                spec.DIVIDER_COORDS), true)
+            if divider then
+                local inset = spec.DIVIDER_INSET - spec.PADDING
+                pcall(divider.SetPoint, divider, "BOTTOMLEFT", row, "BOTTOMLEFT", inset, 0)
+                pcall(divider.SetPoint, divider, "BOTTOMRIGHT", row, "BOTTOMRIGHT", -inset, 0)
+                pcall(divider.SetHeight, divider, spec.DIVIDER_HEIGHT)
+            end
+            row.unrealQuestDivider = divider
+        end
+    elseif kind == "objective" then
+        local glow = Own(CreateSolid(frame, "BORDER", spec.FLASH_COLOR[1], spec.FLASH_COLOR[2],
+            spec.FLASH_COLOR[3], spec.FLASH_COLOR[4]))
+        if glow and type(glow.SetAllPoints) == "function" then
+            pcall(glow.SetAllPoints, glow, row)
+        end
+        row.unrealQuestFlash = glow
+        -- The "+N" of the other open objectives, right-aligned (user request
+        -- 2026-11-30); drawn only when PlaceMobileTrackerRow gets a `count`.
+        if type(frame.CreateFontString) == "function" then
+            local countOk, count = pcall(frame.CreateFontString, frame, nil, "OVERLAY", spec.FONT[kind])
+            if countOk and count then
+                Own(count)
+                pcall(count.SetPoint, count, "RIGHT", row, "RIGHT", -spec.ARROW_INSET, 0)
+                pcall(count.SetJustifyH, count, "RIGHT")
+                row.unrealQuestCount = count
+            end
+        end
+    end
+    if spec.ARROW_KINDS[kind] then
+        local arrow = Own(CreateSolid(frame, "OVERLAY", 1, 1, 1, 1))
+        if arrow then
+            pcall(arrow.SetPoint, arrow, "RIGHT", row, "RIGHT", -spec.ARROW_INSET, 0)
+            Client.SetObjectSize(arrow, spec.ARROW_SIZE, spec.ARROW_SIZE)
+        end
+        row.unrealQuestArrow = arrow
+    end
+    if spec.FONT[kind] and type(frame.CreateFontString) == "function" then
+        local labelOk, label = pcall(frame.CreateFontString, frame, nil, "OVERLAY", spec.FONT[kind])
+        if labelOk and label then
+            Own(label, true)
+            if kind == "action" then
+                pcall(label.SetPoint, label, "CENTER", row, "CENTER", 0, 0)
+                pcall(label.SetJustifyH, label, "CENTER")
+            else
+                pcall(label.SetPoint, label, "LEFT", row, "LEFT", spec.INDENT[kind], 0)
+                pcall(label.SetJustifyH, label, "LEFT")
+            end
+            -- Objectives wrap at spaces (PlaceMobileTrackerRow grows the
+            -- row); every other label stays on one fitted line.
+            if type(label.SetWordWrap) == "function" then
+                pcall(label.SetWordWrap, label, kind == "objective")
+            end
+            row.unrealQuestLabel = label
+        end
+    end
+    row.unrealQuestKind = kind
+    if type(onClick) == "function" then
+        Client.SetObjectScript(row, "OnClick", function() onClick(row) end)
+    end
+    if kind == "title" then
+        -- Two child buttons over the row's ends, one level above it, so a tap
+        -- there wins over the row's own: the logo zone and the chevron zone.
+        -- Their actions are fields the caller sets, as on the row.
+        local zones = { { "Logo", "LEFT", spec.LOGO_ZONE }, { "Toggle", "RIGHT", spec.TOGGLE_ZONE } }
+        local zoneIndex = 1
+        while zones[zoneIndex] do
+            local entry = zones[zoneIndex]
+            local zoneOk, zone = pcall(create, "Button", frame.unrealQuestName .. "Row" .. kind .. index .. entry[1], row)
+            if zoneOk and zone then
+                SetTrackerChildLayer(zone, row)
+                if type(zone.EnableMouse) == "function" then
+                    pcall(zone.EnableMouse, zone, true)
+                end
+                if type(zone.RegisterForClicks) == "function" then
+                    pcall(zone.RegisterForClicks, zone, "LeftButtonUp")
+                end
+                pcall(zone.SetPoint, zone, "TOP" .. entry[2], row, "TOP" .. entry[2], 0, 0)
+                pcall(zone.SetPoint, zone, "BOTTOM" .. entry[2], row, "BOTTOM" .. entry[2], 0, 0)
+                pcall(zone.SetWidth, zone, entry[3])
+                if type(onClick) == "function" then
+                    local target = zone
+                    Client.SetObjectScript(zone, "OnClick", function() onClick(target) end)
+                end
+                row["unrealQuest" .. entry[1]] = zone
+            end
+            zoneIndex = zoneIndex + 1
+        end
+    end
+    pcall(row.Hide, row)
+    pool[index] = row
+    return row
+end
+
+-- The label width the row will draw at, so the caller can fit its text first.
+-- `count`: the row also draws a "+N" on its right.
+function Client.GetMobileTrackerLabelWidth(kind, rowWidth, count)
+    local spec = Client.MOBILE_TRACKER
+    local width = rowWidth - (spec.INDENT[kind] or 0) - 6
+    if spec.ARROW_KINDS[kind] then
+        width = width - spec.MARKER_WIDTH
+    end
+    if count then
+        width = width - spec.COUNT_WIDTH
+    end
+    return width
+end
+
+-- An objective's bullet, as the map drawer draws it (the mobile tracker's
+-- panel draws none, only its title's map point):
+-- the hollow gold ring while "open", the tracker sheet's check when "done",
+-- hidden otherwise. An open bullet handed `dot` ({ r, g, b }) draws the
+-- map's own objective point (MINIMAP_OBJECTIVE_TEXTURE) in that colour, as
+-- the desktop tracker's dot mode does (SetTrackerRowObjectiveMark). The tint
+-- is reset on every call because rows are pooled.
+function Client.SetMobileTrackerBullet(bullet, state, dot)
+    if not bullet then
+        return false
+    end
+    if state == "open" and type(dot) == "table" then
+        if bullet.unrealQuestArtPiece ~= "dot" then
+            pcall(bullet.SetTexture, bullet, Client.MINIMAP_OBJECTIVE_TEXTURE)
+            pcall(bullet.SetTexCoord, bullet, 0, 1, 0, 1)
+            bullet.unrealQuestArtPiece = "dot"
+        end
+        Client.SetSolidColor(bullet, dot[1] or 1, dot[2] or 1, dot[3] or 1, 1)
+        return Client.ShowObject(bullet)
+    end
+    Client.SetSolidColor(bullet, 1, 1, 1, 1)
+    if state == "open" then
+        if bullet.unrealQuestArtPiece ~= "ring" then
+            pcall(bullet.SetTexture, bullet, Client.FOLLOWED_QUEST_CIRCLE_TEXTURE)
+            pcall(bullet.SetTexCoord, bullet, 0, 1, 0, 1)
+            -- TrackerArt.Apply re-points the sheet when a check comes back.
+            bullet.unrealQuestArtPiece = "ring"
+        end
+        return Client.ShowObject(bullet)
+    end
+    return TrackerArt.Apply(bullet, state == "done" and "check" or nil)
+end
+
+-- `marker` is the chevron of a title or quest row ("Down", "Right", "Up", nil
+-- for none); objective rows draw no bullet. `decorated` puts the ornaments
+-- beside an action button; `flash` lights an objective row; `dot`
+-- ({ r, g, b }) draws the map's point in that colour before a title row's
+-- quest name; `count` is an objective row's right-aligned "+N" text. Returns
+-- the row's height: an objective row grows to its wrapped text.
+function Client.PlaceMobileTrackerRow(row, frame, left, top, width, text, red, green, blue, marker, decorated, flash, dot, count)
+    if not row or not frame then
+        return 0
+    end
+    local spec = Client.MOBILE_TRACKER
+    local kind = row.unrealQuestKind
+    local height = spec.HEIGHT[kind] or spec.HEIGHT.objective
+    if type(row.ClearAllPoints) == "function" then
+        pcall(row.ClearAllPoints, row)
+    end
+    pcall(row.SetPoint, row, "TOPLEFT", frame, "TOPLEFT", left, -top)
+    Client.SetObjectSize(row, width, height)
+    local label = row.unrealQuestLabel
+    if label then
+        -- Title and combat labels never get a width: a width makes them wrap
+        -- and clamps the GetStringWidth their text is fitted with
+        -- (widgets.fontstring_stringwidth_clamped_by_setwidth), which let a
+        -- title through on two lines (user report 2026-11-30).
+        if kind == "objective" or kind == "action" then
+            pcall(label.SetWidth, label, Client.GetMobileTrackerLabelWidth(kind, width, count))
+        end
+        pcall(label.SetText, label, type(text) == "string" and text or "")
+        pcall(label.SetTextColor, label, red or 1, green or 1, blue or 1)
+        if kind == "objective" and type(label.GetHeight) == "function" then
+            local heightOk, textHeight = pcall(label.GetHeight, label)
+            if heightOk and type(textHeight) == "number"
+                    and math.ceil(textHeight) + spec.WRAP_PADDING > height then
+                height = math.ceil(textHeight) + spec.WRAP_PADDING
+                Client.SetObjectSize(row, width, height)
+            end
+        end
+    end
+    local countLabel = row.unrealQuestCount
+    if countLabel then
+        pcall(countLabel.SetText, countLabel, type(count) == "string" and count or "")
+        pcall(countLabel.SetTextColor, countLabel, red or 1, green or 1, blue or 1)
+        if count then
+            Client.ShowObject(countLabel)
+        else
+            Client.HideObject(countLabel)
+        end
+    end
+    if row.unrealQuestFlash then
+        if flash then
+            Client.ShowObject(row.unrealQuestFlash)
+        else
+            Client.HideObject(row.unrealQuestFlash)
+        end
+    end
+    local arrow = row.unrealQuestArrow
+    if arrow then
+        if marker == "Down" or marker == "Right" or marker == "Up" then
+            if arrow.unrealQuestArrowFile ~= marker then
+                pcall(arrow.SetTexture, arrow, spec.TEXTURE .. "Arrow_" .. marker)
+                arrow.unrealQuestArrowFile = marker
+            end
+            Client.ShowObject(arrow)
+        else
+            Client.HideObject(arrow)
+        end
+    end
+    if row.unrealQuestDot then
+        Client.SetMobileTrackerBullet(row.unrealQuestDot, dot and "open" or nil, dot)
+    end
+    if row.unrealQuestOrnaments then
+        local index = 1
+        while row.unrealQuestOrnaments[index] do
+            if decorated then
+                Client.ShowObject(row.unrealQuestOrnaments[index])
+            else
+                Client.HideObject(row.unrealQuestOrnaments[index])
+            end
+            index = index + 1
+        end
+    end
+    local steady = row.unrealQuestSteady or {}
+    local region = 1
+    while steady[region] do
+        Client.ShowObject(steady[region])
+        region = region + 1
+    end
+    Client.ShowObject(row)
+    return height
+end
+
+-- Hides the row and every region the panel draws for it.
+function Client.HideMobileTrackerRows(frame, kind, from)
+    local pools = frame and frame.unrealQuestRows
+    local pool = pools and pools[kind]
+    if not pool then
+        return
+    end
+    local index = from or 1
+    while pool[index] do
+        local regions = pool[index].unrealQuestRegions or {}
+        local region = 1
+        while regions[region] do
+            Client.HideObject(regions[region])
+            region = region + 1
+        end
+        Client.HideObject(pool[index])
+        index = index + 1
+    end
+end
+
+-- The first shown player portrait frame with a nonzero alpha, and its name.
+function Client.GetPlayerPortraitFrame()
+    local names = Client.MOBILE_TRACKER.PORTRAIT_FRAMES
+    local index = 1
+    while names[index] do
+        local frame = ResolveObject(names[index])
+        if frame and Client.IsObjectVisible(frame) then
+            local alpha = Client.GetObjectAlpha(frame)
+            if type(alpha) ~= "number" or alpha > 0 then
+                return frame, names[index]
+            end
+        end
+        index = index + 1
+    end
+    return nil
+end
+
+-- Under `portrait` when one is given, else at the upper-left fallback.
+-- SetPoint against another frame resolves in screen space, so no edge reading
+-- (and no mixed-space conversion) is involved.
+function Client.AnchorMobileTracker(frame, portrait)
+    if not frame or type(frame.SetPoint) ~= "function" then
+        return false
+    end
+    local spec = Client.MOBILE_TRACKER
+    if type(frame.ClearAllPoints) == "function" then
+        pcall(frame.ClearAllPoints, frame)
+    end
+    local ok
+    if portrait then
+        ok = pcall(frame.SetPoint, frame, "TOPLEFT", portrait, "BOTTOMLEFT", 0, -spec.PORTRAIT_GAP)
+    end
+    if not ok then
+        ok = pcall(frame.SetPoint, frame, "TOPLEFT", ResolveObject("UIParent"), "TOPLEFT",
+            spec.FALLBACK_X, spec.FALLBACK_Y)
+    end
+    return ok and true or false
+end
+
+-- The panel width for this screen: a share of UIParent's edge span (the space
+-- a UIParent child's size is in, frames.ui_scale_frame_anchor_space_ratio),
+-- clamped. MIN_WIDTH when UIParent cannot be read.
+function Client.GetMobileTrackerWidth()
+    local spec = Client.MOBILE_TRACKER
+    local parent = ResolveObject("UIParent")
+    local left = ReadObjectMethod(parent, "GetLeft")
+    local right = ReadObjectMethod(parent, "GetRight")
+    if type(left) ~= "number" or type(right) ~= "number" or right <= left then
+        return spec.MIN_WIDTH
+    end
+    local width = math.floor((right - left) * spec.WIDTH_SHARE + 0.5)
+    if width < spec.MIN_WIDTH then
+        return spec.MIN_WIDTH
+    elseif width > spec.MAX_WIDTH then
+        return spec.MAX_WIDTH
+    end
+    return width
+end
+
+-- Mobile world-map quest drawer (Quest/MapDrawer.lua) ---------------------------
+-- Drawn on unrealMap's mobile world map layout, which is the host: its
+-- W.MobileHost root is the parent, its 941-high design scale sizes
+-- everything, its own textures are reused through the path prefix it hands
+-- over (they ship with the unrealMap that offers the host), and touches on the
+-- map are read from the cursor, as unrealMap reads them: a moving touch fires
+-- nothing (mobile.touch_drag_no_mouse_events) and canvas taps often fire no
+-- click at all (mobile.worldmap_tap_no_mouse_events). Every frame is a Button
+-- carrying file-backed textures (map.worldmap_child_render_user_confirmed).
+-- The skin is the mobile tracker's art (Client.MOBILE_TRACKER, the same
+-- files): nine-slice frames for the drawer, its button, rows and the card,
+-- the highlight for the selected row, the Open Journal face for the active
+-- tab and the buttons (user request 2026-11-29).
+-- An unrealMap without these functions (older than 2026-11-29) is no host.
+-- Without unrealMap the stock Android map hosts the drawer instead
+-- (Client.GetStockMobileMapHost, user request 2026-11-30).
+-- Fields, not locals: this chunk is at the 200-local limit.
+Client.MAP_DRAWER = {
+    -- Design units (941-high screen), times host.scale.
+    MARGIN = 16,
+    TOP_GAP = 14,
+    WIDTH = 410,
+    MIN_WIDTH = 320,
+    MAX_SHARE = 0.36,
+    PAD = 12,
+    TOGGLE_HEIGHT = 74,
+    -- Gap under the header and between the card's buttons.
+    TAB_GAP = 10,
+    -- A row's title line, then one line per objective of an open row:
+    -- tight as the mobile tracker's card (42 spread them, user report
+    -- 2026-11-29).
+    ROW_HEIGHT = 56,
+    ROW_GAP = 6,
+    OBJECTIVE_HEIGHT = 30,
+    -- A quest-log header (category) row over its quests on a continent view
+    -- (user request 2026-11-30): no card, gold capitals from HEADER_X.
+    HEADER_HEIGHT = 40,
+    HEADER_X = 8,
+    -- Added to a measured text height: a title or an objective that wraps
+    -- grows its slot instead of running into the next line (user report
+    -- 2026-11-29). Minimums stay ROW_HEIGHT / OBJECTIVE_HEIGHT.
+    TEXT_PAD = 10,
+    FOOTER_HEIGHT = 66,
+    BOTTOM_GAP = 20,
+    -- Rows as the mobile tracker's quest cards: title, then objectives
+    -- behind a ring/check bullet.
+    -- The quest's map point (TITLE_DOT_X, its centre) comes before the
+    -- title, which then lines up with the objective text (user request
+    -- 2026-11-29). Pulled close to the card's left rim so the title gets the
+    -- width (user request 2026-11-29).
+    TITLE_DOT_X = 19,
+    -- The title's map point (user request 2026-11-29).
+    TITLE_DOT = 21,
+    TITLE_X = 36,
+    -- Objective lines carry no bullet and start on the left, under the
+    -- title's map point, clear of the followed card's gold bar: the
+    -- widest line the card allows (user request 2026-11-29).
+    OBJECTIVE_X = 16,
+    -- Row cards cut in nine (MapDrawer Sliced): file under the tracker's
+    -- TEXTURE, its size, then its left, right, top and bottom edges in file
+    -- pixels, drawn as as many design units. Rows wear pandaQuest's quest
+    -- frame, the followed one its highlight (gold bar on the left).
+    QUEST_FRAME = { "Quest_Frame", 512, 64, 16, 16, 14, 14 },
+    HIGHLIGHT = { "Highlight", 512, 128, 24, 16, 16, 16 },
+    CHEVRON = 30,
+    SCROLLBAR = 6,
+    -- Nine-slice corner size, drawn: the drawer, its button and the card;
+    -- rows, the inactive tab and the close button.
+    PANEL_EDGE = 40,
+    CARD_EDGE = 28,
+    ICON = 46,
+    DIVIDER_HEIGHT = 6,
+    -- The Quest Journal button's share of the drawer, and its ornaments.
+    BUTTON_SHARE = 0.56,
+    ORNAMENT_WIDTH = 64,
+    ORNAMENT_HEIGHT = 18,
+    ORNAMENT_GAP = 6,
+    CARD_WIDTH = 560,
+    CARD_PAD = 18,
+    CARD_LINE = 34,
+    CARD_SEPARATOR = 14,
+    CARD_BUTTON = 62,
+    CARD_CLOSE = 56,
+    CARD_MAX_SHARE = 0.55,
+    -- The unrealMap notice on the stock map's side panel: its gap under the
+    -- + / - row (room for the half of its close button standing above it),
+    -- and between its title and its text.
+    NOTICE_GAP = 36,
+    NOTICE_TEXT_GAP = 10,
+    -- The stock map's Filters list: row height, least column width, the
+    -- filter's icon before its name and the Modern checkbox at a row's right.
+    FILTER_ROW = 52,
+    FILTER_WIDTH = 300,
+    FILTER_ICON = 34,
+    FILTER_CHECK = 26,
+    -- On the stock map the drawer is nudged right and down by these frame
+    -- units, unscaled (user request 2026-11-30).
+    STOCK_X = -11,
+    STOCK_Y = 11,
+    -- A marker within this many design units of a tap is the one tapped.
+    TOUCH_RADIUS = 46,
+    COLOR = {
+        rowBorder = { 0.42, 0.31, 0.14, 1 },
+        gold = { 1, 0.82, 0.25 },
+        text = { 0.95, 0.93, 0.88 },
+        -- Cream on the button face, as the mobile tracker's buttons.
+        action = { 0.96, 0.92, 0.84 },
+        done = { 0.35, 0.90, 0.35 },
+        muted = { 0.62, 0.58, 0.50 },
+        warning = { 1, 0.55, 0.15 },
+        barBack = { 0, 0, 0, 0.55 },
+        scroll = { 0.86, 0.64, 0.20, 0.8 },
+        -- The measuring strings: shown (a hidden string's metrics are not
+        -- relied on) but transparent.
+        measure = { 1, 1, 1, 0 },
+    },
+}
+
+-- unrealMap's map window table when it offers the host, built or not.
+function Client.GetMobileMapHostApi()
+    local addon = ResolveObject("unrealMap")
+    local window = addon and addon.MapWindow
+    if type(window) ~= "table" or type(window.MobileHost) ~= "function"
+        or type(window.MobileAddBlocker) ~= "function"
+        or type(window.MobileOnChrome) ~= "function"
+        or type(window.ZoomFitCanvas) ~= "function"
+        or type(window.ZoomCanvasPixels) ~= "function" then
+        return nil
+    end
+    return window
+end
+
+-- Whether the drawer has a map to stand on: unrealMap's host, or the stock map
+-- when unrealMap is not installed. The caller checks Client.IsMobile.
+function Client.HasMobileMapHost()
+    if Client.GetMobileMapHostApi() then
+        return true
+    end
+    return ResolveObject("unrealMap") == nil and ResolveObject("WorldMapFrame") ~= nil
+end
+
+-- A rectangle inside WorldMapFrame, as insets from its four edges in its own
+-- units: edges are in each frame's own units, carried over by the ratio of the
+-- effective scales (frames.ui_scale_frame_anchor_space_ratio; on Android the
+-- stock canvas, 0.778 of the map, measured right that way,
+-- mobile.worldmap_scroll_child_layout). Nil when unreadable or not a plausible
+-- map area: the stock map may not be laid out on its first frames.
+function Client.MeasureMobileMapArea(map, area, width, height)
+    local mapScale = ReadObjectMethod(map, "GetEffectiveScale")
+    local areaScale = ReadObjectMethod(area, "GetEffectiveScale")
+    local mapLeft, mapTop = ReadObjectMethod(map, "GetLeft"), ReadObjectMethod(map, "GetTop")
+    local left, top = ReadObjectMethod(area, "GetLeft"), ReadObjectMethod(area, "GetTop")
+    local areaWidth = ReadObjectMethod(area, "GetWidth")
+    local areaHeight = ReadObjectMethod(area, "GetHeight")
+    if type(mapScale) ~= "number" or mapScale <= 0 or type(areaScale) ~= "number"
+        or type(mapLeft) ~= "number" or type(mapTop) ~= "number"
+        or type(left) ~= "number" or type(top) ~= "number"
+        or type(areaWidth) ~= "number" or type(areaHeight) ~= "number" then
+        return nil
+    end
+    local ratio = areaScale / mapScale
+    local insets = {}
+    insets.left = left * ratio - mapLeft
+    insets.top = mapTop - top * ratio
+    insets.right = width - insets.left - areaWidth * ratio
+    insets.bottom = height - insets.top - areaHeight * ratio
+    if insets.left < -1 or insets.top < -1 or insets.right < -1 or insets.bottom < -1
+        or areaWidth * ratio < width * 0.4 or areaHeight * ratio < height * 0.4 then
+        return nil
+    end
+    return insets
+end
+
+-- The stock Android map as the drawer's host, in the shape unrealMap's
+-- MobileHost hands over plus `stock`, `area`, `leftInset` and `bottomInset`:
+-- the stock map is a canvas beside a native side panel, so the drawer and the
+-- card keep off that panel. The drawer starts in the empty band above the
+-- canvas, at the frame's top (headerHeight 0, user request 2026-11-30). The area is the zoom view of unrealUI when it
+-- has one (the canvas itself grows with the zoom), else the scroll frame the
+-- stock canvas sits in, else the canvas; unreadable, the whole map frame. The
+-- root fills WorldMapFrame and takes no touch. Every call measures again.
+function Client.GetStockMobileMapHost()
+    local map, canvas = ResolveObject("WorldMapFrame"), Client.GetWorldMapCanvas()
+    local create = Resolve("CreateFrame")
+    if not map or not canvas or not create or ResolveObject("unrealMap") then
+        return nil
+    end
+    local width, height = ReadObjectMethod(map, "GetWidth"), ReadObjectMethod(map, "GetHeight")
+    if type(width) ~= "number" or type(height) ~= "number" or width <= 0 or height <= 0 then
+        return nil
+    end
+    local root = Client.stockMobileMapRoot
+    if not root then
+        local level = Client.GetWorldMapPinFloorLevel() + 28
+        local ok, frame = pcall(create, "Button", "UnrealQuestMobileMapHost", map)
+        if not ok or not frame then
+            return nil
+        end
+        root = frame
+        pcall(root.SetAllPoints, root, map)
+        -- Over every marker and its boosts, as unrealMap's chrome.
+        pcall(root.SetFrameLevel, root, level)
+        pcall(root.EnableMouse, root, false)
+        Client.ShowObject(root)
+        root.unrealQuestLevel = level
+        Client.stockMobileMapRoot = root
+    end
+    local view = nil
+    local ui = ResolveObject("UnrealUI")
+    if ui and type(ui.WorldMapZoomView) == "function" then
+        local ok, frame = pcall(ui.WorldMapZoomView)
+        view = ok and frame or nil
+    end
+    local area, insets = view, nil
+    if view then
+        insets = Client.MeasureMobileMapArea(map, view, width, height)
+    end
+    if not insets then
+        area = ResolveObject("WorldMapScrollFrame")
+        if area then
+            insets = Client.MeasureMobileMapArea(map, area, width, height)
+        end
+    end
+    if not insets then
+        area = canvas
+        insets = Client.MeasureMobileMapArea(map, canvas, width, height)
+    end
+    if not insets then
+        area = map
+        insets = { left = 0, top = 0, right = 0, bottom = 0 }
+    end
+    return {
+        root = root, scale = height / Client.MOBILE_JOURNAL.DESIGN_HEIGHT,
+        level = root.unrealQuestLevel, width = width, height = height,
+        headerHeight = 0, controlsInset = insets.right, hintHeight = insets.bottom,
+        leftInset = insets.left, bottomInset = insets.bottom, area = area, stock = true,
+    }
+end
+
+-- The + / - zoom of the stock Android map, for Client.GetWorldMapZoom when no
+-- addon runs the zoom (no unrealMap, unrealUI's not installed on the map). How
+-- the client zooms has no record: the canvas's effective scale, over the map
+-- frame's, is read against its smallest value, starting from the scroll frame's
+-- fit when that reads. A client that resizes the
+-- canvas instead leaves the scale alone and the zoom at 1, where icons keep
+-- their size anyway. The window stays the whole canvas: the native scroll
+-- frame clips the pins (user screenshot 2026-11-30, a "!" cut at the canvas's
+-- edge), and whether edges follow its scroll is not measured.
+function Client.ReadStockMobileMapZoom(cache, ui)
+    if not Client.IsMobile() or ResolveObject("unrealMap") then
+        return
+    end
+    if ui and type(ui.WorldMapZoomView) == "function" then
+        local ok, view = pcall(ui.WorldMapZoomView)
+        if ok and view then
+            return
+        end
+    end
+    local map, canvas = ResolveObject("WorldMapFrame"), Client.GetWorldMapCanvas()
+    local mapScale = Client.GetObjectEffectiveScale(map)
+    local canvasScale = Client.GetObjectEffectiveScale(canvas)
+    if not mapScale or not canvasScale then
+        return
+    end
+    local ratio = canvasScale / mapScale
+    local state = Client.stockMobileMapZoom
+    if not state then
+        state = { version = 0, zoom = 1 }
+        Client.stockMobileMapZoom = state
+        -- A map first read while zoomed in: the fit of the scroll frame.
+        local scroll = ResolveObject("WorldMapScrollFrame")
+        local scrollScale = Client.GetObjectEffectiveScale(scroll)
+        local width, height = Client.GetWorldMapCanvasSize()
+        local scrollWidth = ReadObjectMethod(scroll, "GetWidth")
+        local scrollHeight = ReadObjectMethod(scroll, "GetHeight")
+        if scrollScale and width and type(scrollWidth) == "number"
+            and type(scrollHeight) == "number" and scrollWidth > 0 and scrollHeight > 0 then
+            state.base = math.min(scrollWidth / width, scrollHeight / height)
+                * scrollScale / mapScale
+        end
+    end
+    -- A canvas drawn under half the map's width is no resting state (the
+    -- unzoomed one is 0.58 of it): read while the client lays the map out, it
+    -- would stay the base and every icon would read as zoomed.
+    local canvasWidth = Client.GetWorldMapCanvasSize()
+    local mapWidth = ReadObjectMethod(map, "GetWidth")
+    local floor = nil
+    if canvasWidth and type(mapWidth) == "number" and mapWidth > 0 then
+        floor = mapWidth * 0.5 / canvasWidth
+    end
+    if floor and state.base and state.base < floor then
+        state.base = nil
+    end
+    if floor and ratio < floor then
+        return
+    end
+    if not state.base or ratio < state.base then
+        state.base = ratio
+    end
+    local zoom = ratio / state.base
+    -- A fit a hair under the real one is no zoom.
+    if zoom < 1.02 then
+        zoom = 1
+    end
+    if math.abs(zoom - state.zoom) > 0.001 then
+        state.zoom = zoom
+        state.version = state.version + 1
+    end
+    cache.zoom, cache.stock = state.zoom, true
+    cache.version, cache.moveVersion = state.version, state.version
+end
+
+-- Where the stock map's side panel is free: the button the + / - row hangs
+-- under, the panel's width, and how far under that button the row ends.
+-- WorldMapZoomOutButton is measured on Android (behavior.json /mobilemap: 460
+-- wide, hung 12 under the button above it); the row repeats its height and gap
+-- (user screenshot 2026-11-30). Nil when it is not there.
+function Client.GetStockMobileMapPanelSpace()
+    local button = ResolveObject("WorldMapZoomOutButton")
+    local width = ReadObjectMethod(button, "GetWidth")
+    local height = ReadObjectMethod(button, "GetHeight")
+    if type(width) ~= "number" or type(height) ~= "number" or width <= 0 or height <= 0 then
+        return nil
+    end
+    return button, width, height + 12
+end
+
+-- The host (nil until the map's first show builds it) and, on unrealMap, its
+-- window table.
+function Client.GetMobileMapHost()
+    local window = Client.GetMobileMapHostApi()
+    if not window then
+        return Client.GetStockMobileMapHost()
+    end
+    local ok, host = pcall(window.MobileHost)
+    if not ok or type(host) ~= "table" or not host.root or type(host.scale) ~= "number"
+        or host.scale <= 0 then
+        return nil
+    end
+    return host, window
+end
+
+-- Whether the map the host lays out is drawn: unrealMap's own answer (its map
+-- tick ran this frame or the last; WorldMapFrame:IsVisible does not track the
+-- fullscreen presentation, unrealMap MapWindow.lua W.IsOpen), else the root.
+-- The stock map has no such answer: Client.IsWorldMapOpen.
+function Client.IsMobileMapOpen()
+    if not Client.GetMobileMapHostApi() then
+        return Client.HasMobileMapHost() and Client.IsWorldMapOpen() == true
+    end
+    local host, window = Client.GetMobileMapHost()
+    if not host then
+        return false
+    end
+    if type(window.IsOpen) == "function" then
+        local ok, open = pcall(window.IsOpen)
+        if ok then
+            return open and true or false
+        end
+    end
+    return Client.IsObjectVisible(host.root) == true
+end
+
+function Client.AddMobileMapBlocker(frame)
+    local host, window = Client.GetMobileMapHost()
+    if not host or not window or not frame then
+        return false
+    end
+    local ok, added = pcall(window.MobileAddBlocker, frame)
+    return ok and added and true or false
+end
+
+-- spec = { label = function() -> text, get = function() -> shown,
+-- set = function(shown) }. False on an unrealMap without a layers menu.
+function Client.AddMobileMapLayer(spec)
+    local host, window = Client.GetMobileMapHost()
+    if not host or not window or type(window.MobileAddLayer) ~= "function" then
+        return false
+    end
+    local ok, added = pcall(window.MobileAddLayer, spec)
+    return ok and added and true or false
+end
+
+-- Cursor pixels on the host's header or a control, or one of its menus open.
+function Client.IsMobileMapChrome(x, y)
+    local host, window = Client.GetMobileMapHost()
+    if not host or not window then
+        return false
+    end
+    local ok, chrome = pcall(window.MobileOnChrome, x, y)
+    return ok and chrome and true or false
+end
+
+-- Cursor pixels where a tap can mean a map marker: anywhere on unrealMap's
+-- fullscreen map (its chrome is asked first), only inside the map area of the
+-- stock one, whose side panel is native.
+function Client.IsMobileMapArea(x, y)
+    if Client.GetMobileMapHostApi() then
+        return true
+    end
+    local host = Client.GetStockMobileMapHost()
+    if not host then
+        return false
+    end
+    return Client.IsObjectVisible(host.root) == true
+        and Client.IsCursorOnObject(host.area, x, y)
+end
+
+function Client.FitMobileMapCanvas(u0, v0, u1, v1, maxZoom)
+    local host, window = Client.GetMobileMapHost()
+    if not host or not window then
+        return false
+    end
+    -- After a zone switch the caller just made: unrealMap binds its HD tiles
+    -- and holds the canvas in this frame, as its own zone picker does.
+    local addon = ResolveObject("unrealMap")
+    if addon and type(addon.BindNow) == "function" then
+        pcall(addon.BindNow)
+    end
+    if type(window.ZoomHoldCanvas) == "function" then
+        pcall(window.ZoomHoldCanvas)
+    end
+    local ok, fitted = pcall(window.ZoomFitCanvas, u0, v0, u1, v1, maxZoom)
+    return ok and fitted and true or false
+end
+
+-- A canvas point (WorldMapButton fractions) as cursor pixels, or nil. On the
+-- stock map the canvas's own edges say it, times its effective scale
+-- (mobile.worldmap_scroll_child_layout).
+function Client.MobileMapCanvasPixels(u, v)
+    if not Client.GetMobileMapHostApi() then
+        local canvas = Client.GetWorldMapCanvas()
+        local width, height = Client.GetWorldMapCanvasSize()
+        local scale = Client.GetObjectEffectiveScale(canvas)
+        local left, top = ReadObjectMethod(canvas, "GetLeft"), ReadObjectMethod(canvas, "GetTop")
+        if not width or not scale or type(left) ~= "number" or type(top) ~= "number"
+            or type(u) ~= "number" or type(v) ~= "number" then
+            return nil
+        end
+        return (left + u * width) * scale, (top - v * height) * scale
+    end
+    local host, window = Client.GetMobileMapHost()
+    if not host then
+        return nil
+    end
+    local ok, x, y = pcall(window.ZoomCanvasPixels, u, v)
+    if not ok or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    return x, y
+end
+
+-- GetCursorPosition: documented, and on mobile the only thing a moving touch
+-- updates (mobile.touch_drag_no_mouse_events).
+function Client.GetCursorPixels()
+    local read = Resolve("GetCursorPosition")
+    if not read then
+        return nil
+    end
+    local ok, x, y = pcall(read)
+    if not ok or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    return x, y
+end
+
+-- Cursor pixels inside a shown frame's rectangle: its own-unit edges times its
+-- effective scale (frames.ui_scale_frame_anchor_space_ratio), as unrealMap's
+-- MapMobile.lua HitsFrame tests its controls. For unscaled panel frames only
+-- (frames.scaled_frame_edge_coordinates_mixed_space).
+function Client.IsCursorOnObject(frame, x, y)
+    if not frame or type(x) ~= "number" or type(y) ~= "number"
+        or Client.IsObjectVisible(frame) ~= true then
+        return false
+    end
+    local scale = ReadObjectMethod(frame, "GetEffectiveScale")
+    local left = ReadObjectMethod(frame, "GetLeft")
+    local right = ReadObjectMethod(frame, "GetRight")
+    local top = ReadObjectMethod(frame, "GetTop")
+    local bottom = ReadObjectMethod(frame, "GetBottom")
+    if type(scale) ~= "number" or type(left) ~= "number" or type(right) ~= "number"
+        or type(top) ~= "number" or type(bottom) ~= "number" then
+        return false
+    end
+    return x >= left * scale and x <= right * scale
+        and y >= bottom * scale and y <= top * scale
+end
+
+-- Screen pixels per unit of `frame` (its effective scale), or nil.
+function Client.GetObjectEffectiveScale(frame)
+    local scale = ReadObjectMethod(frame, "GetEffectiveScale")
+    if type(scale) ~= "number" or scale <= 0 then
+        return nil
+    end
+    return scale
+end
+
+-- A mouse-enabled Button on `parent` at `level`; `onClick` installed once.
+function Client.CreateMapDrawerButton(name, parent, level, onClick)
+    local create = Resolve("CreateFrame")
+    if not create or not parent then
+        return nil
+    end
+    local ok, button = pcall(create, "Button", name, parent)
+    if not ok or not button then
+        return nil
+    end
+    if type(level) == "number" and type(button.SetFrameLevel) == "function" then
+        pcall(button.SetFrameLevel, button, level)
+    end
+    if type(button.EnableMouse) == "function" then
+        pcall(button.EnableMouse, button, true)
+    end
+    if type(button.RegisterForClicks) == "function" then
+        pcall(button.RegisterForClicks, button, "LeftButtonUp")
+    end
+    if type(onClick) == "function" then
+        Client.SetObjectScript(button, "OnClick", function() onClick(button) end)
+    end
+    return button
+end
+
+-- A texture on `frame`: the file at `path`, or the white square tinted when
+-- `path` is nil. `color` is { r, g, b[, a] } (vertex colour: a texture's own
+-- SetAlpha darkens here, rendering.texture_setalpha_darkens_not_translucent).
+function Client.AddMapDrawerTexture(frame, layer, path, color)
+    if not frame or type(frame.CreateTexture) ~= "function" then
+        return nil
+    end
+    local ok, texture = pcall(frame.CreateTexture, frame, nil, layer or "ARTWORK")
+    if not ok or not texture then
+        return nil
+    end
+    pcall(texture.SetTexture, texture, path or WORLD_MAP_PIN_TEXTURE)
+    Client.SetMapDrawerColor(texture, color)
+    return texture
+end
+
+function Client.SetMapDrawerColor(object, color)
+    if not object or type(color) ~= "table" then
+        return false
+    end
+    local setter = object.SetVertexColor or object.SetTextColor
+    if type(setter) ~= "function" then
+        return false
+    end
+    return pcall(setter, object, color[1] or 1, color[2] or 1, color[3] or 1, color[4] or 1)
+end
+
+-- A FontString created with its final template: SetFont can fail silently on
+-- this client, so the template is never changed afterwards.
+function Client.AddMapDrawerText(frame, template, justify)
+    if not frame or type(frame.CreateFontString) ~= "function" then
+        return nil
+    end
+    local ok, text = pcall(frame.CreateFontString, frame, nil, "OVERLAY", template or "GameFontNormal")
+    if not ok or not text then
+        ok, text = pcall(frame.CreateFontString, frame, nil, "OVERLAY")
+    end
+    if not ok or not text then
+        return nil
+    end
+    if type(text.SetJustifyH) == "function" then
+        pcall(text.SetJustifyH, text, justify or "LEFT")
+    end
+    return text
+end
+
+-- Sets text, colour and width; `wrap` false keeps it on one line. Returns the
+-- rendered height (0 when unreadable).
+function Client.SetMapDrawerText(text, value, color, width, wrap)
+    if not text or type(text.SetText) ~= "function" then
+        return 0
+    end
+    if type(width) == "number" and type(text.SetWidth) == "function" then
+        pcall(text.SetWidth, text, width)
+    end
+    if type(text.SetWordWrap) == "function" then
+        pcall(text.SetWordWrap, text, wrap and true or false)
+    end
+    pcall(text.SetText, text, type(value) == "string" and value or "")
+    Client.SetMapDrawerColor(text, color)
+    local height = ReadObjectMethod(text, "GetHeight")
+    return type(height) == "number" and height or 0
+end
+
+-- The height a drawer text drew at, without setting anything (Region:GetHeight,
+-- documented; read a pass after SetText because it may settle a frame late,
+-- widgets.fontstring_stringwidth_clamped_by_setwidth). 0 when unreadable.
+function Client.GetMapDrawerTextHeight(text)
+    local height = ReadObjectMethod(text, "GetHeight")
+    return type(height) == "number" and height or 0
+end
+
+function Client.GetMapDrawerTextWidth(text)
+    local width = ReadObjectMethod(text, "GetStringWidth")
+    return type(width) == "number" and width or 0
+end
+
+-- Points `object` at one anchor (clearing the others unless `keep`).
+function Client.PlaceMapDrawerObject(object, point, relative, relativePoint, x, y, keep)
+    if not object or type(object.SetPoint) ~= "function" or not relative then
+        return false
+    end
+    if not keep and type(object.ClearAllPoints) == "function" then
+        pcall(object.ClearAllPoints, object)
+    end
+    return pcall(object.SetPoint, object, point, relative, relativePoint or point, x or 0, y or 0)
+end
+
+-- Mobile quest journal (Quest/MobileJournal.lua) -------------------------------
+-- The fullscreen quest journal of the Android client (docs/QUEST-TRACKER.md,
+-- "Mobile quest journal"). It is laid out in design units of a 941-high
+-- screen (the reference mock-up's own pixels) times one scale, applied to
+-- every size and offset rather than through SetScale, so every frame stays an
+-- unscaled UIParent descendant that Client.IsCursorOnObject can hit-test
+-- (frames.scaled_frame_edge_coordinates_mixed_space). Taps are plain Button
+-- clicks; drags are read from GetCursorPosition on the driver
+-- (mobile.touch_drag_no_mouse_events). No ScrollFrame: nothing records an
+-- addon ScrollFrame clipping on this client
+-- (map.worldmap_zoom_scaled_canvas_unclipped), so lists show whole rows and
+-- blocks from a scroll index.
+--
+-- Art: media/Textures/QuestLog/Mobile (ATTRIBUTION.md there), based on
+-- pandaQuest's journal set (32-bit RLE type-10 TGAs,
+-- textures.rle_512_tga_atlas_four_arg_supported), extensionless paths,
+-- with seamless rebuilt Section and Button_Gold slices; four-argument
+-- SetTexCoord only. Text uses the template's stock face at a
+-- given height through FontString:SetFont (fonts.setfont_silent_failure: a
+-- stock Fonts path stays viable), a named Font as fallback; a single-line
+-- label is narrowed to its text so justification never matters
+-- (fonts.named_font_justification_wins).
+-- Fields, not locals: this chunk is at the 200-local limit.
+Client.MOBILE_JOURNAL = {
+    DESIGN_HEIGHT = 941,
+    -- A screen narrower than this many design units scales to its width.
+    MIN_DESIGN_WIDTH = 1500,
+    TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\Mobile\\UQ_Journal_",
+    -- Header art (Data/JournalZoneArt.lua, tools/make_journal_zone_art.py): the
+    -- folder its art keys ("Zones\\the-barrens", "Classes\\mage") are under,
+    -- then art width and height, canvas width and height, same encoding as the set.
+    ZONE_ART = "Interface\\AddOns\\unrealQuest\\media\\Textures\\QuestLog\\",
+    ZONE_ART_BOX = { 512, 128, 512, 128 },
+    FALLBACK_FONT = "Fonts\\FRIZQT__.TTF",
+    -- Three-slice families (TEXTURE_LAYOUT.md): left art width, right art
+    -- width, art height, then the left, right and height canvases.
+    SLICES = {
+        Tab_Normal = { 32, 32, 59, 32, 32, 64 },
+        Tab_Selected = { 32, 32, 59, 32, 32, 64 },
+        Section = { 19, 24, 67, 32, 32, 128 },
+        Row_Normal = { 32, 32, 76, 32, 32, 128 },
+        Row_Selected = { 32, 32, 80, 32, 32, 128 },
+        Objective = { 22, 28, 82, 32, 32, 128 },
+        Button_Gold = { 64, 64, 96, 64, 64, 128 },
+        Button_Dark = { 64, 64, 96, 64, 64, 128 },
+        Status_Green = { 20, 26, 57, 32, 32, 64 },
+        -- The search bed (MODERN below): its coords come from MODERN.
+        Field = { 16, 16, 40, 16, 16, 40 },
+    },
+    -- Modern WoW form controls, drawn from the shared Settings sheets rather
+    -- than the journal set: MinimalScrollBar (Settings/SCROLLBAR-
+    -- ATTRIBUTION.md), the modern checkbox (CHECKBOX-ATTRIBUTION.md, the box
+    -- and tick Client.CreateTrackerAreaToggle draws) and SearchBoxTemplate's
+    -- bed and magnifier (SettingsList.SEARCH's cells). Each: sheet file, then
+    -- the pixel rectangle left, right, top, bottom, then the sheet's size.
+    -- Same encoding as every other sheet (RLE 32-bit TGA, four-argument
+    -- SetTexCoord); the tall 64x1024 sheet only ever draws stretched bodies.
+    MODERN_ART = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\",
+    MODERN = {
+        Scroll_Up = { "minimal-scrollbar-proportional", 1, 18, 1, 12, 64, 64 },
+        Scroll_Down = { "minimal-scrollbar-proportional", 20, 37, 1, 12, 64, 64 },
+        Scroll_TrackTop = { "minimal-scrollbar-proportional", 39, 47, 14, 22, 64, 64 },
+        Scroll_TrackBottom = { "minimal-scrollbar-proportional", 49, 57, 1, 9, 64, 64 },
+        Scroll_TrackMiddle = { "minimal-scrollbar-vertical", 1, 9, 0, 1, 64, 1024 },
+        Scroll_ThumbTop = { "minimal-scrollbar-proportional", 39, 47, 1, 9, 64, 64 },
+        Scroll_ThumbBottom = { "minimal-scrollbar-proportional", 40, 48, 27, 63, 64, 64 },
+        Scroll_ThumbMiddle = { "minimal-scrollbar-vertical", 31, 39, 1, 716, 64, 1024 },
+        Field_L = { "search", 227, 243, 43, 83, 256, 128 },
+        Field_M = { "search", 1, 225, 43, 83, 256, 128 },
+        Field_R = { "search", 1, 17, 85, 125, 256, 128 },
+        Field_Glass = { "search", 19, 43, 85, 109, 256, 128 },
+    },
+    -- Pieces drawn from sheets other addon parts already ship (same cell
+    -- encoding as MODERN, but a full path): the close button is the support
+    -- popup's square red X (Support.CLOSE's normal cell, Support/
+    -- ATTRIBUTION.md), a section's fold mark the tracker's plus/minus glyph
+    -- (TrackerArt plusNormal/minusNormal, Tracker/QUEST-TRACKER-
+    -- ATTRIBUTION.md): minus while shown, plus while folded.
+    SHARED = {
+        Close = { "Interface\\AddOns\\unrealQuest\\media\\Textures\\Support\\unrealquest-support-button",
+            299, 418, 529, 641, 512, 2048 },
+        Fold_Plus = { "Interface\\AddOns\\unrealQuest\\media\\Textures\\Tracker\\plus-minus-button",
+            2, 22, 0, 22, 64, 64 },
+        Fold_Minus = { "Interface\\AddOns\\unrealQuest\\media\\Textures\\Tracker\\plus-minus-button",
+            2, 22, 24, 46, 64, 64 },
+    },
+    -- Single pieces: art width and height, canvas width and height.
+    PIECES = {
+        Art_Fade = { 16, 62, 16, 64 },
+        Content_Tile = { 128, 64, 128, 64 },
+        Description_Divider = { 512, 16, 512, 16 },
+        Header_Background = { 2048, 94, 2048, 128 },
+        Header_Count_Arrow = { 32, 39, 32, 64 },
+        Header_Emblem = { 141, 112, 256, 128 },
+        List_Tile = { 256, 128, 256, 128 },
+        Menu_Abandon = { 64, 64, 64, 64 },
+        Menu_Pointer = { 64, 64, 64, 64 },
+        Menu_Share = { 64, 64, 64, 64 },
+        More = { 95, 96, 128, 128 },
+        More_Active = { 95, 96, 128, 128 },
+        Objective_Target = { 58, 60, 64, 64 },
+        Search = { 68, 59, 128, 64 },
+        -- The check glyph (9..44 x 9..37) centred in its crop.
+        Status_Green_Check = { 53, 46, 64, 64 },
+        Frame_TL = { 64, 64, 64, 64 },
+        Frame_TR = { 58, 64, 64, 64 },
+        Frame_BL = { 64, 64, 64, 64 },
+        Frame_BR = { 58, 64, 64, 64 },
+        Frame_T = { 256, 32, 256, 32 },
+        Frame_B = { 256, 32, 256, 32 },
+        Frame_L = { 32, 256, 32, 256 },
+        Frame_R = { 26, 256, 32, 256 },
+    },
+    -- The panels' nine-slice frame is drawn at this share of its art.
+    FRAME_UNIT = 0.5,
+    FRAME_INSET = 4,
+    -- Geometry, design units from the top-left of the screen (the mock-up).
+    HEADER_HEIGHT = 100,
+    EMBLEM_X = 4, EMBLEM_Y = -4,
+    TITLE_X = 160, TITLE_SIZE = 46,
+    CLOSE_WIDTH = 84, CLOSE_HEIGHT = 79, CLOSE_RIGHT = 24, CLOSE_TOP = 12,
+    COUNT_SIZE = 32, COUNT_GAP = 16,
+    MARGIN = 12, PANEL_TOP = 112, PANEL_BOTTOM = 23, LEFT_WIDTH = 643, GUTTER = 10,
+    TAB_TOP = 138, TAB_HEIGHT = 56, TAB_LEFT = 26, TAB_GAP = 17, TAB_SIZE = 30,
+    SEARCH_WIDTH = 66, SEARCH_HEIGHT = 57, SEARCH_RIGHT = 19, SEARCH_TEXT_SIZE = 28,
+    LIST_LEFT = 18, LIST_RIGHT = 35, LIST_TOP = 224, LIST_BOTTOM = 905,
+    SCROLL_WIDTH = 16, SCROLL_RIGHT = 9, LIST_SCROLL_TOP = 212, LIST_SCROLL_BOTTOM = 890,
+    -- MinimalScrollBar at twice its art (track 8 px -> SCROLL_WIDTH): the
+    -- steppers 17x11 with an 8 gap to the track, track caps 8, thumb caps 8
+    -- (top) and 36 (bottom, whose upper 28 rows fade in over the body), a
+    -- 44-high minimum thumb (unrealUI M.modernWow.scrollbar). A stepper's tap
+    -- box is SCROLL_ARROW_HIT square; an unusable one draws at
+    -- SCROLL_ARROW_DIM alpha (the atlas has no disabled cell).
+    SCROLL_ARROW_WIDTH = 34, SCROLL_ARROW_HEIGHT = 22, SCROLL_ARROW_GAP = 16,
+    SCROLL_ARROW_HIT = 48, SCROLL_ARROW_DIM = 0.35,
+    SCROLL_CAP = 16, SCROLL_THUMB_TOP = 16, SCROLL_THUMB_BOTTOM = 72,
+    SCROLL_THUMB_FADE = 56, SCROLL_THUMB_MIN = 88,
+    -- The search bed (SearchBoxTemplate), centred in the tab band.
+    FIELD_HEIGHT = 46, FIELD_GLASS = 22, FIELD_GLASS_X = 18, FIELD_TEXT_X = 50,
+    -- An objective's modern checkbox (30x29 art), ticked when it is done.
+    SECTION_HEIGHT = 60, ROW_HEIGHT = 74, ROW_SELECTED_GROW = 3, ROW_GAP = 11,
+    SECTION_ICON = 42, SECTION_ICON_X = 18, SECTION_TEXT_X = 77, SECTION_SIZE = 29,
+    ROW_TEXT_X = 56, ROW_SIZE = 30,
+    ROW_CHECK = 30, FAILED_RIGHT = 24, FAILED_SIZE = 22,
+    FOLLOW_ICON = 30, FOLLOW_GAP = 10,
+    CONTENT_INSET = 3, CONTENT_BOTTOM = 163,
+    CONTENT_X = 35, CONTENT_RIGHT = 50, DETAIL_TOP = 140, DETAIL_BOTTOM = 762,
+    DETAIL_SCROLL_RIGHT = 12, DETAIL_SCROLL_TOP = 140, DETAIL_SCROLL_BOTTOM = 755,
+    -- Zone art strip across the page top, over the page frame's dark inner
+    -- band up to its gold line (Frame_T rows 11-13, Frame_R columns 14-16 at
+    -- FRAME_UNIT: 6.5 units in at the top, 6 at the right), under the
+    -- scrollbar, and tucked ZONE_ART_GAP (negative: under) into the first box
+    -- below the title; the art is cropped to it, not stretched.
+    ZONE_ART_INSET = 7, ZONE_ART_RIGHT = 6, ZONE_ART_GAP = -2,
+    -- Its bottom fades into the page over this height (Art_Fade).
+    ZONE_ART_FADE = 48,
+    DETAIL_TITLE_SIZE = 56,
+    PILL_HEIGHT = 50, PILL_CHECK = 40, PILL_CHECK_X = 14, PILL_TEXT_X = 78, PILL_PAD = 22,
+    PILL_SIZE = 28, INFO_SIZE = 26, INFO_GAP = 18,
+    OBJECTIVE_HEIGHT = 76, OBJECTIVE_ICON = 46, OBJECTIVE_ICON_X = 30,
+    OBJECTIVE_TEXT_X = 107, OBJECTIVE_SIZE = 30, OBJECTIVE_PAD = 26,
+    HEADING_SIZE = 38, HEADING_DIVIDER_GAP = 16, HEADING_DIVIDER_HEIGHT = 12,
+    BODY_SIZE = 30, BLOCK_GAP = 16, PARAGRAPH_GAP = 18,
+    REWARD_ICON = 44, REWARD_ROW = 54, REWARD_SIZE = 27, REWARD_TEXT_X = 58,
+    BUTTON_TOP = 800, BUTTON_HEIGHT = 90, BUTTON_LEFT = 32, BUTTON_GAP = 23,
+    MORE_SIZE = 90, MORE_RIGHT = 25, TRACK_SHARE = 0.54,
+    TRACK_SIZE = 38, MAP_SIZE = 34,
+    -- Flat rows (icon, left-aligned text) parted by a thin rule; the menu is
+    -- MENU_WIDTH wide, wider up to MENU_MAX_WIDTH for a longer translation.
+    MENU_WIDTH = 400, MENU_MAX_WIDTH = 620, MENU_ITEM = 76, MENU_PAD = 14, MENU_GAP = 2,
+    MENU_SIZE = 32, MENU_ICON = 64, MENU_ICON_LEFT = 19, MENU_TEXT_X = 106, MENU_TEXT_PAD = 20,
+    MENU_RULE_INSET = 10, MENU_RULE_HEIGHT = 2,
+    -- The pointer's base (canvas row 8) sits on the bottom rim's gold line.
+    MENU_POINTER = 64, MENU_POINTER_OVERLAP = 19,
+    MENU_LIFT = 14,
+    EMPTY_SIZE = 30,
+    COLOR = {
+        cream = { 0.96, 0.92, 0.84 },
+        heading = { 0.95, 0.74, 0.36 },
+        tabSelected = { 1, 0.9, 0.62 },
+        tab = { 0.86, 0.82, 0.74 },
+        section = { 0.92, 0.88, 0.80 },
+        muted = { 0.66, 0.62, 0.54 },
+        done = { 0.45, 0.85, 0.40 },
+        failed = { 0.95, 0.32, 0.25 },
+        dark = { 0.20, 0.12, 0.04 },
+        danger = { 1, 0.45, 0.35 },
+        rule = { 0.45, 0.34, 0.19 },
+    },
+}
+
+-- The journal's scale (UIParent units per design unit) and the screen in
+-- design units: 941 high unless the screen is narrower than MIN_DESIGN_WIDTH.
+-- UIParent's edge span is the space a UIParent child's size is in
+-- (frames.ui_scale_frame_anchor_space_ratio); its size is the fallback.
+function Client.GetMobileJournalScale()
+    local spec = Client.MOBILE_JOURNAL
+    local parent = ResolveObject("UIParent")
+    local width, height = nil, nil
+    local left = ReadObjectMethod(parent, "GetLeft")
+    local right = ReadObjectMethod(parent, "GetRight")
+    local top = ReadObjectMethod(parent, "GetTop")
+    local bottom = ReadObjectMethod(parent, "GetBottom")
+    if type(left) == "number" and type(right) == "number" and type(top) == "number"
+            and type(bottom) == "number" and right > left and top > bottom then
+        width, height = right - left, top - bottom
+    else
+        width = ReadObjectMethod(parent, "GetWidth")
+        height = ReadObjectMethod(parent, "GetHeight")
+    end
+    if type(width) ~= "number" or type(height) ~= "number" or width <= 0 or height <= 0 then
+        return nil
+    end
+    local scale = height / spec.DESIGN_HEIGHT
+    if width / scale < spec.MIN_DESIGN_WIDTH then
+        scale = width / spec.MIN_DESIGN_WIDTH
+    end
+    return scale, width / scale, height / scale
+end
+
+-- The fullscreen root: over UIParent, mouse-enabled so a tap between controls
+-- never reaches the world. FULLSCREEN_DIALOG, the highest strata under
+-- tooltips (SetFrameStrata, documented, carries it to every child): at HIGH
+-- the client's own HUD buttons (the mobile menu bar, bag and action buttons)
+-- drew over the journal (user screenshot 2026-11-29).
+function Client.CreateMobileJournal(name)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent or type(name) ~= "string" then
+        return nil
+    end
+    local ok, frame = pcall(create, "Frame", name, parent)
+    if not ok or not frame then
+        return nil
+    end
+    if type(frame.SetFrameStrata) == "function" then
+        pcall(frame.SetFrameStrata, frame, "FULLSCREEN_DIALOG")
+    end
+    if type(frame.SetToplevel) == "function" then
+        pcall(frame.SetToplevel, frame, true)
+    end
+    if type(frame.EnableMouse) == "function" then
+        pcall(frame.EnableMouse, frame, true)
+    end
+    if type(frame.SetAllPoints) == "function" then
+        pcall(frame.SetAllPoints, frame, parent)
+    end
+    frame.unrealQuestName = name
+    pcall(frame.Hide, frame)
+    return frame
+end
+
+-- A plain child Frame (a panel, a box), `raise` levels above its parent.
+function Client.CreateMobileJournalPanel(name, parent, raise)
+    local create = Resolve("CreateFrame")
+    if not create or not parent then
+        return nil
+    end
+    local ok, frame = pcall(create, "Frame", name, parent)
+    if not ok or not frame then
+        return nil
+    end
+    if type(raise) == "number" and type(frame.SetFrameLevel) == "function"
+            and type(parent.GetFrameLevel) == "function" then
+        local levelOk, level = pcall(parent.GetFrameLevel, parent)
+        if levelOk and type(level) == "number" then
+            pcall(frame.SetFrameLevel, frame, level + raise)
+        end
+    end
+    return frame
+end
+
+-- Four-argument coords of a piece or a slice family's part.
+function Client.GetMobileJournalCoords(piece)
+    local spec = Client.MOBILE_JOURNAL
+    local cell = spec.MODERN[piece] or spec.SHARED[piece]
+    if cell then
+        return { cell[2] / cell[6], cell[3] / cell[6], cell[4] / cell[7], cell[5] / cell[7] }
+    end
+    local box = spec.PIECES[piece]
+    if box then
+        return { 0, box[1] / box[3], 0, box[2] / box[4] }
+    end
+    local family, part = nil, nil
+    local underscore = 0
+    local index = string.len(piece)
+    while index > 0 do
+        if string.sub(piece, index, index) == "_" then
+            underscore = index
+            break
+        end
+        index = index - 1
+    end
+    if underscore > 0 then
+        family, part = string.sub(piece, 1, underscore - 1), string.sub(piece, underscore + 1)
+    end
+    local slice = family and spec.SLICES[family]
+    if not slice then
+        return { 0, 1, 0, 1 }
+    end
+    local bottom = slice[3] / slice[6]
+    if part == "L" then
+        return { 0, slice[1] / slice[4], 0, bottom }
+    elseif part == "R" then
+        return { 0, slice[2] / slice[5], 0, bottom }
+    end
+    return { 0, 1, 0, bottom }
+end
+
+-- One journal art texture on `owner`: `piece` is the file name after the
+-- prefix (a PIECES entry or a slice family's "_L"/"_M"/"_R").
+function Client.AddMobileJournalArt(owner, layer, piece)
+    if not owner or type(owner.CreateTexture) ~= "function" then
+        return nil
+    end
+    local ok, texture = pcall(owner.CreateTexture, owner, nil, layer or "ARTWORK")
+    if not ok or not texture then
+        return nil
+    end
+    Client.SetMobileJournalArt(texture, piece)
+    return texture
+end
+
+-- Points `texture` at another journal piece (skipped when it shows it); a
+-- MODERN piece is read from its Settings sheet, a SHARED one from its path.
+function Client.SetMobileJournalArt(texture, piece)
+    if not texture or type(texture.SetTexture) ~= "function" or type(piece) ~= "string" then
+        return false
+    end
+    if texture.unrealQuestJournalPiece ~= piece then
+        local spec = Client.MOBILE_JOURNAL
+        local cell = spec.MODERN[piece]
+        local shared = spec.SHARED[piece]
+        local path = spec.TEXTURE .. piece
+        if cell then
+            path = spec.MODERN_ART .. cell[1]
+        elseif shared then
+            path = shared[1]
+        end
+        pcall(texture.SetTexture, texture, path)
+        local coords = Client.GetMobileJournalCoords(piece)
+        if type(texture.SetTexCoord) == "function" then
+            pcall(texture.SetTexCoord, texture, coords[1], coords[2], coords[3], coords[4])
+        end
+        texture.unrealQuestJournalPiece = piece
+    end
+    return true
+end
+
+-- Points `texture` (Client.AddMobileJournalArt with no piece) at a category's
+-- header art (`slug` from Data/JournalArtResolver.lua), on the mobile journal
+-- and on the standalone desktop Quest Log alike,
+-- skipped when it already shows it; no slug hides it. Drawn `width` by
+-- `height`, the art is cropped to that shape rather than stretched: a box
+-- narrower than the art's aspect drops its left (the faded side), a wider one
+-- its top and bottom equally.
+function Client.SetMobileJournalZoneArt(texture, slug, width, height)
+    if not texture or type(texture.SetTexture) ~= "function" then
+        return false
+    end
+    if type(slug) ~= "string" or slug == "" then
+        return Client.HideObject(texture)
+    end
+    local spec = Client.MOBILE_JOURNAL
+    local box = spec.ZONE_ART_BOX
+    local left, top, bottom = 0, 0, 1
+    if type(width) == "number" and type(height) == "number" and width > 0 and height > 0 then
+        local aspect = box[1] / box[2]
+        local ratio = width / height
+        if ratio < aspect then
+            left = 1 - ratio / aspect
+        else
+            top = (1 - aspect / ratio) / 2
+            bottom = 1 - top
+        end
+    end
+    local shape = slug .. ":" .. left .. ":" .. top
+    if texture.unrealQuestJournalPiece ~= shape then
+        if texture.unrealQuestJournalSlug ~= slug then
+            pcall(texture.SetTexture, texture, spec.ZONE_ART .. slug)
+            texture.unrealQuestJournalSlug = slug
+        end
+        if type(texture.SetTexCoord) == "function" then
+            pcall(texture.SetTexCoord, texture, left * box[1] / box[3], box[1] / box[3],
+                top * box[2] / box[4], bottom * box[2] / box[4])
+        end
+        texture.unrealQuestJournalPiece = shape
+    end
+    return Client.ShowObject(texture)
+end
+
+-- A texture at a client file path (a reward's icon from the quest log API,
+-- its rim trimmed; `whole` keeps the full file, as the coins); nil hides it.
+function Client.SetMobileJournalIcon(texture, path, whole)
+    if not texture or type(texture.SetTexture) ~= "function" then
+        return false
+    end
+    if type(path) ~= "string" or path == "" then
+        return Client.HideObject(texture)
+    end
+    if texture.unrealQuestJournalPiece ~= path then
+        pcall(texture.SetTexture, texture, path)
+        if type(texture.SetTexCoord) == "function" then
+            local trim = whole and 0 or 0.07
+            pcall(texture.SetTexCoord, texture, trim, 1 - trim, trim, 1 - trim)
+        end
+        texture.unrealQuestJournalPiece = path
+    end
+    return Client.ShowObject(texture)
+end
+
+-- A solid one-colour line on `owner` (WHITE8X8 and a vertex tint).
+function Client.AddMobileJournalRule(owner, color)
+    local texture = Client.AddMobileJournalArt(owner, "ARTWORK", nil)
+    if texture and type(texture.SetTexture) == "function" then
+        pcall(texture.SetTexture, texture, Client.WORLD_MAP_PIN_TEXTURE)
+        Client.SetMapDrawerColor(texture, color)
+    end
+    return texture
+end
+
+-- The stock chat input, ChatFrameEditBox (named by the EditBox widget
+-- reference; Insert and SetFocus documented). Not probed on this client.
+function Client.HasChatInput()
+    local box = ResolveObject("ChatFrameEditBox")
+    return box and type(box.Insert) == "function" and true or false
+end
+
+-- Opens the chat input and inserts `text` at its cursor; the player sends it
+-- (SendChatMessage is protected). Callers pass plain text: no quest hyperlink
+-- is documented (GameTooltip:SetHyperlink lists item, spell and enchant
+-- payloads) and the reference has no quest link global.
+function Client.InsertChatText(text)
+    local box = ResolveObject("ChatFrameEditBox")
+    if not box or type(box.Insert) ~= "function" or type(text) ~= "string" then
+        return false
+    end
+    Client.ShowObject(box)
+    local ok = pcall(box.Insert, box, text)
+    if type(box.SetFocus) == "function" then
+        pcall(box.SetFocus, box)
+    end
+    return ok and true or false
+end
+
+-- Brings the shown journal above anything else in its strata (Frame:Raise,
+-- documented; child levels move with it).
+function Client.RaiseMobileJournal(frame)
+    if not frame or type(frame.Raise) ~= "function" then
+        return false
+    end
+    return pcall(frame.Raise, frame) and true or false
+end
+
+-- Puts `object` `raise` frame levels above `parent`.
+function Client.RaiseMobileJournalObject(object, parent, raise)
+    if not object or not parent or type(object.SetFrameLevel) ~= "function"
+            or type(parent.GetFrameLevel) ~= "function" then
+        return false
+    end
+    local ok, level = pcall(parent.GetFrameLevel, parent)
+    if not ok or type(level) ~= "number" then
+        return false
+    end
+    return pcall(object.SetFrameLevel, object, level + raise) and true or false
+end
+
+-- A three-slice control face on `owner`: { L, M, R, family }.
+function Client.BuildMobileJournalSlices(owner, layer, family)
+    local slices = {
+        L = Client.AddMobileJournalArt(owner, layer, family .. "_L"),
+        M = Client.AddMobileJournalArt(owner, layer, family .. "_M"),
+        R = Client.AddMobileJournalArt(owner, layer, family .. "_R"),
+        family = family,
+    }
+    return slices
+end
+
+-- Switches the face to another family of the same layout (Normal/Selected).
+function Client.SetMobileJournalSlicesFamily(slices, family)
+    if not slices or slices.family == family then
+        return false
+    end
+    Client.SetMobileJournalArt(slices.L, family .. "_L")
+    Client.SetMobileJournalArt(slices.M, family .. "_M")
+    Client.SetMobileJournalArt(slices.R, family .. "_R")
+    slices.family = family
+    return true
+end
+
+-- Lays the face over `target`'s full height: the ends keep the art's aspect
+-- at `unitHeight` (the control's normal drawn height), the middle stretches.
+function Client.PlaceMobileJournalSlices(slices, target, unitHeight)
+    local spec = slices and Client.MOBILE_JOURNAL.SLICES[slices.family]
+    if not spec or not target or type(unitHeight) ~= "number" or unitHeight <= 0 then
+        return false
+    end
+    local ratio = unitHeight / spec[3]
+    local function Pin(texture, side, width)
+        if not texture then
+            return
+        end
+        if type(texture.ClearAllPoints) == "function" then
+            pcall(texture.ClearAllPoints, texture)
+        end
+        pcall(texture.SetPoint, texture, "TOP" .. side, target, "TOP" .. side, 0, 0)
+        pcall(texture.SetPoint, texture, "BOTTOM" .. side, target, "BOTTOM" .. side, 0, 0)
+        Client.SetObjectSize(texture, width)
+    end
+    Pin(slices.L, "LEFT", spec[1] * ratio)
+    Pin(slices.R, "RIGHT", spec[2] * ratio)
+    local middle = slices.M
+    if middle and slices.L and slices.R then
+        if type(middle.ClearAllPoints) == "function" then
+            pcall(middle.ClearAllPoints, middle)
+        end
+        pcall(middle.SetPoint, middle, "TOPLEFT", slices.L, "TOPRIGHT", 0, 0)
+        pcall(middle.SetPoint, middle, "BOTTOMRIGHT", slices.R, "BOTTOMLEFT", 0, 0)
+    end
+    return true
+end
+
+function Client.ShowMobileJournalSlices(slices, shown)
+    if not slices then
+        return false
+    end
+    local parts = { slices.L, slices.M, slices.R }
+    local index = 1
+    while index <= 3 do
+        if shown then
+            Client.ShowObject(parts[index])
+        else
+            Client.HideObject(parts[index])
+        end
+        index = index + 1
+    end
+    return true
+end
+
+-- The panels' bronze nine-slice frame on `owner` (`layer` for the rim) and
+-- an optional `fill` tile (BACKGROUND); laid out by LayMobileJournalFrame.
+function Client.BuildMobileJournalFrame(owner, layer, fill)
+    local parts = {}
+    if fill then
+        parts.fill = Client.AddMobileJournalArt(owner, "BACKGROUND", fill)
+    end
+    local names = { "TL", "TR", "BL", "BR", "T", "B", "L", "R" }
+    local index = 1
+    while names[index] do
+        parts[names[index]] = Client.AddMobileJournalArt(owner, layer, "Frame_" .. names[index])
+        index = index + 1
+    end
+    return parts
+end
+
+-- Lays the frame over the whole of `target`; `unit` is UIParent units per
+-- art pixel. Safe to call again after a scale change.
+function Client.LayMobileJournalFrame(parts, target, unit)
+    local spec = Client.MOBILE_JOURNAL
+    if not parts or not target or type(unit) ~= "number" then
+        return false
+    end
+    local names = { "fill", "TL", "TR", "BL", "BR", "T", "B", "L", "R" }
+    local index = 1
+    while names[index] do
+        local texture = parts[names[index]]
+        if texture and type(texture.ClearAllPoints) == "function" then
+            pcall(texture.ClearAllPoints, texture)
+        end
+        index = index + 1
+    end
+    if parts.fill then
+        local inset = spec.FRAME_INSET * unit * 2
+        pcall(parts.fill.SetPoint, parts.fill, "TOPLEFT", target, "TOPLEFT", inset, -inset)
+        pcall(parts.fill.SetPoint, parts.fill, "BOTTOMRIGHT", target, "BOTTOMRIGHT", -inset, inset)
+    end
+    local function Corner(name, point)
+        local texture = parts[name]
+        local box = spec.PIECES["Frame_" .. name]
+        if texture then
+            pcall(texture.SetPoint, texture, point, target, point, 0, 0)
+            Client.SetObjectSize(texture, box[1] * unit, box[2] * unit)
+        end
+    end
+    Corner("TL", "TOPLEFT")
+    Corner("TR", "TOPRIGHT")
+    Corner("BL", "BOTTOMLEFT")
+    Corner("BR", "BOTTOMRIGHT")
+    local function Edge(name, firstPoint, first, firstRelative, secondPoint, second, secondRelative, width, height)
+        local texture = parts[name]
+        if texture and parts[first] and parts[second] then
+            pcall(texture.SetPoint, texture, firstPoint, parts[first], firstRelative, 0, 0)
+            pcall(texture.SetPoint, texture, secondPoint, parts[second], secondRelative, 0, 0)
+            Client.SetObjectSize(texture, width, height)
+        end
+    end
+    Edge("T", "TOPLEFT", "TL", "TOPRIGHT", "TOPRIGHT", "TR", "TOPLEFT", nil, spec.PIECES.Frame_T[2] * unit)
+    Edge("B", "BOTTOMLEFT", "BL", "BOTTOMRIGHT", "BOTTOMRIGHT", "BR", "BOTTOMLEFT", nil, spec.PIECES.Frame_B[2] * unit)
+    Edge("L", "TOPLEFT", "TL", "BOTTOMLEFT", "BOTTOMLEFT", "BL", "TOPLEFT", spec.PIECES.Frame_L[1] * unit, nil)
+    Edge("R", "TOPRIGHT", "TR", "BOTTOMRIGHT", "BOTTOMRIGHT", "BR", "TOPRIGHT", spec.PIECES.Frame_R[1] * unit, nil)
+    return true
+end
+
+-- A FontString on `owner`, created with its template (GameFontHighlight
+-- unless given); sized later by SizeMobileJournalLabel.
+function Client.AddMobileJournalLabel(owner, template)
+    if not owner or type(owner.CreateFontString) ~= "function" then
+        return nil
+    end
+    local ok, label = pcall(owner.CreateFontString, owner, nil, "OVERLAY", template or "GameFontHighlight")
+    if not ok or not label then
+        ok, label = pcall(owner.CreateFontString, owner, nil, "OVERLAY")
+    end
+    if not ok or not label then
+        return nil
+    end
+    if type(label.SetJustifyH) == "function" then
+        pcall(label.SetJustifyH, label, "LEFT")
+    end
+    if type(label.SetShadowOffset) == "function" then
+        pcall(label.SetShadowOffset, label, 1, -1)
+    end
+    return label
+end
+
+-- Draws `label` at `height` UIParent units on its template's own face.
+-- FontString:SetFont first (the wrapped-label route of the dialogue), then a
+-- named Font of its own (route F of fonts.setfont_silent_failure).
+function Client.SizeMobileJournalLabel(label, height)
+    if not label or type(height) ~= "number" or height <= 0 then
+        return false
+    end
+    height = math.floor(height + 0.5)
+    if height < 6 then
+        height = 6
+    end
+    if label.unrealQuestFaceHeight == height then
+        return true
+    end
+    local path = label.unrealQuestFacePath
+    if not path then
+        path = Client.MOBILE_JOURNAL.FALLBACK_FONT
+        if type(label.GetFont) == "function" then
+            local ok, readPath = pcall(label.GetFont, label)
+            if ok and type(readPath) == "string"
+                    and string.find(string.lower(readPath), "^fonts[\\/]") then
+                path = readPath
+            end
+        end
+        label.unrealQuestFacePath = path
+    end
+    -- A shadowless label skips the instance SetFont: only a private Font is
+    -- verified to drop the shadow (see ClearMobileJournalLabelShadow).
+    if type(label.SetFont) == "function" and not label.unrealQuestNoShadow then
+        local ok, accepted = pcall(label.SetFont, label, path, height)
+        if ok and accepted ~= false then
+            label.unrealQuestFaceHeight = height
+            return true
+        end
+    end
+    local createFont = Resolve("CreateFont")
+    if not createFont or type(label.SetFontObject) ~= "function" then
+        return false
+    end
+    local font = label.unrealQuestJournalFont
+    if not font then
+        local fonts = Client.MOBILE_JOURNAL
+        fonts.fontCount = (fonts.fontCount or 0) + 1
+        local ok, created = pcall(createFont, "UnrealQuestJournalFont" .. tostring(fonts.fontCount))
+        if not ok or not created then
+            return false
+        end
+        font = created
+        label.unrealQuestJournalFont = font
+    end
+    if type(font.SetFont) ~= "function" or not pcall(font.SetFont, font, path, height) then
+        return false
+    end
+    if label.unrealQuestNoShadow then
+        if type(font.SetShadowOffset) == "function" then
+            pcall(font.SetShadowOffset, font, 0, 0)
+        end
+        -- A fresh Font draws uncoloured text black (chat.private_font_default_colour_black).
+        if type(font.SetTextColor) == "function" then
+            pcall(font.SetTextColor, font, 1, 1, 1)
+        end
+    end
+    if not pcall(label.SetFontObject, label, font) then
+        return false
+    end
+    label.unrealQuestFaceHeight = height
+    return true
+end
+
+-- Drops the drop shadow on a mobile journal label. Zeroing a template
+-- FontString's shadow is not proven to show here
+-- (chat.shadow_private_font_matrix_v2); binding a private stock-path Font is
+-- (chat.native_private_font_removes_shadow, BEHAVIOR_VERIFIED +
+-- USER_CONFIRMED_INGAME), so SizeMobileJournalLabel takes that route for this
+-- label. The instance shadow is zeroed too as a second line of defence. Call
+-- before the first SizeMobileJournalLabel; the caller paints the colour after.
+function Client.ClearMobileJournalLabelShadow(label)
+    if not label then
+        return false
+    end
+    label.unrealQuestNoShadow = true
+    label.unrealQuestFaceHeight = nil
+    if type(label.SetShadowOffset) == "function" then
+        pcall(label.SetShadowOffset, label, 0, 0)
+    end
+    if type(label.SetShadowColor) == "function"
+            and not pcall(label.SetShadowColor, label, 0, 0, 0, 0) then
+        pcall(label.SetShadowColor, label, 0, 0, 0)
+    end
+    return true
+end
+
+-- One character back from byte `last` of a UTF-8 string.
+function Client.TrimMobileJournalText(text, last)
+    local index = last
+    while index > 1 do
+        local byte = string.byte(text, index)
+        if not byte or byte < 128 or byte >= 192 then
+            break
+        end
+        index = index - 1
+    end
+    return string.sub(text, 1, index - 1)
+end
+
+-- `text` on one line within `limit`, cut with "..." when it would not fit;
+-- the label is then narrowed to the drawn text, so its anchor point is where
+-- the text starts or ends whatever the face justifies. GetStringWidth is
+-- read with the label wide open (it clamps to SetWidth,
+-- widgets.fontstring_stringwidth_clamped_by_setwidth) and trusted to
+-- FIT_SHARE (mobile draws wider than it reports). Returns the width.
+function Client.FitMobileJournalLabel(label, text, limit)
+    if not label or type(label.SetText) ~= "function" then
+        return 0
+    end
+    text = type(text) == "string" and text or ""
+    if type(label.SetWordWrap) == "function" then
+        pcall(label.SetWordWrap, label, false)
+    end
+    limit = type(limit) == "number" and limit > 0 and limit or 100
+    Client.SetObjectSize(label, limit * 4)
+    local function Measure(value)
+        pcall(label.SetText, label, value)
+        local width = ReadObjectMethod(label, "GetStringWidth")
+        return type(width) == "number" and width or 0
+    end
+    local fit = limit * 0.94
+    local width = Measure(text)
+    if width > fit then
+        local shown = text
+        local guard = 0
+        while string.len(shown) > 0 and width > fit and guard < 200 do
+            shown = Client.TrimMobileJournalText(shown, string.len(shown))
+            width = Measure(shown .. "...")
+            guard = guard + 1
+        end
+        text = shown .. "..."
+        width = Measure(text)
+    end
+    local drawn = math.ceil(width) + 4
+    if drawn > limit then
+        drawn = limit
+    end
+    Client.SetObjectSize(label, drawn)
+    return drawn
+end
+
+-- `text` wrapped at `width`; returns the label's height (Region:GetHeight
+-- covers the measured text, as the tracker's wrapped rows).
+function Client.WrapMobileJournalLabel(label, text, width)
+    if not label or type(label.SetText) ~= "function" then
+        return 0
+    end
+    if type(label.SetWordWrap) == "function" then
+        pcall(label.SetWordWrap, label, true)
+    end
+    Client.SetObjectSize(label, width)
+    pcall(label.SetText, label, type(text) == "string" and text or "")
+    local height = ReadObjectMethod(label, "GetHeight")
+    return type(height) == "number" and height or 0
+end
+
+-- The search field: a scriptless EditBox, the one shape measured safe
+-- (widgets.editbox_minimal_search.v1); a scripted one crashed this client
+-- (widgets.editbox_focus_crash). It is never focused from here: the player's
+-- tap focuses it, and the caller polls its text on the driver.
+function Client.CreateMobileJournalSearchBox(parent, name)
+    local create = Resolve("CreateFrame")
+    if not create or not parent or type(name) ~= "string" then
+        return nil
+    end
+    local ok, box = pcall(create, "EditBox", name, parent)
+    if not ok or not box then
+        return nil
+    end
+    pcall(box.SetAutoFocus, box, false)
+    pcall(box.SetJustifyH, box, "LEFT")
+    pcall(box.SetTextColor, box, 0.96, 0.92, 0.84)
+    pcall(box.SetText, box, "")
+    local template = ResolveObject("GameFontHighlight")
+    if template then
+        pcall(box.SetFontObject, box, template)
+    end
+    return box
+end
+
+-- The field's text height, through a named Font on the template's face.
+function Client.SizeMobileJournalSearchBox(box, height)
+    local createFont = Resolve("CreateFont")
+    if not box or not createFont or type(box.SetFontObject) ~= "function" then
+        return false
+    end
+    height = math.floor(height + 0.5)
+    if box.unrealQuestFaceHeight == height then
+        return true
+    end
+    local path = Client.MOBILE_JOURNAL.FALLBACK_FONT
+    local template = ResolveObject("GameFontHighlight")
+    if template and type(template.GetFont) == "function" then
+        local readOk, readPath = pcall(template.GetFont, template)
+        if readOk and type(readPath) == "string"
+                and string.find(string.lower(readPath), "^fonts[\\/]") then
+            path = readPath
+        end
+    end
+    local font = box.unrealQuestJournalFont
+    if not font then
+        local ok, created = pcall(createFont, "UnrealQuestJournalSearchFont")
+        if not ok or not created then
+            return false
+        end
+        font = created
+        box.unrealQuestJournalFont = font
+    end
+    if type(font.SetFont) ~= "function" or not pcall(font.SetFont, font, path, height) then
+        return false
+    end
+    pcall(box.SetFontObject, box, font)
+    pcall(box.SetTextColor, box, 0.96, 0.92, 0.84)
+    box.unrealQuestFaceHeight = height
+    return true
+end
+
+function Client.GetMobileJournalSearchText(box)
+    if not box or type(box.GetText) ~= "function" then
+        return ""
+    end
+    local ok, text = pcall(box.GetText, box)
+    if not ok or type(text) ~= "string" then
+        return ""
+    end
+    return text
+end
+
+function Client.ResetMobileJournalSearch(box)
+    if not box then
+        return false
+    end
+    if type(box.SetText) == "function" then
+        pcall(box.SetText, box, "")
+    end
+    if type(box.ClearFocus) == "function" then
+        pcall(box.ClearFocus, box)
+    end
+    return true
+end
+
+-- Quest log reads and actions the journal needs. Each runs on the row's own
+-- selection and puts the selection back (RestoreQuestLogSelection), as the
+-- objective and detail readers above do.
+
+-- GetQuestLogQuestText (client API reference, Quest, DOCUMENTED_NOT_RUNTIME_
+-- VERIFIED): the selected quest's description, then its objectives summary.
+function Client.GetQuestLogTexts(questIndex)
+    local fn = Resolve("GetQuestLogQuestText")
+    if not fn or type(questIndex) ~= "number" then
+        return nil, nil
+    end
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    Call1("SelectQuestLogEntry", questIndex)
+    local ok, description, objectives = pcall(fn)
+    RestoreQuestLogSelection(previousOk, previous)
+    if not ok then
+        return nil, nil
+    end
+    if type(description) ~= "string" or description == "" then
+        description = nil
+    end
+    if type(objectives) ~= "string" or objectives == "" then
+        objectives = nil
+    end
+    return description, objectives
+end
+
+-- The selected quest's rewards (OFFICIAL_CLIENT_DOCUMENTATION:
+-- GetNumQuestLogChoices/Rewards, GetQuestLogChoiceInfo/RewardInfo,
+-- GetQuestLogRewardMoney; the counts also observed by
+-- questrewardlayout.live_geometry.v1). An uncached item has no name and is
+-- left out. Returns { money, rewards = {...}, choices = {...} }, each item
+-- { name, texture, count, quality, kind, index }: `kind` ("reward" or
+-- "choice") and the client's `index` are what GameTooltip:SetQuestLogItem
+-- takes (Client.ShowQuestLogItemTooltip).
+function Client.GetQuestLogRewardList(questIndex)
+    local result = { money = 0, rewards = {}, choices = {} }
+    if type(questIndex) ~= "number" then
+        return result
+    end
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    Call1("SelectQuestLogEntry", questIndex)
+    local choices, rewards = Client.GetQuestLogRewardCounts()
+    local function Read(apiName, total, into, kind)
+        local fn = Resolve(apiName)
+        local index = 1
+        while fn and index <= total do
+            local ok, name, texture, count, quality = pcall(fn, index)
+            if ok and type(name) == "string" and name ~= "" then
+                table.insert(into, {
+                    name = name,
+                    texture = type(texture) == "string" and texture or nil,
+                    count = type(count) == "number" and count or 1,
+                    quality = type(quality) == "number" and quality or nil,
+                    kind = kind,
+                    index = index,
+                })
+            end
+            index = index + 1
+        end
+    end
+    Read("GetQuestLogRewardInfo", rewards, result.rewards, "reward")
+    Read("GetQuestLogChoiceInfo", choices, result.choices, "choice")
+    local money = Client.GetQuestLogMoneyAmounts()
+    result.money = money or 0
+    RestoreQuestLogSelection(previousOk, previous)
+    return result
+end
+
+-- The colour of an item quality (GetItemQualityColor, documented), white
+-- when unknown or below common.
+function Client.GetItemQualityRGB(quality)
+    if type(quality) ~= "number" or quality < 1 then
+        return 1, 1, 1
+    end
+    local ok, red, green, blue = Call1("GetItemQualityColor", quality)
+    if ok and type(red) == "number" and type(green) == "number" and type(blue) == "number" then
+        return red, green, blue
+    end
+    return 1, 1, 1
+end
+
+-- GetQuestLogPushable (documented): whether the quest can be shared.
+function Client.IsQuestLogEntryPushable(questIndex)
+    if type(questIndex) ~= "number" or not Resolve("GetQuestLogPushable") then
+        return false
+    end
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    Call1("SelectQuestLogEntry", questIndex)
+    local ok, pushable = Call0("GetQuestLogPushable")
+    RestoreQuestLogSelection(previousOk, previous)
+    return ok and pushable and pushable ~= 0 and true or false
+end
+
+-- QuestLogPushQuest (documented): shares the selected quest with the party.
+function Client.ShareQuestLogEntry(questIndex)
+    if type(questIndex) ~= "number" or not Resolve("QuestLogPushQuest") then
+        return false
+    end
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    Call1("SelectQuestLogEntry", questIndex)
+    local ok = Call0("QuestLogPushQuest")
+    RestoreQuestLogSelection(previousOk, previous)
+    return ok and true or false
+end
+
+-- SetAbandonQuest stores the selected row as the abandon target, AbandonQuest
+-- abandons it (documented; the journal's own two-tap confirmation stands in
+-- for the stock popup).
+function Client.AbandonQuestLogEntry(questIndex)
+    if type(questIndex) ~= "number" or not Resolve("SetAbandonQuest")
+            or not Resolve("AbandonQuest") then
+        return false
+    end
+    local previousOk, previous = Call0("GetQuestLogSelection")
+    Call1("SelectQuestLogEntry", questIndex)
+    local setOk = Call0("SetAbandonQuest")
+    local ok = setOk and Call0("AbandonQuest")
+    RestoreQuestLogSelection(previousOk, previous)
+    return ok and true or false
+end
+
+-- GetNumPartyMembers (documented): other players in the party, 0 alone.
+function Client.GetPartyMemberCount()
+    local ok, members = Call0("GetNumPartyMembers")
+    if ok and type(members) == "number" and members > 0 then
+        return members
+    end
+    return 0
+end
+
+-- The quest log's capacity, from FrameXML's MAX_QUESTS constant when the
+-- client defines one; nil otherwise (no record of its value here).
+function Client.GetQuestLogCapacity()
+    local ok, value = pcall(getglobal, "MAX_QUESTS")
+    if ok and type(value) == "number" and value > 0 then
+        return value
+    end
+    return nil
+end
+
+-- `copper` cut into the Quest Log coin row's denominations
+-- (QuestLogRewardRows.coins): { { amount, texture }, ... }, zeros left out.
+function Client.GetMobileJournalCoins(copper)
+    local parts = {}
+    if type(copper) ~= "number" or copper <= 0 then
+        return parts
+    end
+    local index = 1
+    while QuestLogRewardRows.coins[index] do
+        local coin = QuestLogRewardRows.coins[index]
+        local amount = math.floor(copper / coin.copper)
+        copper = copper - amount * coin.copper
+        if amount > 0 then
+            table.insert(parts, { amount = amount, texture = coin.texture })
+        end
+        index = index + 1
+    end
+    return parts
+end
+
+-- Closes the fullscreen world map before the journal opens from it: the
+-- map hides the game UI (Client.IsGameUIHidden), the journal's parent. The
+-- map's own close button first, as unrealMap MapMobile.lua M.CloseMap does,
+-- then HideUIPanel; never ToggleWorldMap (Client.OpenWorldMap explains).
+function Client.CloseMobileWorldMap()
+    local button = ResolveObject("WorldMapFrameCloseButton")
+    if button and type(button.Click) == "function" and pcall(button.Click, button) then
+        return true
+    end
+    local frame = ResolveObject("WorldMapFrame")
+    if frame and Client.HasFunction("HideUIPanel") then
+        local ok = Call1("HideUIPanel", frame)
+        return ok and true or false
+    end
+    return false
+end
+
+-- The stock Quest Log window, for the mobile journal's takeover.
+function Client.IsNativeQuestLogShown()
+    local frame = ResolveObject("QuestLogFrame")
+    if not frame or type(frame.IsShown) ~= "function" then
+        return false
+    end
+    local ok, shown = pcall(frame.IsShown, frame)
+    return ok and shown and true or false
+end
+
+function Client.HideNativeQuestLog()
+    local frame = ResolveObject("QuestLogFrame")
+    if not frame then
+        return false
+    end
+    if Client.HasFunction("HideUIPanel") then
+        local ok = Call1("HideUIPanel", frame)
+        if ok and not Client.IsNativeQuestLogShown() then
+            return true
+        end
+    end
+    return Client.HideObject(frame)
+end
+
 -- Native quest log and watch frame ------------------------------------------------
 
 -- Documented: selects a quest log row, and clears the selection when handed a
@@ -15141,22 +17788,43 @@ end
 -- a Button parented to the frame it moves, raised with SetFrameLevel and never
 -- by a strata change, dragged through Client.StartFrameDrag.
 
--- 30% shorter than the footer and than unrealUI's own 46px header: it holds
--- only the wordmark and the flag row, both centred in it, and the content box
--- below is unchanged (the window just loses the 14px).
-local SETTINGS_HEADER_HEIGHT = 32
+-- Shorter than the footer and than unrealUI's own 46px header: it holds only
+-- the logo and the wordmark, centred in it, and the content box below is
+-- unchanged. 38, the original 32 plus 20% (user request, 2026-11-30), for the
+-- larger logo and wordmark.
+local SETTINGS_HEADER_HEIGHT = 38
 local SETTINGS_FOOTER_HEIGHT = 46
 local SETTINGS_PADDING = 12
 local SETTINGS_ACCENT_WIDTH = 2
--- Near-solid, unlike the tracker's 0.55: the tracker sits on screen for a whole
--- session and is tuned to let the world show through, while this window is
--- opened, read and closed again.
-local SETTINGS_BACKGROUND_ALPHA = 0.94
+-- The header and footer rules stop at the metal housing's border.
+local SETTINGS_RULE_INSET = 8
+-- The mobile client's header is 53px, unrealMap's 44 plus the same 20%: it
+-- holds the corner close button (Core/Settings.lua). The IsAndroidClient check
+-- Client.IsMobile makes (api.isandroidclient_mobile_check), inlined because
+-- that function is defined further down this file.
+do
+    local check = Resolve("IsAndroidClient")
+    if check then
+        local ok, mobile = pcall(check)
+        if ok and mobile and mobile ~= 0 then
+            SETTINGS_HEADER_HEIGHT = 53
+        end
+    end
+end
 
 -- The header/footer/gutter budget, so a caller can size a window whose content
 -- box matches unrealUI's without copying the numbers.
 function Client.GetSettingsMetrics()
     return SETTINGS_HEADER_HEIGHT, SETTINGS_FOOTER_HEIGHT, SETTINGS_PADDING
+end
+
+-- The part of the header the player sees: from the metal housing's inner
+-- edge (Support.METAL.inset, published as Client.SETTINGS_HOUSING_INSET with
+-- the housing further down this file) to the plate's top. Returns its top
+-- offset and its height.
+function Client.GetSettingsHeaderBand()
+    local top = Client.SETTINGS_HOUSING_INSET or 0
+    return top, SETTINGS_HEADER_HEIGHT - top
 end
 
 -- Anchors one region to another OBJECT. Client.SetFrameAnchor takes the
@@ -15178,7 +17846,12 @@ function Client.AnchorObject(object, point, relative, relativePoint, offsetX, of
     return ok and true or false
 end
 
-function Client.CreateSettingsWindow(name, width, height)
+-- `footerHeight`, optional, replaces the 46px footer (the mobile full-screen
+-- window has none); pass the same value to Client.CreateSettingsContent.
+function Client.CreateSettingsWindow(name, width, height, footerHeight)
+    if type(footerHeight) ~= "number" then
+        footerHeight = SETTINGS_FOOTER_HEIGHT
+    end
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
     if not create or not parent or type(name) ~= "string" then
@@ -15189,11 +17862,14 @@ function Client.CreateSettingsWindow(name, width, height)
         return nil
     end
 
-    -- HIGH, where the tracker is LOW: this is a dialog the player opened on
-    -- purpose and it belongs over the ordinary panels, which is also the strata
-    -- unrealUI gives its own settings panel.
+    -- FULLSCREEN_DIALOG, the highest strata below TOOLTIP: the window opens
+    -- over everything else on screen, the mobile HUD and other dialogs
+    -- included (user request, 2026-11-29), while tooltips and the page's own
+    -- menus, which inherit this strata as its children, stay readable.
+    -- SetFrameStrata and the strata name are documented
+    -- (widget-method:Frame:SetFrameStrata), not runtime-probed here.
     if type(frame.SetFrameStrata) == "function" then
-        pcall(frame.SetFrameStrata, frame, "HIGH")
+        pcall(frame.SetFrameStrata, frame, "FULLSCREEN_DIALOG")
     end
     -- Mouse enabled on the WINDOW here, the opposite of the tracker's choice. A
     -- dialog that let clicks through to the world behind it would turn the
@@ -15203,55 +17879,27 @@ function Client.CreateSettingsWindow(name, width, height)
     end
     Client.SetObjectSize(frame, width, height)
 
-    local background = CreateSolid(frame, "BACKGROUND",
-        FLAT_BACKGROUND[1], FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], SETTINGS_BACKGROUND_ALPHA)
-    if background and type(background.SetAllPoints) == "function" then
-        pcall(background.SetAllPoints, background, frame)
-    end
-    frame.unrealQuestBackground = background
-    BuildFlatBorder(frame)
-
-    local accent = CreateSolid(frame, "ARTWORK",
-        UQ.colors.accent[1], UQ.colors.accent[2], UQ.colors.accent[3], 1)
-    if accent then
-        pcall(accent.SetPoint, accent, "TOPLEFT", frame, "TOPLEFT", 0, 0)
-        pcall(accent.SetWidth, accent, SETTINGS_ACCENT_WIDTH)
-        pcall(accent.SetHeight, accent, SETTINGS_HEADER_HEIGHT)
-    end
-    frame.unrealQuestAccent = accent
-
-    local headerRule = CreateSolid(frame, "ARTWORK",
-        FLAT_BORDER[1], FLAT_BORDER[2], FLAT_BORDER[3], 1)
-    if headerRule then
-        pcall(headerRule.SetPoint, headerRule, "TOPLEFT", frame, "TOPLEFT",
-            0, -SETTINGS_HEADER_HEIGHT)
-        pcall(headerRule.SetPoint, headerRule, "TOPRIGHT", frame, "TOPRIGHT",
-            0, -SETTINGS_HEADER_HEIGHT)
-        pcall(headerRule.SetHeight, headerRule, 1)
-    end
-    frame.unrealQuestHeaderRule = headerRule
-
-    local footerRule = CreateSolid(frame, "ARTWORK",
-        FLAT_BORDER[1], FLAT_BORDER[2], FLAT_BORDER[3], 1)
-    if footerRule then
-        pcall(footerRule.SetPoint, footerRule, "BOTTOMLEFT", frame, "BOTTOMLEFT",
-            0, SETTINGS_FOOTER_HEIGHT)
-        pcall(footerRule.SetPoint, footerRule, "BOTTOMRIGHT", frame, "BOTTOMRIGHT",
-            0, SETTINGS_FOOTER_HEIGHT)
-        pcall(footerRule.SetHeight, footerRule, 1)
-    end
-    frame.unrealQuestFooterRule = footerRule
+    -- The diamond-metal housing of the support popup (UnrealUI's Modern WoW
+    -- metalFrame), as unrealMap's own settings window draws it, around
+    -- unrealUI's settings surfaces: the blue-grey panel colour and the
+    -- recessed plate the page sits on, between the header and the footer.
+    Client.ApplyMetalFrame(frame, width, height)
+    Client.ApplySettingsPlate(frame, SETTINGS_RULE_INSET, SETTINGS_HEADER_HEIGHT,
+        SETTINGS_RULE_INSET, footerHeight > 0 and footerHeight or SETTINGS_RULE_INSET)
 
     if type(frame.CreateFontString) == "function" then
-        local titleOk, title = pcall(frame.CreateFontString, frame, nil, "OVERLAY", "GameFontNormal")
+        -- GameFontNormalLarge, the quest dialogue title's font: the wordmark and
+        -- version one size up from GameFontNormal (user request, 2026-11-30).
+        local titleOk, title = pcall(frame.CreateFontString, frame, nil, "OVERLAY",
+            "GameFontNormalLarge")
         if titleOk and title then
-            -- Top inset centres the ~14px wordmark in the header strip -- the
-            -- same half-the-slack the flag row uses on the other side, plus 4px
-            -- because the FontString's cap sits above its box top and the row
-            -- otherwise reads high against the flags.
+            -- Top inset centres the ~16px wordmark in the header strip, plus
+            -- 4px because the FontString's cap sits above its box top. Only
+            -- used without a logo: Client.SetSettingsTitleLogo re-anchors it
+            -- beside the logo, centred on the header.
             pcall(title.SetPoint, title, "TOPLEFT", frame, "TOPLEFT",
                 SETTINGS_ACCENT_WIDTH + SETTINGS_PADDING,
-                -(math.floor((SETTINGS_HEADER_HEIGHT - 14) / 2) + 4))
+                -(math.floor((SETTINGS_HEADER_HEIGHT - 16) / 2) + 4))
             pcall(title.SetJustifyH, title, "LEFT")
             pcall(title.SetTextColor, title, UQ.colors.accent[1], UQ.colors.accent[2],
                 UQ.colors.accent[3])
@@ -15300,9 +17948,13 @@ function Client.SetSettingsTitleLogo(frame, texturePath, size)
 
     local logoSize = type(size) == "number" and size or 20
     Client.SetObjectSize(logo, logoSize, logoSize)
+    -- Centred in the header's VISIBLE band, from the metal housing's inner
+    -- edge down to the plate (user request, 2026-11-30): the frame's top
+    -- `inset` is under the housing, so its half-height read high.
+    local bandTop, bandHeight = Client.GetSettingsHeaderBand()
     Client.AnchorObject(logo, "LEFT", frame, "TOPLEFT",
-        SETTINGS_ACCENT_WIDTH + SETTINGS_PADDING, -SETTINGS_HEADER_HEIGHT / 2)
-    Client.AnchorObject(title, "LEFT", logo, "RIGHT", 5, 0)
+        SETTINGS_ACCENT_WIDTH + SETTINGS_PADDING, -(bandTop + bandHeight / 2))
+    Client.AnchorObject(title, "LEFT", logo, "RIGHT", 6, 0)
     return true
 end
 
@@ -15315,7 +17967,7 @@ end
 -- owns the whole face, which is the treatment unrealUI's identical row uses.
 -- The Cinematic dialogue can add its frame lazily after creation. A code whose artwork will not load keeps the
 -- two-letter ASCII badge instead of an empty square, the same fallback shape
--- Client.CreateMinimapButton has for its gear.
+-- Client.CreateHudButton has for its icon.
 --
 -- Opacity goes through SetVertexColor, never Texture:SetAlpha: every other
 -- surface in this file already composites that way, and the shading here has
@@ -15537,7 +18189,13 @@ end
 -- shown and hidden through the page's own widget list, never through this
 -- frame -- the same contract unrealUI's content frame has, because this client
 -- does not propagate a parent's visibility to its children.
-function Client.CreateSettingsContent(window, name)
+function Client.CreateSettingsContent(window, name, footerHeight, sidePadding)
+    if type(footerHeight) ~= "number" then
+        footerHeight = SETTINGS_FOOTER_HEIGHT
+    end
+    if type(sidePadding) ~= "number" then
+        sidePadding = SETTINGS_PADDING
+    end
     local create = Resolve("CreateFrame")
     if not create or not window or type(name) ~= "string" then
         return nil
@@ -15548,9 +18206,9 @@ function Client.CreateSettingsContent(window, name)
     end
     if type(content.SetPoint) == "function" then
         pcall(content.SetPoint, content, "TOPLEFT", window, "TOPLEFT",
-            SETTINGS_PADDING, -SETTINGS_HEADER_HEIGHT)
+            sidePadding, -SETTINGS_HEADER_HEIGHT)
         pcall(content.SetPoint, content, "BOTTOMRIGHT", window, "BOTTOMRIGHT",
-            -SETTINGS_PADDING, SETTINGS_FOOTER_HEIGHT)
+            -sidePadding, footerHeight)
     end
     -- No mouse: it is an anchor, and a mouse-enabled anchor would eat the
     -- clicks meant for the controls parented to it.
@@ -15558,6 +18216,53 @@ function Client.CreateSettingsContent(window, name)
         pcall(content.EnableMouse, content, false)
     end
     return content
+end
+
+-- Settings text size on the mobile full-screen window (Core/Settings.lua):
+-- `scale` times the desktop size of each template, in UIParent units, drawn
+-- through Client.SizeMobileJournalLabel (the mobile journal's measured
+-- SetFont / named-Font route, fonts.setfont_silent_failure). nil: every
+-- label keeps its template's own size (desktop, and under unrealUI).
+Client.SETTINGS_TEXT = {
+    scale = nil,
+    sizes = { GameFontNormal = 12, GameFontHighlight = 12,
+              GameFontNormalSmall = 10, GameFontHighlightSmall = 10 },
+    fallback = 10,
+}
+
+function Client.SetSettingsTextScale(scale)
+    Client.SETTINGS_TEXT.scale = type(scale) == "number" and scale > 0 and scale or nil
+end
+
+-- Sizes one settings label for the current scale; nothing without one.
+function Client.SizeSettingsText(label, template)
+    local text = Client.SETTINGS_TEXT
+    if not text.scale or not label or type(Client.SizeMobileJournalLabel) ~= "function" then
+        return false
+    end
+    local base = text.sizes[template] or text.fallback
+    return Client.SizeMobileJournalLabel(label, base * text.scale)
+end
+
+-- Sizes every FontString under `frame` (to `depth` child levels) that was not
+-- sized when it was created: the labels the settings widgets draw inside
+-- their own buttons, rows and fields, at the small size.
+function Client.SizeSettingsTextUnder(frame, depth)
+    if not Client.SETTINGS_TEXT.scale then
+        return 0
+    end
+    local labels = Client.CollectFontStrings(frame, depth or 3)
+    local sized = 0
+    local index = 1
+    while index <= table.getn(labels) do
+        local label = labels[index]
+        if not label.unrealQuestFaceHeight
+            and Client.SizeSettingsText(label, "GameFontHighlightSmall") then
+            sized = sized + 1
+        end
+        index = index + 1
+    end
+    return sized
 end
 
 local function CreateSettingsFontString(parent, template, offsetX, offsetY, width)
@@ -15568,6 +18273,9 @@ local function CreateSettingsFontString(parent, template, offsetX, offsetY, widt
     if not ok or not label then
         return nil
     end
+    -- Before any text is set or measured, so a page cursor reads the final
+    -- height.
+    Client.SizeSettingsText(label, template)
     pcall(label.SetPoint, label, "TOPLEFT", parent, "TOPLEFT",
         type(offsetX) == "number" and offsetX or 0,
         type(offsetY) == "number" and offsetY or 0)
@@ -15965,7 +18673,7 @@ end
 -- instead -- common-dropdown-c-button beds carrying common-dropdown-icon-back
 -- / -next, from Blizzard's settings-UI atlas (FileDataID 5412379, 512x512,
 -- shipped as media/Textures/Settings/setting-ui, the same RLE 32-bit 512 TGA format as
--- media/Textures/QuestLog/128RedButton). These are the steppers the game's settings dropdowns
+-- media/Textures/Interface/128RedButton). These are the steppers the game's settings dropdowns
 -- wear, so the pager reads as part of the settings window. Cell rectangles
 -- are the atlas members' own texels.
 --
@@ -17123,54 +19831,287 @@ function Client.CreateSettingsButton(parent, name, text, offsetX, offsetY, width
     return button
 end
 
--- A one-choice dropdown for the standalone page: the same owned, flat shape as
--- unrealUI's U.CreateDropdown (which the page uses instead when unrealUI hosts
--- it), built only from parts this layer already draws -- a styled text button
--- for the face and settings list rows for the menu. No native dropdown, no
--- UIDropDownMenu and no ToggleDropDownMenu: none of them has runtime evidence
--- on this client (frames.unit_dropdown_menu_unverified).
+-- A one-choice dropdown for the settings page, drawn as the game settings
+-- window draws its own: Forever's WowStyle2DropdownTemplate, the same bed
+-- unrealUI's settings dropdowns wear (M.foreverWow.control.dropdown). Owned
+-- regions only -- a plain Button with a three-slice bed for the face and
+-- settings list rows over a nine-sliced menu bed for the list. No native
+-- dropdown, no UIDropDownMenu and no ToggleDropDownMenu: none of them has
+-- runtime evidence on this client (frames.unit_dropdown_menu_unverified).
 --
--- `items` is an array of { value = ..., text = "..." }. Returned as a control
--- with SetPoint / SetValue / GetValue / SetOpen and a `uuiSetShown`, so a host
--- showing the page shows the face and leaves a closed menu closed. Every row
--- is shown and hidden by hand: parent visibility is not relied on here
--- (rendering.parent_alpha_not_propagated).
+-- The art is common-dropdown-c-button and common-dropdown-c-bg from
+-- Blizzard's settings-UI atlas (FileDataID 5412379), already shipped as
+-- media/Textures/Settings/setting-ui for the pager steppers; every cell is the
+-- atlas member's own texels, as unrealUI records them. The member is a 78x78
+-- square authored at twice the unit size, drawn 39 tall around a 25-high
+-- button (7 outside it on every side); here the same proportion around
+-- DROPDOWN_HEIGHT, stretched sideways only, its 22-texel caps kept. The face
+-- has no pressed art: that needs OnMouseDown / OnMouseUp, which have no
+-- runtime record here, so it shows rest, hover and open. Forever's chevron
+-- shows only while hovered (WowStyle2DropdownMixin:OnButtonStateChanged);
+-- here also while the menu is open.
+--
+-- `items` is an array of { value = ..., text = "...", icon = path-or-nil }.
+-- An icon (a language flag) is drawn before the text, on the face and on its
+-- row. Returned as a control with SetPoint / SetValue / GetValue / SetOpen
+-- and a `uuiSetShown`, so a host showing the page shows the face and leaves a
+-- closed menu closed. Every row is shown and hidden by hand: parent
+-- visibility is not relied on here (rendering.parent_alpha_not_propagated).
 SettingsList.DROPDOWN_HEIGHT = 22
 SettingsList.DROPDOWN_ROW_HEIGHT = 20
 SettingsList.DROPDOWN_LEVEL_RAISE = 40
-SettingsList.DROPDOWN_ARROW = "v"
+-- A language flag's drawn size: the header flags' 18x14 proportion.
+SettingsList.DROPDOWN_ICON_WIDTH = 16
+SettingsList.DROPDOWN_ICON_HEIGHT = 12
+SettingsList.DROPDOWN_ICON_GAP = 5
+SettingsList.DROPDOWN_ART = {
+    -- common-dropdown-c-button states, texels on the 512 sheet.
+    normal = { 431, 509, 1, 79 },
+    hover = { 401, 479, 85, 163 },
+    open = { 1, 79, 425, 503 },
+    cap = 22,
+    -- The bed's drawn height over the button's: 39 / 25.
+    bedRatio = 39 / 25,
+    -- common-dropdown-c-button-hover-arrow, 24x10 texels, drawn at half the
+    -- texel size on Forever's 25-high button and 5 below its bottom edge.
+    arrow = { 321, 345, 165, 175 },
+    arrowWidth = 12, arrowHeight = 5, arrowY = -5,
+    -- The value's inset from the face's edges (unrealUI's textInset).
+    textInset = 10,
+    -- GameFontNormal gold, as the template's Text inherits.
+    textColor = { 1.00, 0.82, 0.00 },
+    -- common-dropdown-c-bg, MenuStyle2Mixin:Generate: anchored TOPLEFT
+    -- -17,12 and BOTTOMRIGHT 17,-22 of the menu, at 0.5 unit per texel,
+    -- nine-sliced so the chamfered corners keep their shape (unrealUI's
+    -- M.modernWow.settingMenu, where the measurements are recorded).
+    menu = { 1, 181, 1, 181 },
+    menuCut = { left = 45, right = 45, top = 35, bottom = 56 },
+    menuScale = 0.5,
+    menuInset = { left = 16.5, top = 11.5, right = 16.5, bottom = 21.5 },
+    -- The menu's gap under the face, clear of the face bed's own rim.
+    menuGap = 4,
+}
 
-function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
-    if not parent or type(name) ~= "string" or type(items) ~= "table" then
+-- One piece of the settings-UI sheet on `parent`, cut from a texel cell.
+function SettingsList.DropdownPiece(parent, layer)
+    local texture = CreateSolid(parent, layer, 1, 1, 1, 1)
+    if texture then
+        pcall(texture.SetTexture, texture, SettingsList.PAGER_TEXTURE)
+    end
+    return texture
+end
+
+function SettingsList.DropdownCut(texture, x0, x1, y0, y1)
+    if texture then
+        local sheet = SettingsList.PAGER_SHEET
+        pcall(texture.SetTexCoord, texture, x0 / sheet, x1 / sheet, y0 / sheet, y1 / sheet)
+    end
+end
+
+-- A flag before a label: the icon at `inset` from the button's left edge and
+-- the label moved to start after it. Hidden, with the label back at `inset`,
+-- for an item without an icon.
+function SettingsList.SetDropdownIcon(button, icon, label, path, inset, rightAnchor, rightOffset)
+    local shown = icon and type(path) == "string"
+    if shown then
+        shown = pcall(icon.SetTexture, icon, path)
+    end
+    if icon then
+        if shown then
+            Client.ShowObject(icon)
+        else
+            Client.HideObject(icon)
+        end
+    end
+    if label then
+        pcall(label.ClearAllPoints, label)
+        if shown then
+            pcall(label.SetPoint, label, "LEFT", icon, "RIGHT",
+                SettingsList.DROPDOWN_ICON_GAP, SettingsList.LIST_ROW_TEXT_DROP)
+        else
+            pcall(label.SetPoint, label, "LEFT", button, "LEFT", inset,
+                SettingsList.LIST_ROW_TEXT_DROP)
+        end
+        pcall(label.SetPoint, label, "RIGHT", rightAnchor or button,
+            rightAnchor and "LEFT" or "RIGHT", rightOffset, SettingsList.LIST_ROW_TEXT_DROP)
+    end
+end
+
+function SettingsList.CreateDropdownIcon(button, inset)
+    local icon = CreateSolid(button, "OVERLAY", 1, 1, 1, 1)
+    if icon then
+        Client.SetObjectSize(icon, SettingsList.DROPDOWN_ICON_WIDTH,
+            SettingsList.DROPDOWN_ICON_HEIGHT)
+        pcall(icon.SetPoint, icon, "LEFT", button, "LEFT", inset, 0)
+        Client.HideObject(icon)
+    end
+    return icon
+end
+
+-- The open menu's bed: a mouse-transparent frame the size of the rows, with
+-- the nine-sliced art reaching past it by the menu's insets.
+function SettingsList.CreateDropdownMenu(parent, name, face, width, height)
+    local create = Resolve("CreateFrame")
+    local ok, menu = pcall(create, "Frame", name, parent)
+    if not ok or not menu then
         return nil
     end
-    local face = Client.CreateStyledTextButton(parent, name, width,
-        SettingsList.DROPDOWN_HEIGHT, "")
-    if not face then
+    Client.SetObjectSize(menu, width, height)
+    pcall(menu.SetPoint, menu, "TOPLEFT", face, "BOTTOMLEFT", 0,
+        -SettingsList.DROPDOWN_ART.menuGap)
+    if type(menu.EnableMouse) == "function" then
+        pcall(menu.EnableMouse, menu, false)
+    end
+    local art = SettingsList.DROPDOWN_ART
+    local cell, cut, unit, inset = art.menu, art.menuCut, art.menuScale, art.menuInset
+    local xs = { cell[1], cell[1] + cut.left, cell[2] - cut.right, cell[2] }
+    local ys = { cell[3], cell[3] + cut.top, cell[4] - cut.bottom, cell[4] }
+    local wl, wr = cut.left * unit, cut.right * unit
+    local ht, hb = cut.top * unit, cut.bottom * unit
+    local pieces = {}
+    local column = 1
+    while column <= 3 do
+        pieces[column] = {}
+        local row = 1
+        while row <= 3 do
+            local piece = SettingsList.DropdownPiece(menu, "BACKGROUND")
+            SettingsList.DropdownCut(piece, xs[column], xs[column + 1], ys[row], ys[row + 1])
+            pieces[column][row] = piece
+            row = row + 1
+        end
+        column = column + 1
+    end
+    local tl, tr = pieces[1][1], pieces[3][1]
+    local bl, br = pieces[1][3], pieces[3][3]
+    if not (tl and tr and bl and br) then
+        return menu
+    end
+    Client.SetObjectSize(tl, wl, ht)
+    Client.SetObjectSize(tr, wr, ht)
+    Client.SetObjectSize(bl, wl, hb)
+    Client.SetObjectSize(br, wr, hb)
+    pcall(tl.SetPoint, tl, "TOPLEFT", menu, "TOPLEFT", -inset.left, inset.top)
+    pcall(tr.SetPoint, tr, "TOPRIGHT", menu, "TOPRIGHT", inset.right, inset.top)
+    pcall(bl.SetPoint, bl, "BOTTOMLEFT", menu, "BOTTOMLEFT", -inset.left, -inset.bottom)
+    pcall(br.SetPoint, br, "BOTTOMRIGHT", menu, "BOTTOMRIGHT", inset.right, -inset.bottom)
+    -- Edges and centre span the corners they sit between.
+    local function Span(piece, topLeft, topLeftPoint, bottomRight, bottomRightPoint)
+        if piece then
+            pcall(piece.SetPoint, piece, "TOPLEFT", topLeft, topLeftPoint, 0, 0)
+            pcall(piece.SetPoint, piece, "BOTTOMRIGHT", bottomRight, bottomRightPoint, 0, 0)
+        end
+    end
+    Span(pieces[2][1], tl, "TOPRIGHT", tr, "BOTTOMLEFT")
+    Span(pieces[2][3], bl, "TOPRIGHT", br, "BOTTOMLEFT")
+    Span(pieces[1][2], tl, "BOTTOMLEFT", bl, "TOPRIGHT")
+    Span(pieces[3][2], tr, "BOTTOMLEFT", br, "TOPRIGHT")
+    Span(pieces[2][2], tl, "BOTTOMRIGHT", br, "TOPLEFT")
+    Client.HideObject(menu)
+    return menu
+end
+
+function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
+    local create = Resolve("CreateFrame")
+    if not create or not parent or type(name) ~= "string" or type(items) ~= "table" then
         return nil
+    end
+    local ok, face = pcall(create, "Button", name, parent)
+    if not ok or not face then
+        return nil
+    end
+    local height = SettingsList.DROPDOWN_HEIGHT
+    local art = SettingsList.DROPDOWN_ART
+    Client.SetObjectSize(face, width, height)
+    if type(face.EnableMouse) == "function" then
+        pcall(face.EnableMouse, face, true)
+    end
+    if type(face.RegisterForClicks) == "function" then
+        pcall(face.RegisterForClicks, face, "LeftButtonUp")
     end
     -- uuiParts lists every region for anything that inspects the composite;
     -- showing and hiding goes through uuiSetShown, which keeps a closed menu
     -- closed.
     local control = { button = face, rows = {}, uuiParts = { face }, open = false,
-        shown = true }
-    local label = face.unrealQuestLabel
-    if label then
-        pcall(label.ClearAllPoints, label)
-        pcall(label.SetPoint, label, "LEFT", face, "LEFT",
-            SettingsList.LIST_ROW_TEXT_INSET, -2)
-        pcall(label.SetPoint, label, "RIGHT", face, "RIGHT", -20, -2)
-        pcall(label.SetJustifyH, label, "LEFT")
+        shown = true, over = false }
+
+    -- The face bed: three slices around the button, `overhang` outside it on
+    -- every side, the caps at the cell's drawn scale.
+    local bedHeight = height * art.bedRatio
+    local overhang = (bedHeight - height) / 2
+    local cap = art.cap * bedHeight / (art.normal[4] - art.normal[3])
+    local left = SettingsList.DropdownPiece(face, "BACKGROUND")
+    local middle = SettingsList.DropdownPiece(face, "BACKGROUND")
+    local right = SettingsList.DropdownPiece(face, "BACKGROUND")
+    if left then
+        Client.SetObjectSize(left, cap, bedHeight)
+        pcall(left.SetPoint, left, "TOPLEFT", face, "TOPLEFT", -overhang, overhang)
     end
+    if right then
+        Client.SetObjectSize(right, cap, bedHeight)
+        pcall(right.SetPoint, right, "TOPRIGHT", face, "TOPRIGHT", overhang, overhang)
+    end
+    if middle and left and right then
+        pcall(middle.SetPoint, middle, "TOPLEFT", left, "TOPRIGHT", 0, 0)
+        pcall(middle.SetPoint, middle, "BOTTOMRIGHT", right, "BOTTOMLEFT", 0, 0)
+    end
+
+    local scale = height / 25
+    local arrow = SettingsList.DropdownPiece(face, "OVERLAY")
+    if arrow then
+        SettingsList.DropdownCut(arrow, art.arrow[1], art.arrow[2], art.arrow[3], art.arrow[4])
+        Client.SetObjectSize(arrow, art.arrowWidth * scale, art.arrowHeight * scale)
+        pcall(arrow.SetPoint, arrow, "BOTTOM", face, "BOTTOM", 0, art.arrowY * scale)
+        Client.HideObject(arrow)
+    end
+
+    local hasIcons = false
+    local scan = 1
+    while scan <= table.getn(items) do
+        if type(items[scan].icon) == "string" then
+            hasIcons = true
+        end
+        scan = scan + 1
+    end
+    local icon = hasIcons and SettingsList.CreateDropdownIcon(face, art.textInset) or nil
+    local label
     if type(face.CreateFontString) == "function" then
-        local made, arrow = pcall(face.CreateFontString, face, nil, "OVERLAY",
+        local made, text = pcall(face.CreateFontString, face, nil, "OVERLAY",
             "GameFontNormalSmall")
-        if made and arrow then
-            pcall(arrow.SetPoint, arrow, "RIGHT", face, "RIGHT", -7, -2)
-            pcall(arrow.SetText, arrow, SettingsList.DROPDOWN_ARROW)
-            pcall(arrow.SetTextColor, arrow, UQ.colors.accent[1],
-                UQ.colors.accent[2], UQ.colors.accent[3])
-            StripShadow(arrow)
+        if made and text then
+            label = text
+            -- Centred as Forever centres its value; left after a flag, so the
+            -- flag and its name read as one.
+            pcall(label.SetJustifyH, label, hasIcons and "LEFT" or "CENTER")
+            pcall(label.SetJustifyV, label, "MIDDLE")
+            pcall(label.SetTextColor, label, art.textColor[1], art.textColor[2],
+                art.textColor[3])
+            StripShadow(label)
+            SettingsList.SetDropdownIcon(face, icon, label, nil, art.textInset, nil,
+                -art.textInset)
+        end
+    end
+    -- Where anything reading a settings button by widget name finds its text
+    -- and flag.
+    face.unrealQuestLabel = label
+    face.unrealQuestIcon = icon
+
+    local function PaintFace()
+        local cell = art.normal
+        if control.open then
+            cell = art.open
+        elseif control.over then
+            cell = art.hover
+        end
+        local capRight = cell[2] - art.cap
+        SettingsList.DropdownCut(left, cell[1], cell[1] + art.cap, cell[3], cell[4])
+        SettingsList.DropdownCut(middle, cell[1] + art.cap, capRight, cell[3], cell[4])
+        SettingsList.DropdownCut(right, capRight, cell[2], cell[3], cell[4])
+        if arrow then
+            if control.open or control.over then
+                Client.ShowObject(arrow)
+            else
+                Client.HideObject(arrow)
+            end
         end
     end
 
@@ -17183,21 +20124,82 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
                 row.item.value == control.value)
             index = index + 1
         end
-        local text = ""
+        local current
         index = 1
         while index <= table.getn(items) do
             if items[index].value == control.value then
-                text = items[index].text or ""
+                current = items[index]
             end
             index = index + 1
         end
         if label then
-            pcall(label.SetText, label, text)
+            pcall(label.SetText, label, current and current.text or "")
+            if icon then
+                SettingsList.SetDropdownIcon(face, icon, label, current and current.icon,
+                    art.textInset, nil, -art.textInset)
+            end
         end
+        if control.Fit then
+            control.Fit()
+        end
+        PaintFace()
+    end
+
+    local menu = SettingsList.CreateDropdownMenu(parent, name .. "Menu", face, width,
+        table.getn(items) * SettingsList.DROPDOWN_ROW_HEIGHT)
+    if menu then
+        table.insert(control.uuiParts, menu)
+    end
+
+    -- The face, menu and rows as wide as the longest option (user request,
+    -- 2026-11-30), never wider than `width`. Measured on every paint, not
+    -- once: the mobile window resizes the page's text after the page is
+    -- built (Client.SizeSettingsTextUnder). GetStringWidth is the documented
+    -- FontString method this file already reads for the loot panel; a
+    -- measurement that fails keeps `width`.
+    control.Fit = function()
+        local widest = 0
+        local index = 1
+        while index <= table.getn(control.rows) do
+            local text = control.rows[index].name
+            if text and type(text.GetStringWidth) == "function" then
+                local measured, value = pcall(text.GetStringWidth, text)
+                if measured and type(value) == "number" and value > widest then
+                    widest = value
+                end
+            end
+            index = index + 1
+        end
+        if widest <= 0 then
+            return
+        end
+        local iconSpace = 0
+        if hasIcons then
+            iconSpace = SettingsList.DROPDOWN_ICON_WIDTH + SettingsList.DROPDOWN_ICON_GAP
+        end
+        local fitted = math.ceil(widest + iconSpace + art.textInset * 2 + 4)
+        if fitted > width then
+            fitted = width
+        end
+        Client.SetObjectSize(face, fitted, nil)
+        Client.SetObjectSize(menu, fitted, nil)
+        index = 1
+        while index <= table.getn(control.rows) do
+            Client.SetObjectSize(control.rows[index].button, fitted, nil)
+            index = index + 1
+        end
+        control.width = fitted
     end
 
     local function ShowRows()
         local shown = control.open and control.shown
+        if menu then
+            if shown then
+                Client.ShowObject(menu)
+            else
+                Client.HideObject(menu)
+            end
+        end
         local index = 1
         local total = table.getn(control.rows)
         while index <= total do
@@ -17214,10 +20216,14 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
         control.open = open and true or false
         if control.open then
             -- Reasserted on every open, as unrealUI's own popup does: a host
-            -- may re-level the page after the rows were made.
-            local ok, level = pcall(face.GetFrameLevel, face)
-            level = ok and tonumber(level) or nil
+            -- may re-level the page after the rows were made. The menu bed
+            -- sits one level under its rows.
+            local levelOk, level = pcall(face.GetFrameLevel, face)
+            level = levelOk and tonumber(level) or nil
             if level then
+                if menu then
+                    pcall(menu.SetFrameLevel, menu, level + SettingsList.DROPDOWN_LEVEL_RAISE - 1)
+                end
                 local index = 1
                 while index <= table.getn(control.rows) do
                     pcall(control.rows[index].button.SetFrameLevel,
@@ -17226,8 +20232,8 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
                     index = index + 1
                 end
             end
-            Paint()
         end
+        Paint()
         ShowRows()
     end
 
@@ -17239,23 +20245,25 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
                 local changed = control.value ~= item.value
                 control.value = item.value
                 control.SetOpen(false)
-                Paint()
                 if changed and type(onSelect) == "function" then
                     onSelect(item.value)
                 end
             end)
         if row then
             row.item = item
-            -- An opaque bed under each row, so the open menu covers whatever
-            -- the page draws below the face.
-            local bed = CreateSolid(row.button, "BACKGROUND", FLAT_BACKGROUND[1],
-                FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], 1)
-            if bed then
-                pcall(bed.SetAllPoints, bed, row.button)
+            if type(item.icon) == "string" then
+                local rowIcon = SettingsList.CreateDropdownIcon(row.button,
+                    SettingsList.LIST_ROW_TEXT_INSET)
+                SettingsList.SetDropdownIcon(row.button, rowIcon, row.name, item.icon,
+                    SettingsList.LIST_ROW_TEXT_INSET, row.action,
+                    -SettingsList.LIST_ROW_TEXT_INSET)
+                row.icon = rowIcon
+                row.button.unrealQuestIcon = rowIcon
             end
             pcall(row.button.ClearAllPoints, row.button)
-            pcall(row.button.SetPoint, row.button, "TOPLEFT", face, "BOTTOMLEFT", 0,
-                -1 - (index - 1) * SettingsList.DROPDOWN_ROW_HEIGHT)
+            pcall(row.button.SetPoint, row.button, "TOPLEFT", menu or face,
+                menu and "TOPLEFT" or "BOTTOMLEFT", 0,
+                -(index - 1) * SettingsList.DROPDOWN_ROW_HEIGHT)
             Client.HideObject(row.button)
             table.insert(control.rows, row)
             table.insert(control.uuiParts, row.button)
@@ -17263,6 +20271,14 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
         index = index + 1
     end
 
+    Client.SetObjectScript(face, "OnEnter", function()
+        control.over = true
+        PaintFace()
+    end)
+    Client.SetObjectScript(face, "OnLeave", function()
+        control.over = false
+        PaintFace()
+    end)
     Client.SetObjectScript(face, "OnClick", function()
         control.SetOpen(not control.open)
     end)
@@ -17285,9 +20301,12 @@ function Client.CreateSettingsDropdown(parent, name, width, items, onSelect)
         else
             Client.HideObject(face)
             control.open = false
+            control.over = false
+            PaintFace()
         end
         ShowRows()
     end
+    Paint()
     return control
 end
 
@@ -17308,6 +20327,44 @@ end
 
 local SETTINGS_CHECKBOX_SIZE = 14
 local SETTINGS_CHECKBOX_INSET = 3
+
+-- The Modern WoW checkbox (unrealUI's M.foreverWow.control.checkbox: box and
+-- tick from one 64x64 sheet, drawn 15.6x15 on the map tracker).
+-- media/Textures/Settings/checkbox-modern.tga is that sheet copied
+-- byte-for-byte, and the same file unrealMap's standalone settings draw, so
+-- the control is the same with or without unrealUI
+-- (media/Textures/Settings/CHECKBOX-ATTRIBUTION.md). A plain Button with an
+-- owned bed texture and an owned tick, which is what unrealUI draws too;
+-- Client.SetSettingsCheckbox shows and hides the tick through the same
+-- unrealQuestMark field every toggle uses.
+local ModernCheckbox = {
+    texture = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\checkbox-modern",
+    width = 15.6, height = 15, gap = 4,
+    box = { 1 / 64, 31 / 64, 1 / 64, 30 / 64 },
+    tick = { 1 / 64, 31 / 64, 32 / 64, 61 / 64 },
+}
+
+-- The Modern WoW checkbox on a map drawer row (the stock mobile map's Filters
+-- list): its box `size` units high, the tick over it, shown while checked
+-- (Client.SetSettingsCheckbox). Returns the box; nil without a texture.
+function Client.AddMapDrawerCheckbox(frame, size)
+    local box = Client.AddMapDrawerTexture(frame, "ARTWORK", ModernCheckbox.texture)
+    if not box then
+        return nil
+    end
+    local coords = ModernCheckbox.box
+    pcall(box.SetTexCoord, box, coords[1], coords[2], coords[3], coords[4])
+    Client.SetObjectSize(box, size * ModernCheckbox.width / ModernCheckbox.height, size)
+    local tick = Client.AddMapDrawerTexture(frame, "OVERLAY", ModernCheckbox.texture)
+    if tick then
+        coords = ModernCheckbox.tick
+        pcall(tick.SetTexCoord, tick, coords[1], coords[2], coords[3], coords[4])
+        pcall(tick.SetAllPoints, tick, box)
+        Client.HideObject(tick)
+    end
+    box.unrealQuestMark = tick
+    return box
+end
 
 function Client.SetSettingsCheckbox(box, checked)
     if not box then
@@ -17359,9 +20416,11 @@ end
 -- The shared body of both toggles. `markInset` is the only visual difference
 -- between them (see Client.CreateSettingsRadio) and `onClick` is the only
 -- behavioural one, so the construction itself -- which is the part carrying
--- this client's material and label contracts -- exists once.
+-- this client's material and label contracts -- exists once. `modern` draws
+-- ModernCheckbox's box and gold tick instead of the flat square, at the same
+-- 14px so no page offset moves (unrealMap's standalone checkbox).
 local function CreateSettingsToggle(parent, name, text, offsetX, offsetY, width,
-    markInset, onClick)
+    markInset, onClick, modern)
     local create = Resolve("CreateFrame")
     if not create or not parent or type(name) ~= "string" then
         return nil
@@ -17382,21 +20441,42 @@ local function CreateSettingsToggle(parent, name, text, offsetX, offsetY, width,
         pcall(box.RegisterForClicks, box, "LeftButtonUp")
     end
 
-    local fill = CreateSolid(box, "BACKGROUND",
-        FLAT_BACKGROUND[1], FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], 1)
-    if fill and type(fill.SetAllPoints) == "function" then
-        pcall(fill.SetAllPoints, fill, box)
-    end
-    BuildFlatBorder(box)
+    local mark
+    if modern then
+        local faces = { { "BACKGROUND", ModernCheckbox.box }, { "OVERLAY", ModernCheckbox.tick } }
+        local index = 1
+        while index <= 2 do
+            local texture = CreateSolid(box, faces[index][1], 1, 1, 1, 1)
+            if texture then
+                local cell = faces[index][2]
+                pcall(texture.SetTexture, texture, ModernCheckbox.texture)
+                pcall(texture.SetTexCoord, texture, cell[1], cell[2], cell[3], cell[4])
+                pcall(texture.SetAllPoints, texture, box)
+            end
+            faces[index] = texture
+            index = index + 1
+        end
+        mark = faces[2]
+        if mark then
+            pcall(mark.Hide, mark)
+        end
+    else
+        local fill = CreateSolid(box, "BACKGROUND",
+            FLAT_BACKGROUND[1], FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], 1)
+        if fill and type(fill.SetAllPoints) == "function" then
+            pcall(fill.SetAllPoints, fill, box)
+        end
+        BuildFlatBorder(box)
 
-    local mark = CreateSolid(box, "OVERLAY",
-        UQ.colors.accent[1], UQ.colors.accent[2], UQ.colors.accent[3], 1)
-    if mark then
-        pcall(mark.SetPoint, mark, "TOPLEFT", box, "TOPLEFT",
-            markInset, -markInset)
-        pcall(mark.SetPoint, mark, "BOTTOMRIGHT", box, "BOTTOMRIGHT",
-            -markInset, markInset)
-        pcall(mark.Hide, mark)
+        mark = CreateSolid(box, "OVERLAY",
+            UQ.colors.accent[1], UQ.colors.accent[2], UQ.colors.accent[3], 1)
+        if mark then
+            pcall(mark.SetPoint, mark, "TOPLEFT", box, "TOPLEFT",
+                markInset, -markInset)
+            pcall(mark.SetPoint, mark, "BOTTOMRIGHT", box, "BOTTOMRIGHT",
+                -markInset, markInset)
+            pcall(mark.Hide, mark)
+        end
     end
     box.unrealQuestMark = mark
     box.unrealQuestChecked = false
@@ -17405,6 +20485,7 @@ local function CreateSettingsToggle(parent, name, text, offsetX, offsetY, width,
         local labelOk, label = pcall(parent.CreateFontString, parent, nil, "OVERLAY",
             "GameFontHighlightSmall")
         if labelOk and label then
+            Client.SizeSettingsText(label, "GameFontHighlightSmall")
             pcall(label.SetPoint, label, "LEFT", box, "RIGHT", 6, 0)
             pcall(label.SetJustifyH, label, "LEFT")
             if type(width) == "number" and width > 0 and type(label.SetWidth) == "function" then
@@ -17444,28 +20525,15 @@ function Client.CreateSettingsCheckbox(parent, name, text, offsetX, offsetY, wid
             if type(onChange) == "function" then
                 onChange(box.unrealQuestChecked)
             end
-        end)
+        end, true)
 end
 
 -- Map tracker "Show all areas" toggle ---------------------------------------
 --
--- The Modern WoW settings checkbox (unrealUI's M.foreverWow.control.checkbox:
--- box and tick from one 64x64 sheet, drawn 15.6x15), on the map tracker's
--- title line, right-aligned against the collapse button: [box] [label] [-].
--- The label is the short "All areas" key, because the line also carries the
--- title and the count in a fixed 220px. media/Textures/Settings/checkbox-modern.tga is that
--- sheet copied byte-for-byte, so the control is the same with or without
--- unrealUI (media/Textures/Settings/CHECKBOX-ATTRIBUTION.md).
---
--- The box is a plain Button with an owned bed texture and an owned tick,
--- which is what unrealUI draws too; Client.SetSettingsCheckbox shows and
--- hides the tick through the same unrealQuestMark field every toggle uses.
-local ModernCheckbox = {
-    texture = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\checkbox-modern",
-    width = 15.6, height = 15, gap = 4,
-    box = { 1 / 64, 31 / 64, 1 / 64, 30 / 64 },
-    tick = { 1 / 64, 31 / 64, 32 / 64, 61 / 64 },
-}
+-- The Modern WoW checkbox (ModernCheckbox, defined with the settings toggle),
+-- on the map tracker's title line, right-aligned against the collapse button:
+-- [box] [label] [-]. The label is the short "All areas" key, because the line
+-- also carries the title and the count in a fixed 220px.
 
 function Client.CreateTrackerAreaToggle(frame, text, onChange)
     local create = Resolve("CreateFrame")
@@ -17753,6 +20821,83 @@ end
 -- tracker resize grip. RefreshDrag is the one UnrealQuest addition: its shared
 -- driver calls it while the thumb is moving, allowing a bound setting to apply
 -- in real time without adding an OnUpdate frame.
+-- The mobile standalone settings window (Core/Settings.lua) draws its page
+-- about 1.5x taller to match the mobile client's larger font, so the fixed
+-- parts of these widgets grow with it: bigger checkboxes, fields, rows and
+-- slider thumbs to touch. Called once, before that page is built; never with
+-- unrealUI hosting the page, whose own components are used there.
+function Client.ScaleSettingsWidgets(factor)
+    if SettingsList.scaledBy or type(factor) ~= "number" or factor <= 1 then
+        return false
+    end
+    SettingsList.scaledBy = factor
+    local function Scaled(value)
+        return math.floor(value * factor + 0.5)
+    end
+    SETTINGS_CHECKBOX_SIZE = Scaled(SETTINGS_CHECKBOX_SIZE)
+    local search = SettingsList.SEARCH
+    search.HEIGHT = Scaled(search.HEIGHT)
+    search.BED_HEIGHT = Scaled(search.BED_HEIGHT)
+    search.CAP_WIDTH = Scaled(search.CAP_WIDTH)
+    search.ICON_SIZE = Scaled(search.ICON_SIZE)
+    search.ICON_BUTTON_SIZE = Scaled(search.ICON_BUTTON_SIZE)
+    search.TEXT_LEFT = Scaled(search.TEXT_LEFT)
+    search.TEXT_RIGHT = Scaled(search.TEXT_RIGHT)
+    search.CARET_HEIGHT = Scaled(search.CARET_HEIGHT)
+    SettingsList.SUGGESTION_ROW_HEIGHT = Scaled(SettingsList.SUGGESTION_ROW_HEIGHT)
+    SettingsList.DROPDOWN_HEIGHT = Scaled(SettingsList.DROPDOWN_HEIGHT)
+    SettingsList.DROPDOWN_ROW_HEIGHT = Scaled(SettingsList.DROPDOWN_ROW_HEIGHT)
+    SettingsList.DROPDOWN_ICON_WIDTH = Scaled(SettingsList.DROPDOWN_ICON_WIDTH)
+    SettingsList.DROPDOWN_ICON_HEIGHT = Scaled(SettingsList.DROPDOWN_ICON_HEIGHT)
+    SettingsList.PAGER_ARROW_WIDTH = Scaled(SettingsList.PAGER_ARROW_WIDTH)
+    SettingsList.PAGER_ARROW_HEIGHT = Scaled(SettingsList.PAGER_ARROW_HEIGHT)
+    SettingsList.PAGER_BED_SIZE = Scaled(SettingsList.PAGER_BED_SIZE)
+    SettingsList.PAGER_ICON_SIZE = Scaled(SettingsList.PAGER_ICON_SIZE)
+    SettingsList.PAGER_TEXT_WIDTH = Scaled(SettingsList.PAGER_TEXT_WIDTH)
+    local slider = SettingsList.SLIDER
+    slider.TRACK = Scaled(slider.TRACK)
+    slider.CAP = Scaled(slider.CAP)
+    slider.THUMB_WIDTH = Scaled(slider.THUMB_WIDTH)
+    slider.THUMB_HEIGHT = Scaled(slider.THUMB_HEIGHT)
+    slider.BOX_WIDTH = Scaled(slider.BOX_WIDTH)
+    slider.BOX_HEIGHT = Scaled(slider.BOX_HEIGHT)
+    return true
+end
+
+-- The checkbox edge the page's label gap is measured from.
+function Client.GetSettingsCheckboxSize()
+    return SETTINGS_CHECKBOX_SIZE
+end
+
+-- The slider's fixed parts: track height, thumb, value box. Scaled up by
+-- Client.ScaleSettingsWidgets for the mobile standalone window.
+-- The bar and thumb are unrealUI's settings slider (M.foreverWow.control
+-- .slider): its silver MinimalSliderWithSteppers sheet, copied byte-for-byte
+-- (media/Textures/Settings/OPTIONS-ATTRIBUTION.md), with the same cells, in
+-- texels on the 32x128 sheet, and the same drawn sizes.
+SettingsList.SLIDER = { TRACK = 13, CAP = 8.3, THUMB_WIDTH = 15, THUMB_HEIGHT = 14.3,
+    BOX_WIDTH = 74, BOX_HEIGHT = 16,
+    TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\minimal-slider-silver",
+    SHEET_WIDTH = 32, SHEET_HEIGHT = 128,
+    LEFT = { 14, 25, 41, 58 },
+    MIDDLE = { 0, 1, 1, 18 },
+    RIGHT = { 1, 12, 62, 79 },
+    THUMB = { 1, 21, 20, 39 } }
+
+-- One piece of that sheet on `parent`, from a texel cell.
+function SettingsList.SliderPiece(parent, cell)
+    local slider = SettingsList.SLIDER
+    local texture = CreateSolid(parent, "ARTWORK", 1, 1, 1, 1)
+    if not texture then
+        return nil
+    end
+    pcall(texture.SetTexture, texture, slider.TEXTURE)
+    pcall(texture.SetTexCoord, texture,
+        cell[1] / slider.SHEET_WIDTH, cell[2] / slider.SHEET_WIDTH,
+        cell[3] / slider.SHEET_HEIGHT, cell[4] / slider.SHEET_HEIGHT)
+    return texture
+end
+
 function Client.CreateSettingsSlider(parent, options)
     options = options or {}
     local create = Resolve("CreateFrame")
@@ -17800,44 +20945,86 @@ function Client.CreateSettingsSlider(parent, options)
     if not trackOk or not track then
         return nil
     end
-    Client.SetObjectSize(track, width, 8)
-    local trackFill = Part(CreateSolid(track, "BACKGROUND",
-        FLAT_BACKGROUND[1], FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], 1))
-    if trackFill and type(trackFill.SetAllPoints) == "function" then
-        pcall(trackFill.SetAllPoints, trackFill, track)
+    Client.SetObjectSize(track, width, SettingsList.SLIDER.TRACK)
+    -- Three-slice bar: the caps at their drawn width, the middle stretched.
+    local sliderArt = SettingsList.SLIDER
+    local leftCap = Part(SettingsList.SliderPiece(track, sliderArt.LEFT))
+    local rightCap = Part(SettingsList.SliderPiece(track, sliderArt.RIGHT))
+    local middle = Part(SettingsList.SliderPiece(track, sliderArt.MIDDLE))
+    if leftCap then
+        pcall(leftCap.SetWidth, leftCap, sliderArt.CAP)
+        pcall(leftCap.SetPoint, leftCap, "TOPLEFT", track, "TOPLEFT", 0, 0)
+        pcall(leftCap.SetPoint, leftCap, "BOTTOMLEFT", track, "BOTTOMLEFT", 0, 0)
     end
-    BuildFlatBorder(track)
+    if rightCap then
+        pcall(rightCap.SetWidth, rightCap, sliderArt.CAP)
+        pcall(rightCap.SetPoint, rightCap, "TOPRIGHT", track, "TOPRIGHT", 0, 0)
+        pcall(rightCap.SetPoint, rightCap, "BOTTOMRIGHT", track, "BOTTOMRIGHT", 0, 0)
+    end
+    if middle then
+        pcall(middle.SetPoint, middle, "TOPLEFT", track, "TOPLEFT", sliderArt.CAP, 0)
+        pcall(middle.SetPoint, middle, "BOTTOMRIGHT", track, "BOTTOMRIGHT", -sliderArt.CAP, 0)
+    end
     Part(track)
     control.track = track
+
+    -- The bar's touch area: a click or tap on it moves the value there, and on
+    -- mobile it is where a finger drag must start (wired with the drag below).
+    -- Taller than the bar, centred on it, so a finger finds it.
+    local hitOk, hit = pcall(create, "Button",
+        options.name and (options.name .. "Hit") or nil, track)
+    if hitOk and hit then
+        local reach = SettingsList.SLIDER.THUMB_HEIGHT
+        pcall(hit.SetPoint, hit, "TOPLEFT", track, "TOPLEFT", 0, reach)
+        pcall(hit.SetPoint, hit, "BOTTOMRIGHT", track, "BOTTOMRIGHT", 0, -reach)
+        if type(hit.EnableMouse) == "function" then
+            pcall(hit.EnableMouse, hit, true)
+        end
+        if type(hit.RegisterForClicks) == "function" then
+            pcall(hit.RegisterForClicks, hit, "LeftButtonUp")
+        end
+        Part(hit)
+    else
+        hit = nil
+    end
+    control.hit = hit
 
     local thumbOk, thumb = pcall(create, "Button",
         options.name and (options.name .. "Thumb") or nil, track)
     if not thumbOk or not thumb then
         return nil
     end
-    Client.SetObjectSize(thumb, 12, 14)
+    -- Over the touch area, so the thumb keeps its own drag on desktop.
+    local trackLevel = ReadObjectMethod(track, "GetFrameLevel")
+    if type(trackLevel) == "number" then
+        if hit then
+            pcall(hit.SetFrameLevel, hit, trackLevel + 1)
+        end
+        pcall(thumb.SetFrameLevel, thumb, trackLevel + 2)
+    end
+    Client.SetObjectSize(thumb, SettingsList.SLIDER.THUMB_WIDTH,
+        SettingsList.SLIDER.THUMB_HEIGHT)
     if type(thumb.EnableMouse) == "function" then
         pcall(thumb.EnableMouse, thumb, true)
     end
     if type(thumb.RegisterForDrag) == "function" then
         pcall(thumb.RegisterForDrag, thumb, "LeftButton")
     end
-    local thumbFill = Part(CreateSolid(thumb, "BACKGROUND",
-        UQ.colors.accent[1], UQ.colors.accent[2], UQ.colors.accent[3], 1))
-    if thumbFill and type(thumbFill.SetAllPoints) == "function" then
-        pcall(thumbFill.SetAllPoints, thumbFill, thumb)
+    local thumbFace = Part(SettingsList.SliderPiece(thumb, SettingsList.SLIDER.THUMB))
+    if thumbFace and type(thumbFace.SetAllPoints) == "function" then
+        pcall(thumbFace.SetAllPoints, thumbFace, thumb)
     end
-    BuildFlatBorder(thumb)
     Part(thumb)
     control.thumb = thumb
 
+    -- The silver thumb has no hover art: it rests a shade dimmer and lights
+    -- to full under the cursor.
+    Client.SetSolidColor(thumbFace, 0.85, 0.85, 0.85, 1)
     Client.SetObjectScript(thumb, "OnEnter", function()
-        SetFlatBorderColor(thumb, UQ.colors.accent[1], UQ.colors.accent[2],
-            UQ.colors.accent[3], UQ.colors.accent[4])
+        Client.SetSolidColor(thumbFace, 1, 1, 1, 1)
     end)
     Client.SetObjectScript(thumb, "OnLeave", function()
-        SetFlatBorderColor(thumb, FLAT_BORDER[1], FLAT_BORDER[2],
-            FLAT_BORDER[3], FLAT_BORDER[4])
+        Client.SetSolidColor(thumbFace, 0.85, 0.85, 0.85, 1)
     end)
 
     local minLabel = Part(CreateSettingsFontString(parent, "GameFontNormalSmall", 0, 0, width / 2))
@@ -17852,13 +21039,13 @@ function Client.CreateSettingsSlider(parent, options)
         pcall(maxLabel.SetText, maxLabel, tostring(maximum))
     end
 
-    local boxWidth = tonumber(options.boxWidth) or 74
+    local boxWidth = tonumber(options.boxWidth) or SettingsList.SLIDER.BOX_WIDTH
     local boxOk, box = pcall(create, "Frame",
         options.name and (options.name .. "Value") or nil, parent)
     if not boxOk or not box then
         return nil
     end
-    Client.SetObjectSize(box, boxWidth, 16)
+    Client.SetObjectSize(box, boxWidth, SettingsList.SLIDER.BOX_HEIGHT)
     local boxFill = Part(CreateSolid(box, "BACKGROUND",
         FLAT_BACKGROUND[1], FLAT_BACKGROUND[2], FLAT_BACKGROUND[3], 1))
     if boxFill and type(boxFill.SetAllPoints) == "function" then
@@ -17892,7 +21079,7 @@ function Client.CreateSettingsSlider(parent, options)
 
     local function PlaceThumb(raw)
         local value = Clamp(raw)
-        local usable = width - 12
+        local usable = width - SettingsList.SLIDER.THUMB_WIDTH
         local offset = 0
         if maximum > minimum and usable > 0 then
             offset = (value - minimum) / (maximum - minimum) * usable
@@ -17915,7 +21102,7 @@ function Client.CreateSettingsSlider(parent, options)
             and tonumber(trackLeft) and tonumber(trackWidth)) then
             return nil
         end
-        local usable = trackWidth - 12
+        local usable = trackWidth - SettingsList.SLIDER.THUMB_WIDTH
         if usable <= 0 then
             return nil
         end
@@ -17928,8 +21115,99 @@ function Client.CreateSettingsSlider(parent, options)
         return minimum + offset / usable * (maximum - minimum)
     end
 
+    -- The value under the cursor's x on the bar, the thumb centred there.
+    -- GetCursorPosition over the bar's effective scale, the confirmed
+    -- hit-testing space (api.getcursorposition_usable_for_hit_testing).
+    local function ValueAtCursor(cursorX)
+        local scale = ReadObjectMethod(track, "GetEffectiveScale")
+        local left = ReadObjectMethod(track, "GetLeft")
+        local trackWidth = ReadObjectMethod(track, "GetWidth")
+        if type(cursorX) ~= "number" or type(scale) ~= "number" or scale <= 0
+            or type(left) ~= "number" or type(trackWidth) ~= "number" then
+            return nil
+        end
+        local thumbWidth = SettingsList.SLIDER.THUMB_WIDTH
+        local usable = trackWidth - thumbWidth
+        if usable <= 0 or maximum <= minimum then
+            return nil
+        end
+        local offset = cursorX / scale - left - thumbWidth / 2
+        if offset < 0 then
+            offset = 0
+        elseif offset > usable then
+            offset = usable
+        end
+        return minimum + offset / usable * (maximum - minimum)
+    end
+
+    local function SetFromCursor(cursorX)
+        local value = ValueAtCursor(cursorX)
+        if not value then
+            return false
+        end
+        PlaceThumb(UpdateReadout(value))
+        return true
+    end
+
+    if hit then
+        Client.SetObjectScript(hit, "OnClick", function()
+            SetFromCursor(Client.GetCursorPixels())
+        end)
+    end
+
+    -- Mobile finger drag. A moving touch fires no press, release or drag
+    -- event on any frame; only GetCursorPosition follows the finger
+    -- (mobile.touch_drag_no_mouse_events). So every driver tick compares the
+    -- cursor with the last one: a small move that starts on the bar's touch
+    -- area, or continues one, moves the value. A jump of TOUCH_JUMP pixels or
+    -- more in one tick is a new tap elsewhere, never a drag. Desktop keeps the
+    -- thumb's own drag: a hovering mouse must not move the value.
+    local touch = { active = false }
+    local TOUCH_JUMP = 80
+    local function FollowTouch()
+        local x, y = Client.GetCursorPixels()
+        if type(x) ~= "number" then
+            return
+        end
+        local lastX, lastY = touch.x, touch.y
+        touch.x, touch.y = x, y
+        if type(lastX) ~= "number" or (x == lastX and y == lastY) then
+            touch.active = false
+            return
+        end
+        if math.abs(x - lastX) >= TOUCH_JUMP or math.abs(y - lastY) >= TOUCH_JUMP then
+            touch.active = false
+            return
+        end
+        if not touch.active then
+            -- On the bar, or within a thumb's height above or below it: the
+            -- touch area's own rectangle, read from the bar the area is
+            -- anchored to.
+            local scale = ReadObjectMethod(track, "GetEffectiveScale")
+            local left = ReadObjectMethod(track, "GetLeft")
+            local bottom = ReadObjectMethod(track, "GetBottom")
+            local trackWidth = ReadObjectMethod(track, "GetWidth")
+            local trackHeight = ReadObjectMethod(track, "GetHeight")
+            if type(scale) ~= "number" or type(left) ~= "number" or type(bottom) ~= "number"
+                or type(trackWidth) ~= "number" or type(trackHeight) ~= "number" then
+                return
+            end
+            local reach = SettingsList.SLIDER.THUMB_HEIGHT
+            if lastX < left * scale or lastX > (left + trackWidth) * scale
+                or lastY < (bottom - reach) * scale
+                or lastY > (bottom + trackHeight + reach) * scale then
+                return
+            end
+            touch.active = true
+        end
+        SetFromCursor(x)
+    end
+
     control.RefreshDrag = function()
         if not control.dragging then
+            if Client.IsMobile() and Client.IsObjectShown(track) == true then
+                FollowTouch()
+            end
             return control.current
         end
         local value = ReadThumbValue()
@@ -18008,54 +21286,59 @@ end
 
 -- The minimap settings button ----------------------------------------------------
 --
--- Created immediately while Settings waits for a late unrealUI, then hidden
--- if that host is detected. It is anchored exactly the way unrealUI's is, for
--- a reason that is recorded rather than cosmetic:
--- knowledge.json / minimap.render_pass_under_ordinary_frames says the map
--- surface is drawn in a special pass BENEATH ordinary frames, so a button
--- sitting on top of the map would cover that part of it whatever its frame
--- level. It therefore goes beside the map, on its left edge, clear of the stock
--- chrome that hangs off the right side.
+-- Standalone only: created immediately while Settings waits for a late
+-- unrealUI, then hidden if that host is detected. A ringed round button on the
+-- minimap's rim, the same shape and metrics as unrealMap's.
 --
 -- Parented to UIParent rather than to Minimap. The addon's minimap PINS are
 -- children of Minimap because they have to travel with it and are confirmed to
 -- render unclipped there (minimapCanvas, probe 1.38.0); this button is chrome
--- that sits outside the map and has no such requirement, and unrealUI's
--- equivalent is a UIParent child too.
+-- on the rim and has no such requirement.
 
 local MINIMAP_BUTTON_SIZE = 24
 local MINIMAP_BUTTON_INSET = 1
 
--- Every candidate is tried in turn and the first that takes the anchor wins. A
--- client with no minimap at all still gets a button, parked in the corner,
--- rather than an invisible one anchored to nothing.
-local function AnchorMinimapButton(button)
-    local minimap = ResolveObject("Minimap")
-    if minimap then
-        if pcall(button.SetPoint, button, "TOPRIGHT", minimap, "TOPLEFT", -6, 0) then
-            return "Minimap"
-        end
+-- Centre on the minimap's rim, `rimOffset` outside its edge at `angle` degrees
+-- counter-clockwise from the right. The effective-scale ratio carries the map's
+-- width into the button's own units (frames.ui_scale_frame_anchor_space_ratio).
+-- A client with no readable minimap still gets a button, parked in the corner.
+local function PlaceMinimapButton(button, angle, rimOffset)
+    -- Re-placed on every drag tick: without this each SetPoint would add to the
+    -- previous anchor rather than replace it.
+    if type(button.ClearAllPoints) == "function" then
+        pcall(button.ClearAllPoints, button)
     end
-    local cluster = ResolveObject("MinimapCluster")
-    if cluster then
-        if pcall(button.SetPoint, button, "TOPRIGHT", cluster, "TOPLEFT", -6, -6) then
-            return "MinimapCluster"
+    local minimap = ResolveObject("Minimap")
+    if minimap and type(minimap.GetWidth) == "function" then
+        local ok, width = pcall(minimap.GetWidth, minimap)
+        if ok and type(width) == "number" and width > 0 then
+            local ratio = 1
+            local mapOk, mapScale = pcall(minimap.GetEffectiveScale, minimap)
+            local ownOk, ownScale = pcall(button.GetEffectiveScale, button)
+            if mapOk and ownOk and type(mapScale) == "number"
+                    and type(ownScale) == "number" and ownScale > 0 then
+                ratio = mapScale / ownScale
+            end
+            local radians = angle * math.pi / 180
+            local radius = (width / 2 + rimOffset) * ratio
+            if pcall(button.SetPoint, button, "CENTER", minimap, "CENTER",
+                    math.cos(radians) * radius, math.sin(radians) * radius) then
+                return "Minimap"
+            end
         end
     end
     local parent = ResolveObject("UIParent")
-    if parent and pcall(button.SetPoint, button, "TOPRIGHT", parent, "TOPRIGHT", -8, -8) then
+    if parent and pcall(button.SetPoint, button, "TOPRIGHT", parent, "TOPRIGHT", -8, -36) then
         return "UIParent (no minimap found)"
     end
     return nil
 end
 
--- Same fallback chain as AnchorMinimapButton above, offset one more button
--- width and gap to the left so the button lands immediately beside (to the
--- left of) wherever the settings icon itself sits -- including when
--- unrealUI owns that icon rather than this addon's own standalone button,
--- since unrealUI's equivalent uses this same TOPRIGHT-of-minimap anchor
--- point (see the comment on Client.CreateMinimapButton below). Used for the
--- NPC finder HUD button's default position, before the player ever drags it.
+-- Beside the map, never over it
+-- (minimap.render_pass_under_ordinary_frames), offset one button width and gap
+-- left of the spot unrealUI's settings icon takes: TOPRIGHT of the button to
+-- TOPLEFT of the minimap. Used for the NPC finder HUD button's default
+-- position, before the player ever drags it.
 local BESIDE_SETTINGS_ICON_GAP = 4
 
 local function AnchorButtonBesideSettingsIcon(button)
@@ -18086,14 +21369,12 @@ function Client.AnchorHudButtonBesideSettingsIcon(button)
     return AnchorButtonBesideSettingsIcon(button)
 end
 
--- Returns the button and the name of whatever it ended up anchored to, so the
--- caller can report the fallback rather than leave it silent.
+-- A free HUD button: a flat square icon button. Its caller replaces the
+-- temporary minimap anchor with a persisted UIParent-relative one.
 --
--- texturePath is the icon. The standalone settings button uses the same stock
--- gear and UV crop as unrealUI's minimap settings button, so changing hosts
--- does not change its appearance. If that texture is refused, the label uses
--- unrealUI's "UI" fallback rather than leaving an empty square.
-function Client.CreateMinimapButton(name, texturePath, fallbackLabel)
+-- texturePath is the icon, cropped like a stock item icon. If that texture is
+-- refused, the label stands in rather than leaving an empty square.
+function Client.CreateHudButton(name, texturePath, fallbackLabel)
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
     if not create or not parent or type(name) ~= "string" then
@@ -18167,18 +21448,137 @@ function Client.CreateMinimapButton(name, texturePath, fallbackLabel)
         SetFlatBorderColor(button, FLAT_BORDER[1], FLAT_BORDER[2], FLAT_BORDER[3], FLAT_BORDER[4])
     end)
 
-    local anchor = AnchorMinimapButton(button)
+    AnchorButtonBesideSettingsIcon(button)
+    pcall(button.Hide, button)
+    return button
+end
+
+-- The stock round minimap button, as unrealMap draws it: a 33 unit frame, a
+-- 21 unit face under the 52 unit tracking ring. Neither stock texture has a
+-- compatibility record; unrealMap ships the same two paths. The angles sit
+-- below unrealMap's button (160, mobile 140) so the two never overlap.
+--
+-- Returns the button and the name of whatever it ended up anchored to, so the
+-- caller can report the fallback rather than leave it silent.
+function Client.CreateMinimapButton(name, texturePath)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent or type(name) ~= "string" then
+        return nil
+    end
+    local ok, button = pcall(create, "Button", name, parent)
+    if not ok or not button then
+        return nil
+    end
+
+    local mobile = Client.IsMobile()
+    local scale = mobile and 1.5 or 1
+    Client.SetObjectSize(button, 33 * scale, 33 * scale)
+    if type(button.SetFrameStrata) == "function" then
+        pcall(button.SetFrameStrata, button, "MEDIUM")
+    end
+    local minimap = ResolveObject("Minimap")
+    if minimap and type(minimap.GetFrameLevel) == "function"
+            and type(button.SetFrameLevel) == "function" then
+        local levelOk, level = pcall(minimap.GetFrameLevel, minimap)
+        if levelOk and type(level) == "number" then
+            pcall(button.SetFrameLevel, button, level + 5)
+        end
+    end
+    if type(button.EnableMouse) == "function" then
+        pcall(button.EnableMouse, button, true)
+    end
+    if type(button.RegisterForClicks) == "function" then
+        pcall(button.RegisterForClicks, button, "LeftButtonUp")
+    end
+
+    local function Layer(layer, path, size, x, y)
+        local textureOk, texture = pcall(button.CreateTexture, button, nil, layer)
+        if not textureOk or not texture then
+            return nil
+        end
+        pcall(texture.SetTexture, texture, path)
+        if size then
+            Client.SetObjectSize(texture, size * scale, size * scale)
+            pcall(texture.SetPoint, texture, "TOPLEFT", button, "TOPLEFT",
+                x * scale, y * scale)
+        end
+        return texture
+    end
+
+    -- The mobile client draws the ring off centre, so its face moves with it.
+    button.unrealQuestIcon = Layer("BACKGROUND", texturePath, 21,
+        mobile and 4.5 or 6, mobile and -4 or -5)
+    button.unrealQuestRing = Layer("OVERLAY",
+        "Interface\\Minimap\\MiniMap-TrackingBorder", 52, 0, 0)
+    local glow = Layer("OVERLAY",
+        "Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight")
+    if glow then
+        if type(glow.SetBlendMode) == "function" then
+            pcall(glow.SetBlendMode, glow, "ADD")
+        end
+        pcall(glow.SetAllPoints, glow, button)
+        pcall(glow.Hide, glow)
+    end
+
+    Client.SetObjectScript(button, "OnEnter", function()
+        if glow then pcall(glow.Show, glow) end
+    end)
+    Client.SetObjectScript(button, "OnLeave", function()
+        if glow then pcall(glow.Hide, glow) end
+    end)
+
+    button.unrealQuestDefaultAngle = mobile and 178 or 186
+    local anchor = PlaceMinimapButton(button, button.unrealQuestDefaultAngle, 10)
     pcall(button.Hide, button)
     return button, anchor
 end
 
--- A free HUD button uses the same measured flat icon-button surface as the
--- standalone settings button, then its caller replaces the temporary minimap
--- anchor with a persisted UIParent-relative one. Keeping one constructor
--- means the two buttons cannot drift into different rendering contracts.
-function Client.CreateHudButton(name, texturePath, fallbackLabel)
-    local button = Client.CreateMinimapButton(name, texturePath, fallbackLabel)
-    return button
+-- Moves a button made by Client.CreateMinimapButton to `angle` degrees on the
+-- rim (nil: its default spot). Returns what it ended up anchored to.
+function Client.PlaceMinimapButton(button, angle)
+    if not button then
+        return nil
+    end
+    if type(angle) ~= "number" then
+        angle = button.unrealQuestDefaultAngle or 186
+    end
+    return PlaceMinimapButton(button, angle, 10)
+end
+
+-- The cursor's angle around the minimap's centre, in degrees counter-clockwise
+-- from the right (0..360), the angle PlaceMinimapButton takes. Both sides are
+-- in screen pixels: the map's own-unit edges times its effective scale
+-- (frames.ui_scale_frame_anchor_space_ratio) against GetCursorPosition
+-- (api.getcursorposition_usable_for_hit_testing). Minimap is not a WorldMapFrame
+-- child, so frames.scaled_frame_edge_coordinates_mixed_space does not apply.
+-- nil when either side is unreadable or the cursor sits on the centre.
+function Client.GetCursorAngleAroundMinimap()
+    local minimap = ResolveObject("Minimap")
+    if not minimap then
+        return nil
+    end
+    local left, bottom = Client.GetObjectCorner(minimap)
+    local width = Client.GetObjectWidth(minimap)
+    local height = Client.GetObjectHeight(minimap)
+    local scale = ReadObjectMethod(minimap, "GetEffectiveScale")
+    if not left or not width or not height or type(scale) ~= "number" or scale <= 0 then
+        return nil
+    end
+    local cursorX, cursorY = Client.GetCursorPixels()
+    if not cursorX then
+        return nil
+    end
+    local dx = cursorX - (left + width / 2) * scale
+    local dy = cursorY - (bottom + height / 2) * scale
+    if dx == 0 and dy == 0 then
+        return nil
+    end
+    local degrees = math.atan2(dy, dx) * 180 / math.pi
+    if degrees < 0 then
+        degrees = degrees + 360
+    end
+    return degrees
 end
 
 -- Registers the drag token on an addon-owned Button. The caller still owns
@@ -19476,6 +22876,19 @@ function Client.SetNavigatorScale(frame, scale)
     return pcall(frame.SetScale, frame, scale) and true or false
 end
 
+-- Takes the drag surface off a navigator whose position is fixed, so it cannot
+-- swallow a touch either.
+function Client.RemoveNavigatorDrag(frame)
+    local handle = frame and frame.unrealQuestHandle
+    if not handle or type(handle.Hide) ~= "function" then
+        return false
+    end
+    if type(handle.EnableMouse) == "function" then
+        pcall(handle.EnableMouse, handle, false)
+    end
+    return pcall(handle.Hide, handle) and true or false
+end
+
 -- Places the navigator at its saved UIParent-relative anchor and applies the
 -- complete-tree scale before it is shown. Returns true plus the offsets it
 -- ended at and whether the screen guard had to move it.
@@ -19981,8 +23394,13 @@ end
 
 -- Puts back any concealed stock root the client moved. Cheap enough for
 -- every driver tick: one GetPoint per concealed root, nothing otherwise.
+-- Built once: this runs every frame, and a per-frame table is garbage the
+-- driver header blames for stutter on this client. A Client field, not a
+-- file local: this chunk sits at Lua's 200-local limit.
+Client.QUEST_DIALOGUE_ROOT_NAMES = { "QuestFrame", "GossipFrame" }
+
 function Client.KeepQuestDialogueRootsParked()
-    local names = { "QuestFrame", "GossipFrame" }
+    local names = Client.QUEST_DIALOGUE_ROOT_NAMES
     local index = 1
     while index <= 2 do
         local frame = ResolveObject(names[index])
@@ -20855,6 +24273,9 @@ end
 function Client.SettleQuestDialogueLabels()
     local fits = Client.QUEST_DIALOGUE_FITS
     fits.tick = fits.tick + 1
+    -- Every frame for the whole session: allocate nothing while no label
+    -- waits (the common case, and every frame with no dialogue open).
+    if next(fits.pending) == nil then return end
     local again = {}
     for label in pairs(fits.pending) do
         if (label.unrealQuestFitTick or 0) < fits.tick - 1
@@ -20984,8 +24405,7 @@ Client.QUEST_DIALOGUE_CARD = {
 }
 
 -- The progress page's turn-in panel (CreateQuestDialogueTurnIn): geometry in
--- card units, the card's own ink, and the two status icons
--- (tools/make_dialogue_status_icons.py). A field on Client for the same
+-- card units and the card's own ink. A field on Client for the same
 -- local-limit reason as the card.
 Client.QUEST_DIALOGUE_TURN_IN = {
     WIDTH = 520,
@@ -21022,8 +24442,6 @@ Client.QUEST_DIALOGUE_TURN_IN = {
     MAX_LINES = 6,
     SLICE_SIZE = 32,
     SLICE_OUTSET = 7,
-    ICON_DONE = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Dialogues\\UQ_Dialogue_StatusDone",
-    ICON_MISSING = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Dialogues\\UQ_Dialogue_StatusMissing",
     INK = {
         done = { 0.10, 0.45, 0.08 },
         missing = { 0.66, 0.12, 0.05 },
@@ -21772,7 +25190,7 @@ Client.QUEST_DIALOGUE_HORDE = Client.CopyQuestDialogueLayout(
     })
 
 -- Horde light, Alliance light and Parchment share one action-button geometry,
--- built from media/Textures/QuestLog/128RedButton (the quest log's red bar) by
+-- built from media/Textures/Interface/128RedButton (the quest log's red bar) by
 -- tools/make_dialogue_action_button.py into 512x512 RLE atlases: Horde light
 -- and Parchment keep the red face; Alliance light uses the brighter cobalt
 -- recolour in its own path. Each has three 512x107 cells 109 px apart --
@@ -25235,8 +28653,10 @@ end
 -- The tooltip for one of those rewards, with the same select-and-restore:
 -- GameTooltip:SetQuestLogItem (OFFICIAL_CLIENT_DOCUMENTATION) reads the
 -- selected entry when it builds the tooltip, so the selection only has to
--- hold for that call.
-function Client.ShowQuestLogItemTooltip(owner, logIndex, kind, index)
+-- hold for that call. `anchor` is a SetOwner anchor (documented table:
+-- ANCHOR_TOPLEFT puts the tooltip's bottom-left on the owner's top-left),
+-- ANCHOR_RIGHT when omitted.
+function Client.ShowQuestLogItemTooltip(owner, logIndex, kind, index, anchor)
     local tooltip = ResolveObject("GameTooltip")
     if not owner or not tooltip or type(logIndex) ~= "number"
         or type(tooltip.SetOwner) ~= "function"
@@ -25245,7 +28665,7 @@ function Client.ShowQuestLogItemTooltip(owner, logIndex, kind, index)
     end
     local previous = Client.GetQuestLogSelection() or 0
     Client.SelectQuestLogEntry(logIndex)
-    pcall(tooltip.SetOwner, tooltip, owner, "ANCHOR_RIGHT")
+    pcall(tooltip.SetOwner, tooltip, owner, type(anchor) == "string" and anchor or "ANCHOR_RIGHT")
     pcall(tooltip.SetQuestLogItem, tooltip, kind, index)
     Client.SelectQuestLogEntry(previous)
     if type(tooltip.Show) == "function" then pcall(tooltip.Show, tooltip) end
@@ -25261,6 +28681,51 @@ end
 -- item). `logIndex` set means a quest-log reward: the log link getter reads
 -- the selected entry, so the selection is held for that call only, as in
 -- Client.ShowQuestLogItemTooltip. Without unrealUI nothing is drawn.
+-- GameTooltip's state for a trace: shown (Region:IsShown) and whether `owner`
+-- owns it (GameTooltip:IsOwned), each nil when unreadable. Documented, not
+-- probed on Android.
+function Client.ReadGameTooltipState(owner)
+    local tooltip = ResolveObject("GameTooltip")
+    if not tooltip then
+        return nil, nil
+    end
+    local shown, owned = nil, nil
+    if type(tooltip.IsShown) == "function" then
+        local ok, value = pcall(tooltip.IsShown, tooltip)
+        if ok then shown = value and true or false end
+    end
+    if owner and type(tooltip.IsOwned) == "function" then
+        local ok, value = pcall(tooltip.IsOwned, tooltip, owner)
+        if ok then owned = value and true or false end
+    end
+    return shown, owned
+end
+
+-- Hides a reward tooltip this addon opened, whoever owns GameTooltip now.
+-- On Android a plain Hide left it on screen until it went away by itself
+-- (user report 2026-11-30, cause not measured), so when it still reads as
+-- shown the documented reset follows: ClearLines, SetOwner to UIParent with
+-- ANCHOR_NONE (clears its points), Hide again. Returns shown before, after
+-- the first Hide, and at the end.
+function Client.HideQuestLogItemTooltip()
+    local tooltip = ResolveObject("GameTooltip")
+    if not tooltip or type(tooltip.Hide) ~= "function" then
+        return nil, nil, nil
+    end
+    local before = Client.ReadGameTooltipState()
+    pcall(tooltip.Hide, tooltip)
+    local afterHide = Client.ReadGameTooltipState()
+    if afterHide ~= false then
+        if type(tooltip.ClearLines) == "function" then pcall(tooltip.ClearLines, tooltip) end
+        local parent = ResolveObject("UIParent")
+        if parent and type(tooltip.SetOwner) == "function" then
+            pcall(tooltip.SetOwner, tooltip, parent, "ANCHOR_NONE")
+        end
+        pcall(tooltip.Hide, tooltip)
+    end
+    return before, afterHide, Client.ReadGameTooltipState()
+end
+
 function Client.ShowUnrealUIRewardCompare(kind, index, logIndex)
     local host = ResolveObject("UnrealUI")
     if not host or type(host.ShowItemCompare) ~= "function"
@@ -26285,7 +29750,7 @@ end
 -- The progress page's turn-in panel, under the card (Immersion's Elements
 -- frame). The required items themselves read as plain lines in the card's
 -- text (Quest/Dialogue.lua); this panel answers the other two questions. Its
--- header says whether the quest can be handed in -- a check or a cross,
+-- header says whether the quest can be handed in --
 -- "Ready to turn in" or "Items still missing", and what a click on the card
 -- will do. Below it, what handing the quest in pays: the choose-one rewards,
 -- the guaranteed ones (icon, name, count, two to a row as in Immersion, with
@@ -26419,12 +29884,6 @@ function Client.CreateQuestDialogueTurnIn(frame)
     end
     Forward(panel)
 
-    local statusOk, status = pcall(panel.CreateTexture, panel, nil, "ARTWORK")
-    if statusOk and status then
-        Client.SizeQuestDialogue(status, 22, 22)
-        Client.AnchorQuestDialogue(status, "TOPLEFT", panel, "TOPLEFT", layout.PAD, -layout.PAD + 6)
-        panel.unrealQuestStatusIcon = status
-    end
     panel.unrealQuestStatusText = Label(panel, "GameFontNormalLarge", "LEFT")
     if panel.unrealQuestStatusText then
         Client.SizeQuestDialogue(panel.unrealQuestStatusText, layout.HEADER_TEXT_WIDTH, 22)
@@ -26667,7 +30126,7 @@ function Client.RenderQuestDialogueInlineRewards(frame, panel, turnIn, spec)
     panel.unrealQuestFontGrow = nil
     local layout = Client.GetQuestDialogueLayout(frame)
     local ink = layout.ink and layout.ink.objectiveHeading or { 1, 1, 1 }
-    local hidden = { panel.unrealQuestStatusIcon, panel.unrealQuestStatusText,
+    local hidden = { panel.unrealQuestStatusText,
         panel.unrealQuestHint, panel.unrealQuestCoins }
     local index = 1
     while index <= table.getn(panel.unrealQuestLines or {}) do
@@ -26973,18 +30432,9 @@ function Client.RenderQuestDialogueTurnIn(frame, turnIn)
     -- titled one.
     local bare = turnIn.bare and true or false
     local titled = bare or type(turnIn.title) == "string"
-    if panel.unrealQuestStatusIcon then
-        pcall(panel.unrealQuestStatusIcon.SetTexture, panel.unrealQuestStatusIcon,
-            ready and layout.ICON_DONE or layout.ICON_MISSING)
-        if titled then
-            Client.HideObject(panel.unrealQuestStatusIcon)
-        else
-            Client.ShowObject(panel.unrealQuestStatusIcon)
-        end
-    end
     if panel.unrealQuestStatusText then
         Client.AnchorQuestDialogue(panel.unrealQuestStatusText, "TOPLEFT", panel, "TOPLEFT",
-            layout.PAD + (titled and 0 or 30), -layout.PAD + 6)
+            layout.PAD, -layout.PAD + 6)
     end
     if bare then
         Text(panel.unrealQuestStatusText, "", maxInnerWidth)
@@ -29571,6 +33021,10 @@ end
 -- (rendering.parent_alpha_not_propagated). Every region is created on first
 -- show only, so a dismissed popup costs nothing.
 --
+-- On the mobile client the text renders larger and wraps further, so the popup
+-- is wider and taller and stacks its two buttons (same sizes in unrealUI and
+-- unrealMap). Client.IsMobile decides.
+--
 -- One local table, not one local per helper: this file's main chunk sits at
 -- Lua's 200-active-local limit, and locals inside do...end still count
 -- toward it (one more and the whole file fails to load, leaving UQ.Client nil).
@@ -29591,6 +33045,25 @@ Support.LAYOUT = {
     SIDE_INSET = 18,
     PAIR_GAP = 19,
 }
+Support.MOBILE = {
+    WIDTH = 420,
+    HEIGHT = 230,
+    TEXT_TOP = 58,
+    TEXT_WIDTH = 372,
+    BUTTON_WIDTH = 300,
+    BUTTON_GAP = 8,
+}
+
+-- IsAndroidClient returns 1 on the Android client
+-- (api.isandroidclient_mobile_check); a missing function, nil or 0 is desktop.
+function Client.IsMobile()
+    local check = Resolve("IsAndroidClient")
+    if not check then
+        return false
+    end
+    local ok, mobile = pcall(check)
+    return ok and mobile and mobile ~= 0 and true or false
+end
 
 -- UnrealUI M.modernWow.metalFrame: the diamond-metal housing cells.
 Support.METAL = {
@@ -29658,13 +33131,14 @@ function Support.Label(parent, template, text)
     return label
 end
 
-function Support.MetalFrame(frame, width, height)
+function Support.MetalFrame(frame, width, height, fillColor)
     local t = Support.METAL
     local aw, ah, s, inset, e = t.atlasWidth, t.atlasHeight, t.scale, t.inset, t.outer
 
     local fill = Support.Texture(frame, "BACKGROUND", Support.PLAIN)
     if fill then
-        pcall(fill.SetVertexColor, fill, t.fill[1], t.fill[2], t.fill[3], t.fill[4])
+        local color = fillColor or t.fill
+        pcall(fill.SetVertexColor, fill, color[1], color[2], color[3], color[4])
         pcall(fill.SetPoint, fill, "TOPLEFT", frame, "TOPLEFT", inset, -inset)
         pcall(fill.SetPoint, fill, "BOTTOMRIGHT", frame, "BOTTOMRIGHT", -inset, inset)
     end
@@ -29715,12 +33189,12 @@ function Support.MetalFrame(frame, width, height)
     Edge(t.right, false, "TOPRIGHT", "BOTTOMRIGHT", -inset + halfR, -reach, -inset + halfR, reach)
 end
 
-function Support.RedButton(parent, text, width, onClick)
+function Support.RedButton(parent, text, width, onClick, name)
     local create = Resolve("CreateFrame")
     if not create then
         return nil
     end
-    local ok, button = pcall(create, "Button", nil, parent)
+    local ok, button = pcall(create, "Button", name, parent)
     if not ok or not button then
         return nil
     end
@@ -29794,9 +33268,185 @@ function Support.RedButton(parent, text, width, onClick)
     return button
 end
 
+-- How far inside the window the housing's inner edge sits, for the header
+-- band (Client.GetSettingsHeaderBand).
+Client.SETTINGS_HOUSING_INSET = Support.METAL.inset
+
+-- The standalone settings window draws its housing and Close button with the
+-- same art (Core/Settings.lua), as unrealMap's own settings window does.
+function Client.ApplyMetalFrame(frame, width, height)
+    if not frame or type(width) ~= "number" or type(height) ~= "number" then
+        return false
+    end
+    Support.MetalFrame(frame, width, height, Support.PLATE.panel)
+    return true
+end
+
+-- unrealUI's settings surfaces (its modules/gamesettings.lua), drawn inside
+-- the metal housing: PANEL_BACKGROUND_COLOR as the window fill (unrealUI's
+-- M.foreverWow.panelBackground, rgb 28,39,48 at its 95%), and Forever's
+-- Options_InnerFrame recessed plate under the page
+-- (media/Textures/Settings/OPTIONS-ATTRIBUTION.md). unrealUI cuts the plate
+-- as a five-slice to keep its category-list seam; this window has no list,
+-- so it is a nine-slice of the rims, corners and the page field only, the
+-- rims 1:1 and the flat field stretched. Texels from unrealUI's
+-- M.foreverWow.options.innerFrame / innerSlice.
+Support.PLATE = {
+    path = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\options-plate",
+    sheet = 1024,
+    originX = 1, originY = 150,
+    width = 886, height = 618,
+    -- Member columns: left rim, page field (past the list seam), right rim.
+    left = 8, fieldLeft = 210, right = 30,
+    top = 8, bottom = 8,
+    panel = { 0.110, 0.153, 0.188, 0.95 },
+}
+
+-- `left` / `top` / `right` / `bottom`: the plate's insets from the frame's
+-- edges. Drawn on ARTWORK, over the fill and under the page's controls.
+function Client.ApplySettingsPlate(frame, left, top, right, bottom)
+    if not frame or type(frame.CreateTexture) ~= "function" then
+        return false
+    end
+    local t = Support.PLATE
+    local function U(texel) return (t.originX + texel) / t.sheet end
+    local function V(texel) return (t.originY + texel) / t.sheet end
+    local columns = {
+        { U(0), U(t.left), t.left },
+        { U(t.fieldLeft), U(t.width - t.right), nil },
+        { U(t.width - t.right), U(t.width), t.right },
+    }
+    local rows = {
+        { V(0), V(t.top), t.top },
+        { V(t.top), V(t.height - t.bottom), nil },
+        { V(t.height - t.bottom), V(t.height), t.bottom },
+    }
+    -- Each piece's frame-relative box: x from the left or right edge, y from
+    -- the top or bottom edge, so the field stretches with the window.
+    local xs = {
+        { "LEFT", left, "LEFT", left + t.left },
+        { "LEFT", left + t.left, "RIGHT", -(right + t.right) },
+        { "RIGHT", -(right + t.right), "RIGHT", -right },
+    }
+    local ys = {
+        { "TOP", -top, "TOP", -(top + t.top) },
+        { "TOP", -(top + t.top), "BOTTOM", bottom + t.bottom },
+        { "BOTTOM", bottom + t.bottom, "BOTTOM", bottom },
+    }
+    local pieces = {}
+    local column = 1
+    while column <= 3 do
+        local row = 1
+        while row <= 3 do
+            local c, r = columns[column], rows[row]
+            local piece = Support.Texture(frame, "ARTWORK", t.path, c[1], c[2], r[1], r[2])
+            if piece then
+                local x, y = xs[column], ys[row]
+                pcall(piece.SetPoint, piece, "TOPLEFT", frame, y[1] .. x[1], x[2], y[2])
+                pcall(piece.SetPoint, piece, "BOTTOMRIGHT", frame, y[3] .. x[3], x[4], y[4])
+                table.insert(pieces, piece)
+            end
+            row = row + 1
+        end
+        column = column + 1
+    end
+    frame.unrealQuestPlate = pieces
+    return true
+end
+
+-- `name` must not contain "-".
+function Client.CreateRedButton(parent, name, text, width, onClick)
+    if not parent then
+        return nil
+    end
+    return Support.RedButton(parent, type(text) == "string" and text or "",
+        width, onClick, name)
+end
+
+-- The square red close X of the same button atlas (512x2048): its normal and
+-- pushed cells, and the bar glow inset by glowInset on hover. unrealMap's
+-- mobile settings header puts it over the window's top-right corner.
+Support.CLOSE = {
+    aspect = 112 / 119,
+    normal = { 299 / 512, 418 / 512, 529 / 2048, 641 / 2048 },
+    pushed = { 299 / 512, 418 / 512, 789 / 2048, 901 / 2048 },
+    highlight = { 15 / 512, 424 / 512, 418 / 2048, 490 / 2048 },
+    glowInset = 4,
+}
+
+-- The X's height over its width, so a caller can size it to a height.
+Client.CORNER_CLOSE_ASPECT = Support.CLOSE.aspect
+
+-- `size` is the width; the height follows the cell's aspect. Raised 20 frame
+-- levels above `parent`, like the header flags, so the drag handle cannot
+-- take its click.
+function Client.CreateCornerCloseButton(parent, name, size, onClick)
+    local create = Resolve("CreateFrame")
+    if not create or not parent or type(size) ~= "number" then
+        return nil
+    end
+    local ok, button = pcall(create, "Button", name, parent)
+    if not ok or not button then
+        return nil
+    end
+    local t = Support.CLOSE
+    pcall(button.SetWidth, button, size)
+    pcall(button.SetHeight, button, size * t.aspect)
+    if type(parent.GetFrameLevel) == "function" then
+        local levelOk, level = pcall(parent.GetFrameLevel, parent)
+        if levelOk and type(level) == "number" then
+            pcall(button.SetFrameLevel, button, level + 20)
+        end
+    end
+    pcall(button.EnableMouse, button, true)
+    pcall(button.RegisterForClicks, button, "LeftButtonUp")
+    local path = Support.BUTTON.path
+    local face = Support.Texture(button, "ARTWORK", path,
+        t.normal[1], t.normal[2], t.normal[3], t.normal[4])
+    if face then
+        pcall(face.SetAllPoints, face, button)
+    end
+    local glow = Support.Texture(button, "OVERLAY", path,
+        t.highlight[1], t.highlight[2], t.highlight[3], t.highlight[4])
+    if glow then
+        pcall(glow.SetPoint, glow, "TOPLEFT", button, "TOPLEFT", t.glowInset, -t.glowInset)
+        pcall(glow.SetPoint, glow, "BOTTOMRIGHT", button, "BOTTOMRIGHT", -t.glowInset, t.glowInset)
+        pcall(glow.SetBlendMode, glow, "ADD")
+        pcall(glow.Hide, glow)
+    end
+    local function Paint(cell, over)
+        if face then
+            pcall(face.SetTexCoord, face, cell[1], cell[2], cell[3], cell[4])
+        end
+        if glow then
+            if over then pcall(glow.Show, glow) else pcall(glow.Hide, glow) end
+        end
+    end
+    pcall(button.SetScript, button, "OnEnter", function() Paint(t.normal, true) end)
+    pcall(button.SetScript, button, "OnLeave", function() Paint(t.normal, false) end)
+    pcall(button.SetScript, button, "OnMouseDown", function() Paint(t.pushed, false) end)
+    pcall(button.SetScript, button, "OnMouseUp", function() Paint(t.normal, false) end)
+    pcall(button.SetScript, button, "OnClick", onClick)
+    return button
+end
+
+-- The same red close X as a face filling `button` (the mobile map marker
+-- card, Quest/MapDrawer.lua). Returns the cell's height/width aspect, or nil
+-- when the texture could not be made.
+function Client.AddMapDrawerCloseFace(button)
+    local t = Support.CLOSE
+    local face = Support.Texture(button, "ARTWORK", Support.BUTTON.path,
+        t.normal[1], t.normal[2], t.normal[3], t.normal[4])
+    if not face then
+        return nil
+    end
+    pcall(face.SetAllPoints, face, button)
+    return t.aspect
+end
+
 -- spec: { title, lines = { { text, gap }, ... }, leftText, rightText,
--- onLeft(), onRight() }: two buttons on one row, each closes the popup before
--- its callback. Returns the popup, hidden. `name` must not contain "-".
+-- onLeft(), onRight() }: two buttons on one row (stacked on mobile, left on
+-- top), each closes the popup before its callback. Returns the popup, hidden. `name` must not contain "-".
 function Client.CreateSupportPopup(name, spec)
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
@@ -29808,13 +33458,17 @@ function Client.CreateSupportPopup(name, spec)
         return nil
     end
     local layout = Support.LAYOUT
+    local mobile = Client.IsMobile() and Support.MOBILE
+    local frameWidth = mobile and mobile.WIDTH or layout.WIDTH
+    local frameHeight = mobile and mobile.HEIGHT or layout.HEIGHT
+    local textWidth = mobile and mobile.TEXT_WIDTH or layout.TEXT_WIDTH
     pcall(frame.Hide, frame)
     pcall(frame.SetFrameStrata, frame, "DIALOG")
-    pcall(frame.SetWidth, frame, layout.WIDTH)
-    pcall(frame.SetHeight, frame, layout.HEIGHT)
+    pcall(frame.SetWidth, frame, frameWidth)
+    pcall(frame.SetHeight, frame, frameHeight)
     pcall(frame.SetPoint, frame, "CENTER", parent, "CENTER", 0, 0)
     pcall(frame.EnableMouse, frame, true)
-    Support.MetalFrame(frame, layout.WIDTH, layout.HEIGHT)
+    Support.MetalFrame(frame, frameWidth, frameHeight)
 
     local title = Support.Label(frame, "GameFontNormalLarge", spec.title or "")
     if title then
@@ -29828,12 +33482,13 @@ function Client.CreateSupportPopup(name, spec)
     while index <= total do
         local line = Support.Label(frame, "GameFontHighlight", lines[index][1])
         if line then
-            pcall(line.SetWidth, line, layout.TEXT_WIDTH)
+            pcall(line.SetWidth, line, textWidth)
             pcall(line.SetJustifyH, line, "CENTER")
             if previous then
                 pcall(line.SetPoint, line, "TOP", previous, "BOTTOM", 0, -(lines[index][2] or 0))
             else
-                pcall(line.SetPoint, line, "TOP", frame, "TOP", 0, -layout.TEXT_TOP)
+                pcall(line.SetPoint, line, "TOP", frame, "TOP", 0,
+                    -(mobile and mobile.TEXT_TOP or layout.TEXT_TOP))
             end
             previous = line
         end
@@ -29841,7 +33496,8 @@ function Client.CreateSupportPopup(name, spec)
     end
 
     local parts = {}
-    local buttonWidth = (layout.WIDTH - 2 * layout.SIDE_INSET - layout.PAIR_GAP) / 2
+    local buttonWidth = mobile and mobile.BUTTON_WIDTH
+        or (layout.WIDTH - 2 * layout.SIDE_INSET - layout.PAIR_GAP) / 2
     local function Answer(callback)
         return function()
             Client.HideSupportPopup(frame)
@@ -29855,8 +33511,14 @@ function Client.CreateSupportPopup(name, spec)
     if not left or not right then
         return nil
     end
-    pcall(left.SetPoint, left, "BOTTOMRIGHT", frame, "BOTTOM", -layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
-    pcall(right.SetPoint, right, "BOTTOMLEFT", frame, "BOTTOM", layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
+    if mobile then
+        pcall(left.SetPoint, left, "BOTTOM", frame, "BOTTOM", 0,
+            layout.BUTTON_BOTTOM + layout.BUTTON_HEIGHT + mobile.BUTTON_GAP)
+        pcall(right.SetPoint, right, "BOTTOM", frame, "BOTTOM", 0, layout.BUTTON_BOTTOM)
+    else
+        pcall(left.SetPoint, left, "BOTTOMRIGHT", frame, "BOTTOM", -layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
+        pcall(right.SetPoint, right, "BOTTOMLEFT", frame, "BOTTOM", layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
+    end
     table.insert(parts, left)
     table.insert(parts, right)
     frame.unrealQuestParts = parts

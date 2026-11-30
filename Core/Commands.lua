@@ -68,6 +68,8 @@ local HELP_KEYS = {
     "CMD_HELP_TRACKER_ZONES",
     "CMD_HELP_TRACKER_RECENT",
     "CMD_HELP_TRACKER_ITEMS",
+    "CMD_HELP_TRACKER_MOBILE",
+    "CMD_HELP_TRACKER_JOURNAL",
     "CMD_HELP_TRACKER_WIDTH",
     "CMD_HELP_TRACKER_HEIGHT",
     "CMD_HELP_TRACKER_UNFOLD",
@@ -1428,6 +1430,34 @@ local function ShowTracker(argument)
         Line(UQ.L("CMD_TRACKER_ITEMS_SET",
             shown and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
         return
+    elseif command == "mobile" then
+        local compact = not (config:Get("trackerMobileCompact") ~= false)
+        local mobile = UQ:GetModule("MobileTracker")
+        if mobile then
+            mobile:SetEnabled(compact)
+        else
+            config:Set("trackerMobileCompact", compact)
+        end
+        Line(UQ.L("CMD_TRACKER_MOBILE_SET",
+            compact and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
+        if not Client.IsMobile() then
+            Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
+        end
+        return
+    elseif command == "journal" then
+        local enabled = not (config:Get("trackerMobileJournal") ~= false)
+        local journal = UQ:GetModule("MobileJournal")
+        if journal then
+            journal:SetEnabled(enabled)
+        else
+            config:Set("trackerMobileJournal", enabled)
+        end
+        Line(UQ.L("CMD_TRACKER_JOURNAL_SET",
+            enabled and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
+        if not Client.IsMobile() then
+            Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
+        end
+        return
     elseif command == "native" then
         local hide = not (config:Get("trackerHideNativeWatch") and true or false)
         config:Set("trackerHideNativeWatch", hide)
@@ -2026,11 +2056,7 @@ local function Handler(message)
     elseif command == "gear" then
         ShowGearAdvisor()
     elseif command == "debug" then
-        local config = UQ:GetModule("Config")
         UQ.debug = not UQ.debug
-        if config then
-            config:Set("debug", UQ.debug)
-        end
         if UQ.debug then
             Line(UQ.L("CMD_DEBUG_ENABLED"))
         else

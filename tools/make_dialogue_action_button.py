@@ -33,7 +33,7 @@ bloom tinted blue, drawn over the normal face while the atlas switches to its
 dedicated hover chevron.
 
 Horde light, Alliance light and Parchment share one red button built from
-`media/Textures/QuestLog/128RedButton.tga` (the quest log's red atlas, 512x2048). Each state is
+`media/Textures/Interface/128RedButton.tga` (the quest log's red atlas, 512x2048). Each state is
 assembled the way the quest log draws it -- left cap from the short button,
 the bar's middle stretched, the bar's own right cap -- at the source height,
 then scaled into `UQ_Red_Action_Button.tga` (no chevron):
@@ -182,7 +182,7 @@ def build_hover(colour):
 
 
 RED_OUTPUT = os.path.join(ROOT, "media", "Textures", "Dialogues")
-RED_SOURCE = os.path.join(ROOT, "media", "Textures", "QuestLog", "128RedButton.tga")
+RED_SOURCE = os.path.join(ROOT, "media", "Textures", "Interface", "128RedButton.tga")
 RED_TARGET = os.path.join(RED_OUTPUT, "UQ_Red_Action_Button.tga")
 RED_HOVER_TARGET = os.path.join(RED_OUTPUT, "UQ_Red_Action_Button_Hover.tga")
 ALLIANCE_LIGHT_OUTPUT = os.path.join(RED_OUTPUT, "AllianceLight")

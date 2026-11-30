@@ -452,6 +452,34 @@ function QuestClicks:RevealOnMap(quest)
     end
 end
 
+-- The mobile map drawer's locate button (Quest/MapDrawer.lua): opens the
+-- zone holding the quest's current work on the map already shown, redraws
+-- the pins for it and raises them -- RevealOnMap's steps without its chat
+-- lines, which the drawer answers on screen. Returns how the view was reached
+-- (MapContext:ShowAreas: "switched", "alreadyViewed"...), or nil.
+function QuestClicks:ShowQuestZone(quest)
+    if not quest or type(quest.questId) ~= "number" then
+        return nil
+    end
+    local areaIds = QuestAreaIds(quest, quest.isComplete == 1)
+    local mapContext = UQ:GetModule("MapContext")
+    local how = nil
+    if table.getn(areaIds) > 0 and mapContext then
+        local shownArea
+        shownArea, how = mapContext:ShowAreas(areaIds)
+        if how == "switched" then
+            mapContext:ParkView(shownArea)
+        end
+    end
+    local pins = UQ:GetModule("WorldMapPins")
+    if pins then
+        pins.dirty = true
+        pins:Refresh()
+        pins:FlashQuest(quest.questId)
+    end
+    return how
+end
+
 -- HUD tracker ----------------------------------------------------------------
 
 function QuestClicks:GetSurface(index)

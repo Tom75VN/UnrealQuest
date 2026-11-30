@@ -364,6 +364,8 @@ function QuestLogTranslation:OnEnable()
         return
     end
     driver:Schedule("questlog.translation", POLL_INTERVAL, function()
-        QuestLogTranslation:Refresh()
+        if not Client.IsQuestLogDragging() then
+            QuestLogTranslation:Refresh()
+        end
     end)
 end

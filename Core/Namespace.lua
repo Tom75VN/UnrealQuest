@@ -19,7 +19,7 @@ UnrealQuest = {}
 local UQ = UnrealQuest
 
 UQ.name = "UnrealQuest"
-UQ.version = "0.6.0"
+UQ.version = "0.7.0"
 
 -- Keep UnrealQuest visually aligned with UnrealUI without creating a runtime
 -- dependency between the two addons. These values mirror UnrealUI's shared
@@ -518,29 +518,55 @@ end
 -- ASCII range (65-90) by hand is locale-independent: any byte >= 128, i.e.
 -- every byte of a multi-byte UTF-8 character, is passed through unchanged and
 -- untouched, while ASCII letters/digits keep the exact old behaviour.
+--
+-- The same fold is done by string.gsub over explicit byte RANGES, which compare
+-- raw bytes and never consult ctype. The former per-byte loop built a table of
+-- one-character strings per call and was measured at 20% of all Lua running on
+-- an idle client (perf.addon_instruction_share_sampling).
+local KEY_DROPPED = "[^0-9A-Za-z\128-\255]"
+
+local function LowerByte(letter)
+    return string.char(string.byte(letter) + 32)
+end
+
+-- Uncached. Index builds use this one: they fold thousands of names once each
+-- and would only push the live names out of the cache below.
+function UQ.FoldName(text)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local key = string.gsub(text, KEY_DROPPED, "")
+    if key == "" then
+        return nil
+    end
+    if string.find(key, "[A-Z]") then
+        key = string.gsub(key, "[A-Z]", LowerByte)
+    end
+    return key
+end
+
+-- Periodic jobs fold the same few quest, zone and unit names several times a
+-- second for the whole session, so answers are kept. Dropped whole at the cap
+-- rather than evicted one by one: a refill costs one fold per live name.
+local MAX_NAME_KEYS = 1000
+local nameKeys = {}
+local nameKeyCount = 0
+
 function UQ.NameKey(text)
     if type(text) ~= "string" then
         return nil
     end
-    local length = string.len(text)
-    local parts = {}
-    local count = 0
-    local index = 1
-    while index <= length do
-        local byte = string.byte(text, index)
-        if byte >= 65 and byte <= 90 then
-            count = count + 1
-            parts[count] = string.char(byte + 32)
-        elseif (byte >= 97 and byte <= 122) or (byte >= 48 and byte <= 57) or byte >= 128 then
-            count = count + 1
-            parts[count] = string.char(byte)
+    local key = nameKeys[text]
+    if key == nil then
+        key = UQ.FoldName(text) or false
+        if nameKeyCount >= MAX_NAME_KEYS then
+            nameKeys = {}
+            nameKeyCount = 0
         end
-        index = index + 1
+        nameKeys[text] = key
+        nameKeyCount = nameKeyCount + 1
     end
-    if count == 0 then
-        return nil
-    end
-    return table.concat(parts)
+    return key or nil
 end
 
 function UQ.Count(list)

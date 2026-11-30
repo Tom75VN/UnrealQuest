@@ -116,6 +116,10 @@ local ARC_ALPHA_AT_TARGET = 0.35
 local ETA_INTERVAL = 3
 local ETA_MIN_SPEED = 0.5
 
+-- Gap under the top screen edge for the dial pinned there on the mobile
+-- client, in the dial's own units.
+local PINNED_TOP_GAP = 8
+
 -- The arc is 512x257; the arrow region is square. These are the authored
 -- dimensions before BASE_RENDER_SCALE is applied.
 local DIAL_WIDTH = 220
@@ -224,6 +228,12 @@ function Navigator:Hide(reason)
     end
 end
 
+-- On the mobile client the dial is fixed at the top middle of the screen: no
+-- drag, no unrealUI anchor, and the saved (desktop) position is left alone.
+function Navigator:IsPinned()
+    return Client.IsMobile()
+end
+
 function Navigator:GetFrame()
     if self.frame or self.createFailed then
         return self.frame
@@ -235,6 +245,8 @@ function Navigator:GetFrame()
     if not self.frame then
         self.createFailed = true
         UQ:Debug("navigator could not be created")
+    elseif self:IsPinned() then
+        Client.RemoveNavigatorDrag(self.frame)
     elseif not Client.SetNavigatorDrag(self.frame, function()
         Navigator:StartDrag()
     end, function()
@@ -296,7 +308,8 @@ end
 -- registration would repeat unrealUI's error on every tick. The navigator's own
 -- saved anchor is the mover's default, so the dial opens where it was.
 function Navigator:RegisterHostMover()
-    if self.hostMoverTried or self.createFailed or not Client.HasUnrealUIMovers() then
+    if self.hostMoverTried or self.createFailed or self:IsPinned()
+        or not Client.HasUnrealUIMovers() then
         return self.hostMover
     end
     local frame = self:GetFrame()
@@ -938,7 +951,7 @@ function Navigator:RefreshArrow()
             -- The saved anchor left the dial off screen (a position stored
             -- mirrored by an earlier release, or a smaller screen); keep the
             -- on-screen one it was pulled back to.
-            local store = moved and Config()
+            local store = moved and not self:IsPinned() and Config()
             if store then
                 store:Set("navigatorX", placedX)
                 store:Set("navigatorY", placedY)
@@ -978,6 +991,9 @@ function Navigator:Placement()
     local relativePoint = config and config:Get("navigatorRelativePoint")
     if type(scale) ~= "number" or scale < 0.5 or scale > 2.5 then
         scale = 1
+    end
+    if self:IsPinned() then
+        return 0, -PINNED_TOP_GAP, scale * BASE_RENDER_SCALE, "TOP", "TOP"
     end
     -- Offsets are in the dial's own units, so the sanity bound scales with it.
     local limitX, limitY = Client.GetNavigatorOffsetLimits(scale * BASE_RENDER_SCALE)

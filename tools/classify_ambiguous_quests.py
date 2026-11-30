@@ -23,6 +23,29 @@ DATABASE = ROOT / "Database"
 JSON_PATH = ROOT / "tools" / "ambiguous_quests.json"
 REPORT_PATH = ROOT / "docs" / "AMBIGUOUS-QUESTS.md"
 
+# Text tables ship as packed strings (tools/pack_database.py).
+UNPACK = r"""
+local function Field(text)
+    if text == "\\-" then return nil end
+    return (string.gsub(text, "\\\\", "\\"))
+end
+for key, packed in pairs(UnrealQuestData.packed) do
+    local rows = {}
+    local quest = string.find(key, "^quests_")
+    for id, text in string.gmatch(packed, "([0-9]+)\t([^\r\n]*)") do
+        if quest then
+            local _, _, title, objectives, description =
+                string.find(text, "^([^\t]*)\t([^\t]*)\t(.*)$")
+            rows[tonumber(id)] = { T = Field(title), O = Field(objectives),
+                D = Field(description) }
+        else
+            rows[tonumber(id)] = Field(text)
+        end
+    end
+    UnrealQuestData[key] = rows
+end
+"""
+
 RACES = {
     1: "Human",
     2: "Orc",
@@ -534,6 +557,7 @@ def load_database() -> tuple[object, object, list[str], list[Path]]:
     runtime = lupa.LuaRuntime(unpack_returned_tuples=True)
     for path in source_files:
         runtime.execute(path.read_text(encoding="utf-8"))
+    runtime.execute(UNPACK)
     database = runtime.globals().UnrealQuestData
     return database, database["quests"], locales, source_files
 

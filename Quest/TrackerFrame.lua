@@ -769,6 +769,96 @@ local function IsOtherZone(quest, zone, where)
     return true
 end
 
+-- The continent half of the drawer's test: work in any of the continent's
+-- zones, else (no map answer) a quest log header naming one of them or a
+-- subzone of one. A missing header stays listed, as in IsOtherZone.
+local function IsOnContinent(quest, continent, setKey)
+    local presence = ZonePresence()
+    if presence and presence.HasPointsInAreas then
+        local hasPoints = presence:HasPointsInAreas(quest, continent.areaIds, setKey)
+        if hasPoints ~= nil then
+            return hasPoints
+        end
+    end
+    local zone = quest.zone
+    if type(zone) ~= "string" or zone == "" then
+        return true
+    end
+    local zoneKey = UQ.NameKey(zone)
+    if not zoneKey or continent.zoneKeys[zoneKey] then
+        return true
+    end
+    local parentKey = HeaderParentKey(zone, zoneKey)
+    return parentKey and continent.zoneKeys[parentKey] and true or false
+end
+
+-- For the mobile map drawer's quest list (Quest/MapDrawer.lua): the
+-- same two-question test as the current-zone filter, against the zone the
+-- open map shows; on a continent view, against every zone of that continent
+-- (user request 2026-11-29); else where the player stands. Returns a
+-- predicate, the zone's name (a continent: "continent:<n>") and true on a
+-- continent view (the drawer then groups its rows under their quest-log
+-- headers), or nil when no zone can be named (the tab then lists everything,
+-- as the filter does).
+function TrackerFrame:GetZoneQuestTest()
+    local mapContext = MapContext()
+    local zoneKey, areaId, how, instanceMap, name = nil, nil, nil, nil, nil
+    if mapContext then
+        local viewedAreaId, report = mapContext:GetViewedZone()
+        local viewedName = report and report.mapZoneName
+        if type(viewedAreaId) == "number" and type(viewedName) == "string"
+            and viewedName ~= "" then
+            zoneKey, areaId, how, name = UQ.NameKey(viewedName), viewedAreaId, "viewedMap", viewedName
+        end
+    end
+    if not zoneKey and mapContext and mapContext.GetViewedContinent then
+        local continent = mapContext:GetViewedContinent()
+        if continent and table.getn(continent.areaIds) > 0 then
+            local setKey = "continent:" .. tostring(continent.continent)
+            return function(quest)
+                return IsOnContinent(quest, continent, setKey)
+            end, setKey, true
+        end
+    end
+    if not zoneKey then
+        zoneKey, areaId, how, instanceMap = ResolveZone()
+        name = self.currentZoneName
+    end
+    if not zoneKey then
+        return nil
+    end
+    local where = {
+        zoneKey = zoneKey,
+        areaId = areaId,
+        inInstance = how == "instance",
+        instanceMap = instanceMap,
+    }
+    return function(quest)
+        return not IsOtherZone(quest, quest.zone, where)
+    end, name
+end
+
+-- For the mobile quest journal's Zone tab (Quest/MobileJournal.lua): the
+-- current-zone filter's test against the zone ResolveZone names (where the
+-- player stands: the journal closes the map), whatever the filter option
+-- says. Returns a predicate and the zone's name, or nil when no zone can be
+-- named (the tab then lists everything, as the filter does).
+function TrackerFrame:GetCurrentZoneQuestTest()
+    local zoneKey, areaId, how, instanceMap = ResolveZone()
+    if not zoneKey then
+        return nil
+    end
+    local where = {
+        zoneKey = zoneKey,
+        areaId = areaId,
+        inInstance = how == "instance",
+        instanceMap = instanceMap,
+    }
+    return function(quest)
+        return not IsOtherZone(quest, quest.zone, where)
+    end, self.currentZoneName
+end
+
 -- True only when the option asks for automatic folding and the live quest
 -- model proves that every objective is still at zero. A counterless line is
 -- undecidable and stays expanded; otherwise talk, exploration or
@@ -1656,6 +1746,10 @@ local function OnQuestRowClick(row, first)
         -- SelectQuestLogEntry is documented to clear the selection rather than
         -- error when handed a bad index, and the model's index can be one poll
         -- interval stale, so a miss is harmless.
+        local journal = UQ:GetModule("MobileJournal")
+        if journal and journal:Open(quest, "trackerWindow") then
+            return
+        end
         Client.SelectQuestLogEntry(quest.index)
         Client.OpenQuestLog()
         return
@@ -2294,7 +2388,7 @@ function TrackerFrame:Refresh()
                 questCount, completed, true)
             self.mapDirty = false
             self.mapInitialized = true
-            Client.ShowObject(self.mapWindow)
+            self:ShowMapCopy()
         end
         return
     end
@@ -2306,10 +2400,28 @@ function TrackerFrame:Refresh()
     if self.hostAnchor then
         self:SyncHostAnchor()
     end
-    Client.ShowObject(window)
-    if drawMap then
-        Client.ShowObject(self.mapWindow)
+    -- On the mobile client the compact panel (Quest/MobileTracker.lua) stands
+    -- in for this HUD window, and the map drawer (Quest/MapDrawer.lua) for the
+    -- map copy.
+    local mobile = UQ:GetModule("MobileTracker")
+    if mobile and mobile:IsActive() then
+        Client.HideObject(window)
+    else
+        Client.ShowObject(window)
     end
+    if drawMap then
+        self:ShowMapCopy()
+    end
+end
+
+-- The map copy, unless the mobile map drawer stands in for it.
+function TrackerFrame:ShowMapCopy()
+    local drawer = UQ:GetModule("MapDrawer")
+    if drawer and drawer.IsActive and drawer:IsActive() then
+        Client.HideObject(self.mapWindow)
+        return
+    end
+    Client.ShowObject(self.mapWindow)
 end
 
 -- Refreshes after Tracker clears the quest and zone folds for a newly tracked

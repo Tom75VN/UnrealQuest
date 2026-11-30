@@ -288,6 +288,8 @@ function QuestLogRewards:OnEnable()
         return
     end
     driver:Schedule("questlog.rewards", POLL_INTERVAL, function()
-        QuestLogRewards:Refresh()
+        if not Client.IsQuestLogDragging() then
+            QuestLogRewards:Refresh()
+        end
     end)
 end

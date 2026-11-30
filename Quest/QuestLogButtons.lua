@@ -97,8 +97,8 @@ Classic WoW and when unrealUI is not installed.
 
 Two looks, chosen on every poll by Client.UsesQuestLogTexturedButtons. With
 unrealUI absent, or hosting its modern-wow theme, the buttons wear authored
-art: Show and Track the red button (media/Textures/QuestLog/128RedButton), Following the
-gold-rimmed red one (media/Textures/QuestLog/128GoldRedButton), each a three-slice skin with a
+art: Show and Track the red button (media/Textures/Interface/128RedButton), Following the
+gold-rimmed red one (media/Textures/Interface/128GoldRedButton), each a three-slice skin with a
 recessed hover state -- see Client.SetQuestLogButtonSkin for the atlas layout
 and the evidence behind drawing it that way. Every other unrealUI theme keeps
 the flat look below.
@@ -390,6 +390,14 @@ local FLAG_NAME_PREFIX = "UnrealQuestLogLanguageFlag"
 -- On unrealUI's Dragonflight Quest Log the right page's art leaves the row too
 -- close to the page edge, so the whole row sits this far further left there.
 local MODERN_WOW_FLAG_SHIFT_X = 29
+-- On desktop that spread has a plain header strip above the page, 34 to 66 down
+-- the 676x440 window and ending at 666 across. The row is centred in its height
+-- at its right end, off the category artwork, and drawn larger.
+local HEADER_FLAG_WIDTH = 20
+local HEADER_FLAG_HEIGHT = 15
+local HEADER_FLAG_GAP = 4
+local HEADER_FLAG_INSET_X = -16
+local HEADER_FLAG_INSET_Y = -42
 
 -- Client.PlaceQuestLogFlag with the host-design nudge applied. The design is
 -- read per placement, so a host that initialises late still moves the row on
@@ -429,12 +437,19 @@ local function RefreshFlags(quest)
     if quest and DetailScrolledAwayFromTop() then
         quest = nil
     end
+    local header = Client.UsesModernWowQuestLog() and not Client.IsMobile()
     flags:Refresh({
         key = FLAG_ROW_KEY,
         namePrefix = FLAG_NAME_PREFIX,
         quest = quest,
-        anchor = Client.GetQuestLogDetailAnchor(),
-        place = PlaceQuestLogFlag,
+        anchor = header and Client.GetQuestLogHeaderAnchor()
+            or Client.GetQuestLogDetailAnchor(),
+        place = header and Client.PlaceQuestLogFlag or PlaceQuestLogFlag,
+        width = header and HEADER_FLAG_WIDTH or nil,
+        height = header and HEADER_FLAG_HEIGHT or nil,
+        gap = header and HEADER_FLAG_GAP or nil,
+        insetX = header and HEADER_FLAG_INSET_X or nil,
+        insetY = header and HEADER_FLAG_INSET_Y or nil,
         translation = Translation(),
         onChanged = function()
             QuestLogButtons:Refresh()
@@ -622,6 +637,8 @@ function QuestLogButtons:OnEnable()
         return
     end
     driver:Schedule("questlog.buttons", POLL_INTERVAL, function()
-        QuestLogButtons:Refresh()
+        if not Client.IsQuestLogDragging() then
+            QuestLogButtons:Refresh()
+        end
     end)
 end

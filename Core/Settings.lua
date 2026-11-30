@@ -44,7 +44,9 @@ local TAB_ID = "unrealquest"
 local TAB_LABEL = "UnrealQuest"
 local SETTINGS_LOGO_TEXTURE =
     "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\uQ_logo"
-local SETTINGS_LOGO_SIZE = 20
+-- The standalone header's logo: 26, up from 20 with the taller header
+-- (user request, 2026-11-30).
+local SETTINGS_LOGO_SIZE = 26
 -- The submenu's four pages, one per section of the page. Under a settings group
 -- TAB_ID names the group, and these name the rows inside it.
 local GENERAL_PAGE_ID = TAB_ID .. ".general"
@@ -79,6 +81,8 @@ local WINDOW_NAME = "UnrealQuestSettings"
 local HANDLE_NAME = "UnrealQuestSettingsHandle"
 local CONTENT_NAME = "UnrealQuestSettingsContent"
 local CLOSE_NAME = "UnrealQuestSettingsClose"
+local CORNER_CLOSE_NAME = "UnrealQuestSettingsHeaderClose"
+local CLOSE_BUTTON_WIDTH = 100
 local MINIMAP_BUTTON_NAME = "UnrealQuestMinimapButton"
 
 -- Sized so the content box the page is handed matches the one unrealUI's panel
@@ -115,12 +119,9 @@ Settings.mobSearchPage = 1
 -- The settings button beside the minimap, and what it ended up anchored to.
 -- Built straight away while the host poll runs so a standalone install never
 -- makes the player wait through the full late-unrealUI grace period. If
--- unrealUI is found, its own identical button takes over and this one hides.
+-- unrealUI is found, its own button takes over and this one hides.
 Settings.minimapButton = nil
 Settings.minimapAnchor = nil
--- The language flags in the standalone window's header, and nothing at all in
--- the unrealUI host: see BuildLanguageSelector.
-Settings.languageButtons = {}
 
 local function Config()
     return UQ:GetModule("Config")
@@ -222,6 +223,8 @@ local INTERNAL_TAB_HEIGHT = 20
 local INTERNAL_TAB_ADVANCE = 27
 -- Four tabs and their 6px gaps share the text width.
 local INTERNAL_TAB_WIDTH = math.floor((TEXT_WIDTH - 6 * 3) / 4)
+-- A five-tab strip's per-label padding, in characters (see BuildPage).
+local TAB_LABEL_PAD = 6
 local MOB_MIN_ROWS_PER_PAGE = 9
 -- Rows held back from the height-derived count: the measured host height
 -- overstates the drawable area, and without them the pager falls below the
@@ -297,6 +300,136 @@ local MOB_BOTTOM_MARGIN = 4
 -- report a laid-out FontString's height. Deliberately narrow, so the estimate
 -- errs towards more lines and controls crowd rather than overlap.
 local ESTIMATED_GLYPH_WIDTH = 5.6
+
+-- Mobile layout -------------------------------------------------------------
+--
+-- On the mobile client the standalone window fills the screen and the page is
+-- laid out at a larger scale: every metric above, and every literal offset in
+-- the section builders (through SX / SY), is multiplied once before the page
+-- is built. The mobile font draws about 1.5x the desktop line height (19
+-- against 13 units, user screenshot 2026-11-29); LAYOUT_Y goes past that, up
+-- to MOBILE_LAYOUT_SCALE, for roomier rows (user request, 2026-11-29: bigger
+-- on mobile), held to what the screen's height allows. The touch controls
+-- grow MOBILE_CONTROL_BOOST more than the rows. LAYOUT_X spreads the same
+-- columns over the screen's width. Both stay 1 on desktop and under unrealUI,
+-- whose window hands the page its own fixed box.
+local MOBILE_LAYOUT_SCALE = 2
+local MOBILE_CONTROL_BOOST = 1.1
+-- Text and rows reach 2x only if the tallest section fits the screen at 2x
+-- (user request, 2026-11-29: twice as big). The mobile page splits General's
+-- world map half into a tab of its own (SPLIT_WORLD_MAP), which leaves this
+-- as the tallest section in desktop units, and the factor is the screen's
+-- height over it.
+local MOBILE_DESIGN_HEIGHT = 340
+local SPLIT_WORLD_MAP = false
+-- The standalone window shows the addon's language choice on General
+-- (BuildWindow decides, before the page is built).
+local LANGUAGE_IN_PAGE = false
+-- The full-screen window has no footer (its corner X closes it): only this
+-- margin under the page.
+local FULL_SCREEN_FOOTER = 12
+-- Left and right of the page on the full-screen window (user request,
+-- 2026-11-29: padding on the sides), in place of the desktop 12.
+local FULL_SCREEN_PADDING = 40
+-- The mobile tab strip, in desktop units before the factor, and its floors
+-- in screen units: tab height, and label height (desktop GameFontNormal is 12).
+local MOBILE_TAB_HEIGHT = 28
+local MOBILE_TAB_MIN_HEIGHT = 48
+local MOBILE_TAB_TEXT = 13
+local MOBILE_TAB_MIN_TEXT = 22
+local LAYOUT_X, LAYOUT_Y = 1, 1
+
+-- Horizontal and vertical page offsets at the current layout scale. Floored,
+-- so a scaled page never ends up taller than its scaled box.
+local function SX(value)
+    return math.floor(value * LAYOUT_X)
+end
+
+local function SY(value)
+    return math.floor(value * LAYOUT_Y)
+end
+
+-- Once per session, from the full-screen window's content box. Returns the
+-- vertical factor the widgets are scaled by.
+local function ApplyMobileLayout(contentWidth, contentHeight)
+    if LAYOUT_X ~= 1 or LAYOUT_Y ~= 1 then
+        return LAYOUT_Y
+    end
+    local textWidth = contentWidth - (CONTENT_WIDTH - TEXT_WIDTH)
+    local factorX = textWidth / TEXT_WIDTH
+    local factorY = contentHeight / MOBILE_DESIGN_HEIGHT
+    if factorY > MOBILE_LAYOUT_SCALE then
+        factorY = MOBILE_LAYOUT_SCALE
+    end
+    if factorX < 1 or factorY < 1 then
+        return 1
+    end
+    LAYOUT_X, LAYOUT_Y = factorX, factorY
+    CONTENT_WIDTH, CONTENT_HEIGHT, TEXT_WIDTH = contentWidth, contentHeight, textWidth
+    SPLIT_WORLD_MAP = true
+    -- Text grows with the rows: 2x the desktop template at the full factor.
+    Client.SetSettingsTextScale(factorY)
+
+    local controlScale = factorY * MOBILE_CONTROL_BOOST
+    Client.ScaleSettingsWidgets(controlScale)
+    local checkbox = Client.GetSettingsCheckboxSize()
+    if type(checkbox) ~= "number" then
+        checkbox = SY(14)
+    end
+
+    HEADING_ADVANCE = SY(HEADING_ADVANCE)
+    BODY_LINE_HEIGHT = SY(BODY_LINE_HEIGHT)
+    CHECKBOX_ADVANCE = SY(CHECKBOX_ADVANCE)
+    CHECKBOX_LABEL_GAP = checkbox + 6
+    RANK_COLUMN = SX(RANK_COLUMN)
+    RANK_LABEL_WIDTH = RANK_COLUMN - CHECKBOX_LABEL_GAP
+    PAIR_COLUMN_RIGHT = SX(PAIR_COLUMN_RIGHT)
+    SLIDER_ADVANCE = SY(SLIDER_ADVANCE)
+    RULE_ADVANCE = SY(RULE_ADVANCE)
+    BUTTON_WIDTH = SX(BUTTON_WIDTH)
+    BUTTON_HEIGHT = SY(BUTTON_HEIGHT)
+    ROW_GAP = SY(ROW_GAP)
+    NOTE_INDENT = SY(NOTE_INDENT)
+    RADIO_INLINE_WIDTH = SX(RADIO_INLINE_WIDTH)
+    DROPDOWN_WIDTH = SX(DROPDOWN_WIDTH)
+    DROPDOWN_HEIGHT = math.floor(DROPDOWN_HEIGHT * controlScale + 0.5)
+    TAB_TOP_GAP = SY(TAB_TOP_GAP)
+    -- Taller tabs with bigger labels than the 2x rows (user request,
+    -- 2026-11-29), never below a finger's size on a small screen, where the
+    -- factor is smaller.
+    INTERNAL_TAB_HEIGHT = math.max(SY(MOBILE_TAB_HEIGHT), MOBILE_TAB_MIN_HEIGHT)
+    INTERNAL_TAB_ADVANCE = INTERNAL_TAB_HEIGHT + SY(INTERNAL_TAB_ADVANCE - 20)
+    -- Five tabs here: World map has its own.
+    INTERNAL_TAB_WIDTH = math.floor((TEXT_WIDTH - 6 * 4) / 5)
+    -- The full-screen box is measured exactly, unlike unrealUI's taller canvas
+    -- the reserved and extra rows correct for: the creature list fills it,
+    -- however few rows that leaves.
+    MOB_MIN_ROWS_PER_PAGE = 4
+    MOB_RESERVED_ROWS = 0
+    MOB_EXTRA_ROWS = 0
+    MOB_ROW_HEIGHT = SY(MOB_ROW_HEIGHT)
+    MOB_ROW_ADVANCE = MOB_ROW_HEIGHT
+    MOB_TABLE_GAP = SY(MOB_TABLE_GAP)
+    MOB_LIST_WIDTH = SX(MOB_LIST_WIDTH)
+    -- The search field's own height, which Client.ScaleSettingsWidgets rounds.
+    MOB_SEARCH_FIELD_HEIGHT = math.floor(MOB_SEARCH_FIELD_HEIGHT * controlScale + 0.5)
+    MOB_SEARCH_ADVANCE = SY(MOB_SEARCH_ADVANCE)
+    MOB_FIELD_GAP = SX(MOB_FIELD_GAP)
+    MOB_ZONE_FIELD_WIDTH = SX(MOB_ZONE_FIELD_WIDTH)
+    MOB_CLEAR_SIZE = SY(MOB_CLEAR_SIZE)
+    MOB_TRACKED_GAP = SY(MOB_TRACKED_GAP)
+    MOB_TRACKED_INSET = SY(MOB_TRACKED_INSET)
+    MOB_TRACKED_TEXT_INDENT = SY(MOB_TRACKED_TEXT_INDENT)
+    MOB_TRACKED_HEIGHT = MOB_CLEAR_SIZE + MOB_TRACKED_INSET * 2
+    MOB_TRACKED_ADVANCE = MOB_TRACKED_HEIGHT + MOB_TRACKED_GAP * 2
+    MOB_TRACKED_TEXT_DROP = SY(MOB_TRACKED_TEXT_DROP)
+    MOB_PAGING_ADVANCE = SY(MOB_PAGING_ADVANCE)
+    MOB_PAGER_HEIGHT = SY(MOB_PAGER_HEIGHT)
+    MOB_STATUS_ADVANCE = BODY_LINE_HEIGHT + 4
+    MOB_BOTTOM_MARGIN = SY(MOB_BOTTOM_MARGIN)
+    ESTIMATED_GLYPH_WIDTH = ESTIMATED_GLYPH_WIDTH * factorY
+    return factorY
+end
 
 local function TextHeight(region, text, width)
     local measured = Client.GetObjectHeight(region)
@@ -395,7 +528,7 @@ local function NewPage(parent)
     -- `marginTop` moves one title down inside its existing reserved band. The
     -- page is already at the fixed height shared by both non-scrolling hosts,
     -- so this creates visual separation without growing the complete page.
-    page.Heading = function(text, marginTop)
+    page.Heading = function(text, marginTop, left)
         local inset = type(marginTop) == "number" and marginTop or 0
         if inset < 0 then
             inset = 0
@@ -403,7 +536,7 @@ local function NewPage(parent)
             inset = HEADING_ADVANCE
         end
         local region = page.Add(Client.CreateSettingsHeading(page.parent, text,
-            0, page.y - inset))
+            type(left) == "number" and left or 0, page.y - inset))
         page.y = page.y - HEADING_ADVANCE
         return region
     end
@@ -661,48 +794,52 @@ local function NewPage(parent)
 
     -- One setting, several mutually exclusive values, as a titled dropdown:
     -- page.Radio's contract (same `options` shape, the stored setting is the
-    -- single source of truth) in one row instead of one row per value. unrealUI's
-    -- U.CreateDropdown when it hosts the page, Client.CreateSettingsDropdown
-    -- otherwise; both hand back SetPoint / SetValue and a uuiSetShown.
-    page.Dropdown = function(key, title, options, width)
+    -- single source of truth) in one row instead of one row per value. Always
+    -- Client.CreateSettingsDropdown, under either host: it draws the game
+    -- settings window's own dropdown art, which unrealUI's flat
+    -- U.CreateDropdown does not, and it can draw an option's `icon` (a
+    -- language flag) before its label. It hands back SetPoint / SetValue and a
+    -- uuiSetShown, the contract both hosts show and hide it through.
+    -- `binding`, optional: { get = fn, set = fn(value) } for a value that is
+    -- not a config key (the addon's language).
+    page.Dropdown = function(key, title, options, width, binding)
         if title then
             page.Body(title)
+        end
+        local function Current()
+            if binding then
+                return binding.get()
+            end
+            return Setting(key)
         end
         width = width or DROPDOWN_WIDTH
         local items = {}
         local index = 1
         while index <= table.getn(options) do
-            items[index] = { value = options[index].value, text = options[index].label }
+            items[index] = { value = options[index].value, text = options[index].label,
+                icon = options[index].icon }
             index = index + 1
         end
         local function OnChange(value)
-            Store(key, value)
+            if binding then
+                binding.set(value)
+            else
+                Store(key, value)
+            end
             page.Refresh()
         end
-        local control
-        local createDropdown = HostComponent("CreateDropdown")
-        if createDropdown then
-            control = createDropdown(page.parent, {
-                name = WidgetName(key),
-                items = items,
-                width = width,
-                height = DROPDOWN_HEIGHT,
-                value = Setting(key),
-                onChange = OnChange,
-            })
-        end
-        if not control then
-            control = Client.CreateSettingsDropdown(page.parent, WidgetName(key),
-                width, items, OnChange)
-        end
+        local control = Client.CreateSettingsDropdown(page.parent, WidgetName(key),
+            width, items, OnChange)
         if not control then
             return nil
         end
-        control.SetPoint("TOPLEFT", page.parent, "TOPLEFT", NOTE_INDENT, page.y)
+        -- Flush left under its title (user request, 2026-11-30): the bed's
+        -- overhang is all soft shadow, so its rim lines up with the text.
+        control.SetPoint("TOPLEFT", page.parent, "TOPLEFT", 0, page.y)
         page.Add(control)
         page.y = page.y - DROPDOWN_HEIGHT - ROW_GAP
         page.Sync(function()
-            control.SetValue(Setting(key), false)
+            control.SetValue(Current(), false)
         end)
         return control
     end
@@ -744,9 +881,9 @@ local function NewPage(parent)
     -- callers submit through a separate Button.
     page.Input = function(key, left, width, advance)
         local control = Client.CreateSettingsEditBox(page.parent, WidgetName(key),
-            left or 0, page.y, width, 25)
+            left or 0, page.y, width, SY(25))
         page.Add(control)
-        page.y = page.y - (type(advance) == "number" and advance or 29)
+        page.y = page.y - (type(advance) == "number" and advance or SY(29))
         return control
     end
 
@@ -803,7 +940,7 @@ local function NewPage(parent)
         end
 
         layout = layout or {}
-        local width = type(layout.width) == "number" and layout.width or 260
+        local width = type(layout.width) == "number" and layout.width or SX(260)
         local left = type(layout.left) == "number" and layout.left or 0
         local advance = type(layout.advance) == "number" and layout.advance or SLIDER_ADVANCE
         local slider = createSlider(page.parent, {
@@ -819,12 +956,12 @@ local function NewPage(parent)
         if not slider then
             return nil
         end
-        slider.SetPoint("TOPLEFT", page.parent, "TOPLEFT", left, page.y - 18)
+        slider.SetPoint("TOPLEFT", page.parent, "TOPLEFT", left, page.y - SY(18))
         page.Add(slider)
         page.y = page.y - advance
 
         liveEntry = { key = key, control = slider, onLive = onLive,
-            last = slider.current }
+            last = slider.current, parent = page.parent }
         -- One binding per setting: a rebuilt slider replaces the one an earlier
         -- build of the same setting left behind, so a stale control is never
         -- read back into the store alongside the live one.
@@ -912,6 +1049,11 @@ end
 -- to fit its box by width, so the page frame's width is the drawn width there
 -- too; it is only the HEIGHT that overstates the visible area (AvailableHeight).
 local function MobListWidth(parent)
+    -- The mobile full-screen page: the scaled list width, centred by the
+    -- section (MobListLeft) rather than stretched over the whole screen.
+    if LAYOUT_X ~= 1 then
+        return math.min(MOB_LIST_WIDTH, CONTENT_WIDTH)
+    end
     local width = Client.GetObjectWidth(parent)
     if type(width) ~= "number" then
         return MOB_LIST_WIDTH
@@ -921,6 +1063,20 @@ local function MobListWidth(parent)
         return MOB_LIST_WIDTH
     end
     return width
+end
+
+-- Where the creature finder's block starts: centred in the content box on the
+-- mobile full-screen page (user request, 2026-11-29), at the left edge on
+-- desktop and under unrealUI.
+local function MobListLeft(listWidth)
+    if LAYOUT_X == 1 then
+        return 0
+    end
+    local left = math.floor((CONTENT_WIDTH - listWidth) / 2)
+    if left < 0 then
+        return 0
+    end
+    return left
 end
 
 -- The General section: every stored option.
@@ -958,29 +1114,75 @@ local function BuildGeneralSection(page)
             if tracker then
                 tracker:ApplyBackgroundOpacity(value)
             end
-        end, { width = 160, advance = 0 })
+        end, { width = SX(160), advance = 0 })
     page.y = rowTop
+    -- The right-hand column of the three rows below starts here.
+    local column = SX(250)
     page.Slider("rareAlertRange", UQ.L("SETTINGS_RARE_ALERT_RANGE"), 20, 500, 1,
-        nil, { left = 250, width = 160, advance = 52 })
+        nil, { left = column, width = SX(160), advance = SY(52) })
 
     page.Checkbox("trackerCurrentZoneOnly", UQ.L("SETTINGS_TRACKER_CURRENT_ZONE"),
-        nil, { width = 230, advance = 0 })
+        nil, { width = SX(230), advance = 0 })
     page.Checkbox("rareAlertRares", UQ.L("SETTINGS_RARE_ALERT_RARES"),
-        nil, { left = 250, width = RANK_LABEL_WIDTH, advance = 0 })
+        nil, { left = column, width = RANK_LABEL_WIDTH, advance = 0 })
     page.Checkbox("rareAlertElites", UQ.L("SETTINGS_RARE_ALERT_ELITES"),
-        nil, { left = 250 + RANK_COLUMN, width = RANK_LABEL_WIDTH, advance = 0 })
+        nil, { left = column + RANK_COLUMN, width = RANK_LABEL_WIDTH, advance = 0 })
     page.Checkbox("rareAlertBosses", UQ.L("SETTINGS_RARE_ALERT_BOSSES"),
-        nil, { left = 250 + RANK_COLUMN * 2,
-               width = TEXT_WIDTH - (250 + RANK_COLUMN * 2) - CHECKBOX_LABEL_GAP,
+        nil, { left = column + RANK_COLUMN * 2,
+               width = TEXT_WIDTH - (column + RANK_COLUMN * 2) - CHECKBOX_LABEL_GAP,
                advance = CHECKBOX_ADVANCE })
     local row2Top = page.y
     page.Checkbox("trackerHideUnstartedQuests", UQ.L("SETTINGS_TRACKER_HIDE_UNSTARTED"),
-        nil, { width = 230, advance = 0 })
+        nil, { width = SX(230), advance = 0 })
     page.y = row2Top
     page.Checkbox("trackerProgressBar", UQ.L("SETTINGS_TRACKER_PROGRESS_BAR"),
-        nil, { left = 250, width = TEXT_WIDTH - 250, advance = CHECKBOX_ADVANCE })
+        nil, { left = column, width = TEXT_WIDTH - column, advance = CHECKBOX_ADVANCE })
 
-    page.Heading(UQ.L("SETTINGS_HEADING_WORLD_MAP"), 7)
+    -- The addon's language (user request, 2026-11-29: a dropdown here instead
+    -- of the header flags), only in the standalone window: with unrealUI the
+    -- language is set there and UQ.SetLanguage refuses a second writer. Each
+    -- entry starts with its ASCII code, so a player who landed in a language
+    -- the client font cannot draw still finds the way back. Text already on
+    -- screen is not retranslated: the chat line asks for a /reload, printed
+    -- in the language just chosen.
+    if LANGUAGE_IN_PAGE then
+        page.Gap(ROW_GAP)
+        local options = {}
+        local languages = UQ.GetLanguages()
+        local index = 1
+        while index <= table.getn(languages) do
+            local entry = languages[index]
+            -- The flag before the text; a language without artwork keeps
+            -- the ASCII code alone (UQ.FlagTexture returns nil).
+            options[index] = { value = entry.code, label = entry.short .. "  " .. entry.label,
+                icon = UQ.FlagTexture(entry.code) }
+            index = index + 1
+        end
+        page.Dropdown("language", UQ.L("SETTINGS_LANGUAGE"), options, nil, {
+            get = function()
+                return UQ.GetLanguage()
+            end,
+            set = function(code)
+                if not UQ.SetLanguage(code) then
+                    return
+                end
+                UQ:Print(UQ.L("SETTINGS_LANGUAGE_CHANGED", UQ.GetLanguageLabel(code)))
+                UQ:Print(UQ.L("SETTINGS_LANGUAGE_RELOAD"))
+            end,
+        })
+    end
+end
+
+-- The world map half of General: a section of its own only on the mobile
+-- full-screen window (SPLIT_WORLD_MAP), where its own "World map" tab names
+-- it and no heading is drawn; under General otherwise.
+local function BuildWorldMapSection(page)
+    if SPLIT_WORLD_MAP then
+        page.Gap(TAB_TOP_GAP)
+    else
+        page.Heading(UQ.L("SETTINGS_HEADING_WORLD_MAP"), SY(7))
+    end
+    local column = SX(250)
 
     -- Two presentations of one scene, each its own switch: dots, areas, both
     -- or neither. Map/WorldMapPins.lua carries both settings into its view
@@ -998,7 +1200,7 @@ local function BuildGeneralSection(page)
         { width = styleWidth, advance = 0 })
     page.Checkbox("mapObjectiveDots", UQ.L("SETTINGS_MAP_STYLE_DOTS"), nil,
         { left = RADIO_INLINE_WIDTH, width = styleWidth,
-          advance = CHECKBOX_ADVANCE + 6 })
+          advance = CHECKBOX_ADVANCE + SY(6) })
     -- Only means anything with areas drawn, so it is greyed out without them;
     -- page.Checkbox refreshes the page on every click, which re-runs this.
     local showAllAreas = page.Checkbox("mapShowAllAreas",
@@ -1014,7 +1216,7 @@ local function BuildGeneralSection(page)
             if worldMapPins then
                 worldMapPins:ApplyObjectiveDotSize()
             end
-        end, { width = 160, advance = 0 })
+        end, { width = SX(160), advance = 0 })
 
     page.Slider("minimapObjectiveDotScale", UQ.L("SETTINGS_MINIMAP_DOT_SIZE"), 50, 150, 1,
         function()
@@ -1022,7 +1224,7 @@ local function BuildGeneralSection(page)
             if minimapPins then
                 minimapPins:ApplyObjectiveDotSize()
             end
-        end, { left = 250, width = 160 })
+        end, { left = column, width = SX(160) })
 
     -- Nine noteless switches, paired two to a line down five rows. Every row
     -- is written the same way -- left control with `advance = 0`, right
@@ -1083,7 +1285,7 @@ local function BuildGeneralSection(page)
         { width = pairWidth, advance = 0 })
     page.Checkbox("questRewardGearAdvisor", UQ.L("SETTINGS_REWARD_GEAR_ADVISOR"), nil,
         { left = PAIR_COLUMN_RIGHT, width = rightWidth,
-          advance = CHECKBOX_ADVANCE + 4 })
+          advance = CHECKBOX_ADVANCE + SY(4) })
 end
 
 -- The Import section: the server's completed-quest list, copied into the
@@ -1162,12 +1364,17 @@ local function BuildMobSection(page, MobsShown)
     -- Mob tracking ----------------------------------------------------------
     -- The settings header's search field, filtering as the player types: the
     -- results follow every typed or cleared letter, so there is no button.
-    page.Heading(UQ.L("SETTINGS_MOB_HEADING"))
-    page.Body(UQ.L("SETTINGS_MOB_DESCRIPTION"), 0, 2)
-
     local listWidth = MobListWidth(parent)
+    -- Every part of the block is placed from this edge, so the whole block
+    -- moves together when it is centred.
+    local listLeft = MobListLeft(listWidth)
+    -- Relative to the block, like the row's own zone column.
     local zoneFieldLeft = listWidth - MOB_ZONE_FIELD_WIDTH
     Settings.mobListWidth = listWidth
+    Settings.mobListLeft = listLeft
+
+    page.Heading(UQ.L("SETTINGS_MOB_HEADING"), nil, listLeft)
+    page.Body(UQ.L("SETTINGS_MOB_DESCRIPTION"), listLeft, 2)
 
     -- Creature name on the left, zone on the right of the same row (user
     -- request, 2026-11-27); both filter together.
@@ -1179,7 +1386,7 @@ local function BuildMobSection(page, MobsShown)
             if type(RefreshMobResults) == "function" then
                 RefreshMobResults()
             end
-        end, 0)
+        end, 0, listLeft)
     Settings.mobSearchField = mobSearchInput
 
     -- The zone field completes from the zones the finder's creatures spawn
@@ -1212,7 +1419,7 @@ local function BuildMobSection(page, MobsShown)
     zoneInput = page.Search("mobZoneInput", MOB_ZONE_FIELD_WIDTH,
         UQ.L("SETTINGS_MOB_ZONE_SEARCH"), function(text)
             ApplyZone(text, true)
-        end, MOB_SEARCH_ADVANCE, zoneFieldLeft, function(typing)
+        end, MOB_SEARCH_ADVANCE, listLeft + zoneFieldLeft, function(typing)
             if not typing then
                 Client.SetSettingsSuggestions(zoneSuggestions, nil)
             end
@@ -1227,7 +1434,7 @@ local function BuildMobSection(page, MobsShown)
     Settings.mobZoneField = zoneInput
     -- Hangs under the zone field; placed without moving the page cursor.
     zoneSuggestions = page.Add(Client.CreateSettingsSuggestionList(parent,
-        WidgetName("mobZoneSuggestions"), zoneFieldLeft,
+        WidgetName("mobZoneSuggestions"), listLeft + zoneFieldLeft,
         searchRowTop - MOB_SEARCH_FIELD_HEIGHT - 1, MOB_ZONE_FIELD_WIDTH,
         MOB_ZONE_SUGGESTIONS, PickZone))
     Settings.mobZoneSuggestions = zoneSuggestions
@@ -1248,12 +1455,12 @@ local function BuildMobSection(page, MobsShown)
     local trackedRowTop = page.y
     local accent = UQ.colors.accent
     local trackedPanel = page.Add(Client.CreateSettingsPanel(parent,
-        0, page.y - MOB_TRACKED_GAP, listWidth, MOB_TRACKED_HEIGHT,
+        listLeft, page.y - MOB_TRACKED_GAP, listWidth, MOB_TRACKED_HEIGHT,
         accent[1], accent[2], accent[3],
         MOB_TRACKED_FILL_ALPHA, MOB_TRACKED_BORDER_ALPHA))
     local trackedContentTop = page.y - MOB_TRACKED_GAP - MOB_TRACKED_INSET
     local trackedLabel = page.Add(Client.CreateSettingsHeading(parent, "",
-        MOB_TRACKED_TEXT_INDENT, trackedContentTop - MOB_TRACKED_TEXT_DROP))
+        listLeft + MOB_TRACKED_TEXT_INDENT, trackedContentTop - MOB_TRACKED_TEXT_DROP))
     page.y = trackedContentTop
     local trackedClear = page.Button("mobTrackedClear", MOB_CLEAR_MARK,
         function()
@@ -1264,7 +1471,7 @@ local function BuildMobSection(page, MobsShown)
                 RefreshMobResults()
             end
         end, MOB_CLEAR_SIZE,
-        { left = listWidth - MOB_TRACKED_INSET - MOB_CLEAR_SIZE,
+        { left = listLeft + listWidth - MOB_TRACKED_INSET - MOB_CLEAR_SIZE,
           height = MOB_CLEAR_SIZE,
           -- Past the cross, past the panel's lower inset, then the gap: the
           -- cursor has to clear the panel itself, not just the control on it.
@@ -1299,7 +1506,7 @@ local function BuildMobSection(page, MobsShown)
     while rowIndex <= mobRowsPerPage do
         local capturedIndex = rowIndex
         local line = Client.CreateSettingsListRow(parent,
-            WidgetName("mobResult" .. tostring(rowIndex)), 0, page.y,
+            WidgetName("mobResult" .. tostring(rowIndex)), listLeft, page.y,
             listWidth, MOB_ROW_HEIGHT,
             rowIndex - math.floor(rowIndex / 2) * 2 == 0,
             function()
@@ -1325,12 +1532,12 @@ local function BuildMobSection(page, MobsShown)
     -- The result/page counter sits directly above the paging row it describes,
     -- under the results it counts. One reserved line, because its text is
     -- rewritten at runtime and everything below was placed from this height.
-    local resultStatus = page.Body(UQ.L("SETTINGS_MOB_READY"), 0, 1)
+    local resultStatus = page.Body(UQ.L("SETTINGS_MOB_READY"), listLeft, 1)
 
     -- Pagination centred under the table: previous arrow, "page / pages",
     -- next arrow (Client.CreateSettingsPager).
     local pager = page.Add(Client.CreateSettingsPager(parent,
-        WidgetName("mobPager"), 0, page.y, listWidth, MOB_PAGER_HEIGHT,
+        WidgetName("mobPager"), listLeft, page.y, listWidth, MOB_PAGER_HEIGHT,
         function()
             if Settings.mobSearchPage > 1 then
                 Settings.mobSearchPage = Settings.mobSearchPage - 1
@@ -1501,7 +1708,9 @@ function Settings:BuildPage(parent, section)
     local dialogueWidgets = {}
     local mobWidgets = {}
     local importWidgets = {}
-    local generalTab, dialogueTab, mobTab, importTab
+    -- The mobile window's World map tab; empty and tabless otherwise.
+    local mapWidgets = {}
+    local generalTab, mapTab, dialogueTab, mobTab, importTab
     local RefreshMobResults, mobSearchInput, mobZoneInput
 
     -- The page draws no wordmark heading of its own: both hosts already title
@@ -1511,7 +1720,7 @@ function Settings:BuildPage(parent, section)
     if self.host == "standalone" then
         -- No heading to sit under here, so the tab strip would otherwise butt
         -- right against the header rule. A little breathing room instead.
-        page.Gap(7)
+        page.Gap(SY(7))
     end
 
     local function MobsShown()
@@ -1530,11 +1739,14 @@ function Settings:BuildPage(parent, section)
     end
 
     local function ApplyInternalTab(tab)
-        if tab ~= "mobs" and tab ~= "dialogue" and tab ~= "import" then
+        if tab ~= "mobs" and tab ~= "dialogue" and tab ~= "import"
+            and not (tab == "map" and mapTab) then
             tab = "general"
         end
         Settings.activePageTab = tab
         ShowGroup(generalWidgets, tab == "general")
+        ShowGroup(mapWidgets, tab == "map")
+        Client.SetSettingsTabSelected(mapTab, tab == "map")
         ShowGroup(dialogueWidgets, tab == "dialogue")
         ShowGroup(mobWidgets, tab == "mobs")
         ShowGroup(importWidgets, tab == "import")
@@ -1548,31 +1760,87 @@ function Settings:BuildPage(parent, section)
     end
 
     if not section then
-        generalTab = page.Add(Client.CreateSettingsTab(parent,
-            WidgetName("generalTab"), UQ.L("SETTINGS_TAB_GENERAL"),
-            0, page.y, INTERNAL_TAB_WIDTH, INTERNAL_TAB_HEIGHT,
-            function() ApplyInternalTab("general") end))
-        dialogueTab = page.Add(Client.CreateSettingsTab(parent,
-            WidgetName("dialogueTab"), UQ.L("SETTINGS_TAB_DIALOGUE"),
-            INTERNAL_TAB_WIDTH + 6, page.y, INTERNAL_TAB_WIDTH,
-            INTERNAL_TAB_HEIGHT, function() ApplyInternalTab("dialogue") end))
-        mobTab = page.Add(Client.CreateSettingsTab(parent,
-            WidgetName("mobTrackingTab"), UQ.L("SETTINGS_TAB_MOB_TRACKING"),
-            (INTERNAL_TAB_WIDTH + 6) * 2, page.y, INTERNAL_TAB_WIDTH,
-            INTERNAL_TAB_HEIGHT, function() ApplyInternalTab("mobs") end))
-        importTab = page.Add(Client.CreateSettingsTab(parent,
-            WidgetName("importTab"), UQ.L("SETTINGS_TAB_IMPORT"),
-            (INTERNAL_TAB_WIDTH + 6) * 3, page.y, INTERNAL_TAB_WIDTH,
-            INTERNAL_TAB_HEIGHT, function() ApplyInternalTab("import") end))
+        -- Left to right; World map only on the mobile window (SPLIT_WORLD_MAP).
+        local specs = {
+            { "generalTab", UQ.L("SETTINGS_TAB_GENERAL"), "general" },
+        }
+        if SPLIT_WORLD_MAP then
+            table.insert(specs, { "worldMapTab", UQ.L("SETTINGS_HEADING_WORLD_MAP"), "map" })
+        end
+        table.insert(specs, { "dialogueTab", UQ.L("SETTINGS_TAB_DIALOGUE"), "dialogue" })
+        table.insert(specs, { "mobTrackingTab", UQ.L("SETTINGS_TAB_MOB_TRACKING"), "mobs" })
+        table.insert(specs, { "importTab", UQ.L("SETTINGS_TAB_IMPORT"), "import" })
+        -- Four tabs share the width equally. Five are sized to their labels
+        -- (characters plus TAB_LABEL_PAD each): equal fifths are too narrow
+        -- for the French and Russian labels at desktop width.
+        local count = table.getn(specs)
+        local widths, total, weight = {}, 0, 0
+        local index = 1
+        while index <= count do
+            local _, letters = string.gsub(specs[index][2], "[^\128-\191]", "")
+            widths[index] = letters + TAB_LABEL_PAD
+            weight = weight + widths[index]
+            index = index + 1
+        end
+        local room = TEXT_WIDTH - 6 * (count - 1)
+        index = 1
+        while index <= count do
+            if count == 5 then
+                widths[index] = math.floor(room * widths[index] / weight)
+            else
+                widths[index] = INTERNAL_TAB_WIDTH
+            end
+            index = index + 1
+        end
+        local slot, left = 0, 0
+        local function Tab(key, label, tab)
+            local width = widths[slot + 1]
+            local created = page.Add(Client.CreateSettingsTab(parent,
+                WidgetName(key), label, left, page.y,
+                width, INTERNAL_TAB_HEIGHT,
+                function() ApplyInternalTab(tab) end))
+            slot = slot + 1
+            left = left + width + 6
+            -- Mobile: the label at its own, larger size (the later sweep
+            -- leaves an already sized label alone).
+            if created and LAYOUT_Y ~= 1 then
+                local labels = Client.CollectFontStrings(created, 1)
+                local height = math.max(MOBILE_TAB_TEXT * LAYOUT_Y, MOBILE_TAB_MIN_TEXT)
+                local index = 1
+                while index <= table.getn(labels) do
+                    Client.SizeMobileJournalLabel(labels[index], height)
+                    index = index + 1
+                end
+            end
+            return created
+        end
+        local made = {}
+        index = 1
+        while index <= count do
+            made[specs[index][3]] = Tab(specs[index][1], specs[index][2], specs[index][3])
+            index = index + 1
+        end
+        generalTab, mapTab = made.general, made.map
+        dialogueTab, mobTab, importTab = made.dialogue, made.mobs, made.import
         page.y = page.y - INTERNAL_TAB_ADVANCE
     end
     local contentTop = page.y
 
     local generalHeight = 0
+    local mapHeight = 0
     if not section or section == "general" then
         page.Group(generalWidgets)
         BuildGeneralSection(page)
-        generalHeight = -page.y
+        if SPLIT_WORLD_MAP and not section then
+            generalHeight = -page.y
+            page.Group(mapWidgets)
+            page.y = contentTop
+            BuildWorldMapSection(page)
+            mapHeight = -page.y
+        else
+            BuildWorldMapSection(page)
+            generalHeight = -page.y
+        end
     end
 
     local dialogueHeight = 0
@@ -1625,7 +1893,12 @@ function Settings:BuildPage(parent, section)
     -- the actual host height. The standalone fallback remains 428px; unrealUI
     -- can provide substantially more room and the mob rows consume it.
     local availableHeight = AvailableHeight(parent)
+    self.sectionHeights = { general = generalHeight, map = mapHeight,
+        dialogue = dialogueHeight, mobs = mobHeight, import = importHeight }
     self.pageHeight = generalHeight
+    if mapHeight > self.pageHeight then
+        self.pageHeight = mapHeight
+    end
     if dialogueHeight > self.pageHeight then
         self.pageHeight = dialogueHeight
     end
@@ -1650,9 +1923,23 @@ end
 function Settings:RefreshLiveSliders()
     local index = 1
     local total = table.getn(self.liveSliders)
+    local checkedParent, parentHidden = false, false
     while index <= total do
         local entry = self.liveSliders[index]
         local control = entry.control
+        -- This job runs every frame for the whole session, but a thumb can
+        -- only move while its page is on screen. A page whose parent answers
+        -- IsVisible false is skipped; a parent that cannot answer keeps the
+        -- old always-on behaviour. One check per distinct parent per frame.
+        local parent = entry.parent
+        if parent ~= checkedParent then
+            checkedParent = parent
+            parentHidden = parent ~= nil and type(parent.IsVisible) == "function"
+                and not Client.IsObjectVisible(parent)
+        end
+        if parentHidden then
+            control = nil
+        end
         if control and type(control.RefreshDrag) == "function" then
             control.RefreshDrag()
         end
@@ -1798,8 +2085,7 @@ end
 -- Built the moment the host settles on "standalone", and never otherwise. With
 -- unrealUI installed its own settings button is already beside the minimap and
 -- already opens the window that now holds this page, so a second button there
--- would be two controls for one destination -- and both would want the same
--- spot beside the map.
+-- would be two controls for one destination.
 
 function Settings:ApplyMinimapButton()
     local button = self.minimapButton
@@ -1817,26 +2103,42 @@ function Settings:EnsureMinimapButton()
         return self.minimapButton
     end
     local button, anchor = Client.CreateMinimapButton(MINIMAP_BUTTON_NAME,
-        "Interface\\ICONS\\INV_Misc_Gear_01")
+        SETTINGS_LOGO_TEXTURE)
     if not button then
         UQ:Debug("no settings button could be created beside the minimap")
         return nil
     end
     self.minimapButton = button
+    local saved = Setting("minimapButtonAngle")
+    if type(saved) == "number" then
+        anchor = Client.PlaceMinimapButton(button, saved) or anchor
+    end
     self.minimapAnchor = anchor
     UQ:Debug("settings button anchored to " .. tostring(anchor))
 
     Client.SetObjectScript(button, "OnClick", function()
+        -- The release that ends a drag is not a click.
+        if Settings.minimapDragMoved then
+            Settings.minimapDragMoved = false
+            return
+        end
         Settings:Toggle()
     end)
+    Client.SetObjectScript(button, "OnMouseDown", function()
+        Settings:StartMinimapButtonDrag()
+    end)
+    Client.SetObjectScript(button, "OnMouseUp", function()
+        Settings:StopMinimapButtonDrag()
+    end)
     -- Chained, not replaced: the button was created with its own OnEnter/OnLeave
-    -- driving the accent hover border, and Client.ChainScript is the layer's
+    -- driving the hover glow, and Client.ChainScript is the layer's
     -- existing way to add a handler without dropping the one already there.
     Client.ChainScript(button, "OnEnter", function()
         Client.ShowGameTooltip(button, {
             { text = TAB_LABEL, r = UQ.colors.accent[1], g = UQ.colors.accent[2],
               b = UQ.colors.accent[3] },
             { text = UQ.L("SETTINGS_MINIMAP_TOOLTIP"), r = 0.7, g = 0.7, b = 0.7 },
+            { text = UQ.L("SETTINGS_MINIMAP_DRAG_HINT"), r = 0.7, g = 0.7, b = 0.7 },
         }, "ANCHOR_LEFT")
     end)
     Client.ChainScript(button, "OnLeave", function()
@@ -1847,131 +2149,81 @@ function Settings:EnsureMinimapButton()
     return button
 end
 
--- The language selector ------------------------------------------------------
---
--- Four flat flags in the top-right of this window's header, opposite the
--- addon name. Not a dropdown: there are only four languages, and a player who
--- has just landed in one they cannot read needs the way back to be visible on
--- screen rather than one click inside a closed control.
---
--- ONLY IN THIS WINDOW. With unrealUI installed the language is whatever is set
--- there (Core/Locale.lua), and a second selector would be two controls writing
--- one value -- only one of which unrealUI would honour. UQ.SetLanguage refuses
--- the write in that case as well, so the two guards agree.
---
--- Changing the language does not retranslate what is already on screen: every
--- label in this addon is written once when its frame is built. The chat line
--- asking for a /reload is the whole of the confirmation, deliberately printed
--- in the language just chosen -- if the client's font has no glyphs for it, an
--- unreadable line is the fastest possible signal that this language will not
--- render, and the English flag is one visible click away.
+-- Dragging it around the rim. Not the client's drag events: the button is a
+-- UIParent child, and frames.movable_drag_requires_button_handle only proves
+-- OnDragStart for a Button handle parented to what it moves. A press starts a
+-- poll on the shared driver that follows the cursor's angle around the map;
+-- the release (OnMouseUp, or the best-effort held-button check) saves it.
+-- On mobile a press only arrives with its release (mobile.touch_drag_no_mouse_events),
+-- so a tap stays a tap and the button cannot be dragged there.
+local MINIMAP_DRAG_JOB = "settings.minimapdrag"
+-- Cursor travel, in pixels, before a press counts as a drag rather than a click.
+local MINIMAP_DRAG_THRESHOLD = 6
 
-local FLAG_WIDTH = 18
-local FLAG_HEIGHT = 14
-local FLAG_GAP = 3
-local FLAG_RIGHT_INSET = 12
-
--- What the drag handle has to give up so these stay clickable. The handle
--- covers the header and is raised above it, so without this it would take
--- every click on the row.
-local function LanguageSelectorInset()
-    local count = table.getn(UQ.GetLanguages())
-    return FLAG_RIGHT_INSET + count * (FLAG_WIDTH + FLAG_GAP)
-end
-
--- Selection is communicated only through opacity: full for the active
--- language, 30% for the others, 95% while an inactive one is hovered -- so
--- pointing at the current choice never makes it look weaker.
-local FLAG_SHADE_SELECTED = 1
-local FLAG_SHADE_IDLE = 0.3
-local FLAG_SHADE_HOVER = 0.95
-
-function Settings:RefreshLanguageButtons()
-    local active = UQ.GetLanguage()
-    local index = 1
-    local total = table.getn(self.languageButtons)
-    while index <= total do
-        local button = self.languageButtons[index]
-        local selected = button.unrealQuestLanguage == active
-        button.unrealQuestSelected = selected
-        Client.SetFlagButtonShade(button,
-            selected and FLAG_SHADE_SELECTED or FLAG_SHADE_IDLE, selected)
-        index = index + 1
-    end
-end
-
-function Settings:BuildLanguageSelector(window)
-    if UQ.IsLanguageFollowingUnrealUI() then
+function Settings:StartMinimapButtonDrag()
+    local driver = UQ:GetModule("Driver")
+    local startX, startY = Client.GetCursorPixels()
+    if not driver or not startX or not self.minimapButton then
         return
     end
-
-    local languages = UQ.GetLanguages()
-    local count = table.getn(languages)
-    -- Centred in the header strip: half the slack between its height and the
-    -- flag's, so the row follows the header height rather than a fixed inset.
-    local header = Client.GetSettingsMetrics()
-    local flagTop = (header - FLAG_HEIGHT) / 2
-    local index = 1
-    while index <= count do
-        local entry = languages[index]
-        -- Captured per row: the closures below outlive this iteration.
-        local code = entry.code
-        local label = entry.label
-
-        local button = Client.CreateFlagButton(window,
-            "UnrealQuestSettingsLanguage" .. code,
-            UQ.FlagTexture(code), entry.short, FLAG_WIDTH, FLAG_HEIGHT,
-            function()
-                if not UQ.SetLanguage(code) then
-                    return
-                end
-                Settings:RefreshLanguageButtons()
-                UQ:Print(UQ.L("SETTINGS_LANGUAGE_CHANGED", label))
-                UQ:Print(UQ.L("SETTINGS_LANGUAGE_RELOAD"))
-            end)
-        if button then
-            button.unrealQuestLanguage = code
-            -- Right to left from the header's right edge, so the row keeps its
-            -- inset however many languages are registered.
-            Client.AnchorObject(button, "TOPRIGHT", window, "TOPRIGHT",
-                -FLAG_RIGHT_INSET - (count - index) * (FLAG_WIDTH + FLAG_GAP),
-                -flagTop)
-            Client.SetObjectScript(button, "OnEnter", function()
-                if button.unrealQuestSelected then
-                    return
-                end
-                Client.SetFlagButtonShade(button, FLAG_SHADE_HOVER, false)
-            end)
-            Client.SetObjectScript(button, "OnLeave", function()
-                if button.unrealQuestSelected then
-                    return
-                end
-                Client.SetFlagButtonShade(button, FLAG_SHADE_IDLE, false)
-            end)
-            table.insert(self.languageButtons, button)
-        end
-        index = index + 1
-    end
-
-    self:RefreshLanguageButtons()
+    self.minimapDragMoved = false
+    self.minimapDragStartX = startX
+    self.minimapDragStartY = startY
+    self.minimapDragAngle = nil
+    driver:Schedule(MINIMAP_DRAG_JOB, 0, function()
+        Settings:TickMinimapButtonDrag()
+    end)
 end
 
--- Shown and hidden with the window explicitly, never left to the parent. The
--- rest of this file already refuses to rely on a parent's visibility reaching
--- its children (SetRegionShown's note, rendering.parent_alpha_not_propagated),
--- and a flag that outlived its closed window would sit on the screen with
--- nothing behind it.
-function Settings:SetLanguageSelectorShown(shown)
-    local index = 1
-    local total = table.getn(self.languageButtons)
-    while index <= total do
-        if shown then
-            Client.ShowObject(self.languageButtons[index])
-        else
-            Client.HideObject(self.languageButtons[index])
-        end
-        index = index + 1
+function Settings:TickMinimapButtonDrag()
+    if Client.IsLeftMouseButtonHeld() == false then
+        self:StopMinimapButtonDrag()
+        return
     end
+    local button = self.minimapButton
+    if not button then
+        return
+    end
+    if not self.minimapDragMoved then
+        local x, y = Client.GetCursorPixels()
+        if not x or (math.abs(x - self.minimapDragStartX) < MINIMAP_DRAG_THRESHOLD
+                and math.abs(y - self.minimapDragStartY) < MINIMAP_DRAG_THRESHOLD) then
+            return
+        end
+        self.minimapDragMoved = true
+        Client.HideGameTooltip(button)
+    end
+    local angle = Client.GetCursorAngleAroundMinimap()
+    if angle then
+        self.minimapDragAngle = angle
+        Client.PlaceMinimapButton(button, angle)
+    end
+end
+
+function Settings:StopMinimapButtonDrag()
+    local driver = UQ:GetModule("Driver")
+    if driver then
+        driver:Unschedule(MINIMAP_DRAG_JOB)
+    end
+    if self.minimapDragMoved and type(self.minimapDragAngle) == "number" then
+        -- Whole degrees: the spot does not need more, and the saved file stays short.
+        Store("minimapButtonAngle", math.floor(self.minimapDragAngle + 0.5))
+    end
+    self.minimapDragAngle = nil
+end
+
+-- The mobile header's close button -------------------------------------------
+--
+-- A square red close X over the top-right corner (unrealMap's), reaching
+-- HEADER_CLOSE_OVERHANG past the window's top and right edges. 0: no such
+-- button. The full-screen window has no room past its edges: the X sits
+-- FULL_SCREEN_CLOSE_INSET inside them, clear of the 53px header's rule.
+local HEADER_CLOSE_SIZE = 0
+local HEADER_CLOSE_OVERHANG = 12
+local FULL_SCREEN_CLOSE_INSET = -2
+local MOBILE_CLOSE_SIZE = 44
+if Client.IsMobile() then
+    HEADER_CLOSE_SIZE = MOBILE_CLOSE_SIZE
 end
 
 -- The standalone window -----------------------------------------------------
@@ -1980,6 +2232,11 @@ function Settings:ApplyStoredPosition()
     local window = self.window
     if not window then
         return false
+    end
+    -- The mobile full-screen window always covers the screen; the saved
+    -- desktop spot is left as it is.
+    if self.fullScreen then
+        return Client.SetFrameAnchor(window, "CENTER", "UIParent", "CENTER", 0, 0)
     end
     local point = Setting("settingsPoint")
     local relativePoint = Setting("settingsRelativePoint")
@@ -2038,8 +2295,31 @@ function Settings:BuildWindow()
     end
 
     local header, footer, padding = Client.GetSettingsMetrics()
-    local window = Client.CreateSettingsWindow(WINDOW_NAME,
-        CONTENT_WIDTH + padding * 2, CONTENT_HEIGHT + header + footer)
+    local width = CONTENT_WIDTH + padding * 2
+    local height = CONTENT_HEIGHT + header + footer
+    -- Mobile: the window covers the whole screen and the page is laid out at
+    -- the mobile scale (ApplyMobileLayout) before it is built into it. A
+    -- screen that cannot be measured, or is no bigger than the desktop
+    -- window, keeps the desktop window.
+    local fullScreen = false
+    if Client.IsMobile() then
+        local screenWidth, screenHeight = Client.GetUIParentLayoutSize()
+        if type(screenWidth) == "number" and type(screenHeight) == "number"
+            and screenWidth > width and screenHeight > height then
+            width, height = math.floor(screenWidth), math.floor(screenHeight)
+            fullScreen = ApplyMobileLayout(width - FULL_SCREEN_PADDING * 2,
+                height - header - FULL_SCREEN_FOOTER) > 1
+            if fullScreen then
+                footer = FULL_SCREEN_FOOTER
+                padding = FULL_SCREEN_PADDING
+            else
+                width = CONTENT_WIDTH + padding * 2
+                height = CONTENT_HEIGHT + header + footer
+            end
+        end
+    end
+    self.fullScreen = fullScreen
+    local window = Client.CreateSettingsWindow(WINDOW_NAME, width, height, footer)
     if not window then
         UQ:Warn(UQ.L("SETTINGS_WARN_NO_WINDOW"))
         return nil
@@ -2055,12 +2335,35 @@ function Settings:BuildWindow()
     -- The handle stops short of the flag row so the header is draggable
     -- everywhere except where those buttons are. When unrealUI owns the
     -- language there is no row and the handle takes the whole strip.
-    local handleInset = 0
-    if not UQ.IsLanguageFollowingUnrealUI() then
-        handleInset = LanguageSelectorInset()
+    --
+    -- A full-screen window has nowhere to go and no handle; its corner X sits
+    -- inside the frame instead of past its edges, and the flags move over.
+    if fullScreen then
+        -- The only close control here, so never without it.
+        if HEADER_CLOSE_SIZE == 0 then
+            HEADER_CLOSE_SIZE = MOBILE_CLOSE_SIZE
+        end
+        HEADER_CLOSE_OVERHANG = FULL_SCREEN_CLOSE_INSET
+        -- The X fills the header's visible band, the housing's inner edge to
+        -- the plate (user request, 2026-11-30); its width follows its art.
+        local bandTop, bandHeight = Client.GetSettingsHeaderBand()
+        local aspect = Client.CORNER_CLOSE_ASPECT
+        if type(aspect) == "number" and aspect > 0 and bandHeight > 0 then
+            HEADER_CLOSE_SIZE = bandHeight / aspect
+            HEADER_CLOSE_OVERHANG = -bandTop
+        end
     end
-    local handle = Client.CreateSettingsHandle(window, HANDLE_NAME, handleInset)
-    if handle then
+    local handleInset = 0
+    if HEADER_CLOSE_SIZE > 0 then
+        handleInset = HEADER_CLOSE_SIZE - HEADER_CLOSE_OVERHANG
+    end
+    local handle = nil
+    if not fullScreen then
+        handle = Client.CreateSettingsHandle(window, HANDLE_NAME, handleInset)
+    end
+    if fullScreen then
+        -- Nothing to drag.
+    elseif handle then
         self.handle = handle
         Client.SetObjectScript(handle, "OnDragStart", function()
             if not Client.StartFrameDrag(window) then
@@ -2078,20 +2381,50 @@ function Settings:BuildWindow()
         UQ:Warn(UQ.L("SETTINGS_WARN_NO_HANDLE"))
     end
 
-    local close = Client.CreateTextButton(window, CLOSE_NAME, 80, 22, UQ.L("COMMON_CLOSE"))
+    -- unrealMap's footer: the support popup's red three-slice button, 10px up
+    -- so it sits centred in the footer strip. The flat text button stays as
+    -- the fallback if the art cannot be built.
+    local function CloseWindow()
+        Settings:Close()
+    end
+    -- No footer on the full-screen window: its corner X is the way out.
+    local close = not fullScreen and Client.CreateRedButton(window, CLOSE_NAME,
+        UQ.L("COMMON_CLOSE"), CLOSE_BUTTON_WIDTH, CloseWindow) or nil
     if close then
-        self.close = close
-        Client.AnchorObject(close, "BOTTOMRIGHT", window, "BOTTOMRIGHT", -padding, padding)
-        Client.SetObjectScript(close, "OnClick", function()
-            Settings:Close()
-        end)
+        Client.AnchorObject(close, "BOTTOMRIGHT", window, "BOTTOMRIGHT", -padding, 10)
+    elseif not fullScreen then
+        close = Client.CreateTextButton(window, CLOSE_NAME, 80, 22, UQ.L("COMMON_CLOSE"))
+        if close then
+            Client.AnchorObject(close, "BOTTOMRIGHT", window, "BOTTOMRIGHT", -padding, padding)
+            Client.SetObjectScript(close, "OnClick", CloseWindow)
+        end
+    end
+    self.close = close
+
+    if HEADER_CLOSE_SIZE > 0 then
+        local cross = Client.CreateCornerCloseButton(window, CORNER_CLOSE_NAME,
+            HEADER_CLOSE_SIZE, CloseWindow)
+        if cross then
+            Client.AnchorObject(cross, "TOPRIGHT", window, "TOPRIGHT",
+                HEADER_CLOSE_OVERHANG, HEADER_CLOSE_OVERHANG)
+            self.cornerClose = cross
+        end
     end
 
-    self:BuildLanguageSelector(window)
+    -- The addon's language is a dropdown on the General tab of this window
+    -- (BuildGeneralSection), never under unrealUI, which owns it there. To
+    -- make room for it, General's world map half takes a tab of its own here.
+    LANGUAGE_IN_PAGE = not UQ.IsLanguageFollowingUnrealUI()
+    if LANGUAGE_IN_PAGE then
+        SPLIT_WORLD_MAP = true
+    end
 
-    self.content = Client.CreateSettingsContent(window, CONTENT_NAME)
+    self.content = Client.CreateSettingsContent(window, CONTENT_NAME, footer, padding)
 
-    if not self:ApplyStoredPosition() then
+    if fullScreen then
+        -- Pinned over the screen; the saved desktop spot is left untouched.
+        Client.SetFrameAnchor(window, "CENTER", "UIParent", "CENTER", 0, 0)
+    elseif not self:ApplyStoredPosition() then
         self:ResetPosition()
     end
     return window
@@ -2108,6 +2441,11 @@ function Settings:EnsurePage()
     end
     local widgets, refresh = self:BuildPage(self.content)
     self.page = { widgets = widgets or {}, refresh = refresh }
+    -- Mobile: the labels the widgets draw inside their own buttons, rows and
+    -- fields take the page's text size too.
+    if self.fullScreen then
+        Client.SizeSettingsTextUnder(self.content, 3)
+    end
     return self.page
 end
 
@@ -2168,7 +2506,6 @@ function Settings:Open()
     end
     local page = self:EnsurePage()
     SetPageShown(page, true)
-    self:SetLanguageSelectorShown(true)
     if page and type(page.refresh) == "function" then
         page.refresh()
     end
@@ -2185,7 +2522,6 @@ function Settings:Close()
         return false
     end
     SetPageShown(self.page, false)
-    self:SetLanguageSelectorShown(false)
     return Client.HideObject(self.window)
 end
 

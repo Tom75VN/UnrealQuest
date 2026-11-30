@@ -265,6 +265,8 @@ function QuestLogTracking:OnEnable()
         QuestLogTracking:InstallRows()
     end)
     driver:Schedule("questlog.tracking.marks", 0.2, function()
-        QuestLogTracking:RefreshMarks()
+        if not Client.IsQuestLogDragging() then
+            QuestLogTracking:RefreshMarks()
+        end
     end)
 end

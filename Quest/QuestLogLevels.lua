@@ -470,7 +470,9 @@ function QuestLogLevels:OnEnable()
     end
     self:Refresh()
     driver:Schedule("questlog.levels", POLL_INTERVAL, function()
-        QuestLogLevels:Refresh()
+        if not Client.IsQuestLogDragging() then
+            QuestLogLevels:Refresh()
+        end
     end)
     driver:Schedule("questlog.levels.watch", WATCH_INTERVAL, function()
         QuestLogLevels:Watch()

@@ -425,6 +425,39 @@ function NpcPins:ToggleMenu(anchor)
     end)
 end
 
+-- The same categories as switches for unrealMap's mobile Layers menu
+-- (Quest/MapDrawer.lua): spec = { label, get, set }, one per menu row, in the
+-- menu's order. Labels resolve at use, as GetMenuEntries. `icon` is the row's
+-- texture path, read by the stock map's Filters list (unrealMap ignores it).
+function NpcPins:GetMapLayerSpecs()
+    local specs = {}
+    local index = 1
+    local total = table.getn(CATEGORIES)
+    while index <= total do
+        local category = CATEGORIES[index]
+        table.insert(specs, {
+            icon = Client.NPC_SERVICE_ICON_ROOT .. category.icon,
+            label = function()
+                local label = UQ.L(category.labelKey)
+                if category.key == "trainer" and type(NpcPins.playerClassName) == "string" then
+                    label = label .. " (" .. NpcPins.playerClassName .. ")"
+                end
+                return label
+            end,
+            get = function()
+                return Setting(category.setting) and true or false
+            end,
+            set = function(shown)
+                Store(category.setting, shown and true or false)
+                NpcPins.dirty = true
+                NpcPins:Refresh()
+            end,
+        })
+        index = index + 1
+    end
+    return specs
+end
+
 function NpcPins:Selection()
     local selected = {}
     local count = 0
@@ -1611,10 +1644,17 @@ end
 function NpcPins:Refresh()
     local selected, selectedCount, signature, trackedMobs = self:Selection()
     if selectedCount == 0 then
-        self:HideAll()
+        -- Hidden once, then left alone: nothing draws a pin outside this
+        -- function, so re-hiding every pool, closing the loot panel and
+        -- unscheduling its jobs ten times a second changed nothing.
+        if not self.idleHidden or self.lastSelectionSignature ~= signature then
+            self:HideAll()
+            self.idleHidden = true
+        end
         self.lastSelectionSignature = signature
         return
     end
+    self.idleHidden = nil
 
     local mapContext = MapContext()
     if not mapContext then

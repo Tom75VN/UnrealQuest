@@ -363,18 +363,59 @@ end
 
 -- Snapshot of everything the client will tell us about the current map, with
 -- the database-side resolution attempts alongside. Purely observational.
+--
+-- Cached per frame and handed out as copies. Map, minimap, vendor and service
+-- pins, the navigators, the waypoint and the rare alert all ask, and
+-- NpcPins/QuestVendorPins ask twice per pass (viewed zone, then player zone).
+-- The view (map file, continent, zone index) and the player position are read
+-- fresh on every call and must match the cached ones; only the zone texts,
+-- the name resolution and the database lookups are reused. GetTime does not
+-- advance inside a frame on this client (Core/Driver.lua), and a view change
+-- through Client.SetWorldMapView / SetMapToCurrentZone bumps
+-- Client.mapViewStamp, so a reuse never crosses a frame or a view change.
+-- Callers get their own copy because the zone resolvers stamp viewedAreaId
+-- onto it and DatabaseToCurrentMap reads that stamp back.
+local inspectCache = nil
+local inspectCacheAt = nil
+local inspectCacheStamp = nil
+
 function MapContext:Inspect()
+    local now = Client.Now()
+    local stamp = Client.mapViewStamp or 0
+    local mapFile, tileHeight, tileWidth = Client.GetCurrentMapFile()
+    local continent = Client.GetCurrentMapContinent()
+    local zoneIndex = Client.GetCurrentMapZone()
+    local x, y = Client.GetPlayerMapPosition("player")
+    local cache = inspectCache
+    if not cache or not now or now ~= inspectCacheAt or stamp ~= inspectCacheStamp
+        or cache.mapFile ~= mapFile or cache.continent ~= continent
+        or cache.zoneIndex ~= zoneIndex or cache.playerX ~= x or cache.playerY ~= y
+        or cache.tileHeight ~= tileHeight or cache.tileWidth ~= tileWidth then
+        cache = self:InspectFresh(mapFile, tileHeight, tileWidth, continent, zoneIndex, x, y)
+        inspectCache = cache
+        inspectCacheAt = now
+        inspectCacheStamp = stamp
+    end
+    local copy = {}
+    local key, value
+    for key, value in pairs(cache) do
+        copy[key] = value
+    end
+    return copy
+end
+
+-- The view and position come from Inspect, already read this call.
+function MapContext:InspectFresh(mapFile, tileHeight, tileWidth, continent, zoneIndex, x, y)
     local report = {}
 
-    report.mapFile, report.tileHeight, report.tileWidth = Client.GetCurrentMapFile()
-    report.continent = Client.GetCurrentMapContinent()
-    report.zoneIndex = Client.GetCurrentMapZone()
+    report.mapFile, report.tileHeight, report.tileWidth = mapFile, tileHeight, tileWidth
+    report.continent = continent
+    report.zoneIndex = zoneIndex
     report.mapZoneName = Client.GetMapZoneName(report.continent, report.zoneIndex)
     report.zoneText = Client.GetZoneText()
     report.realZoneText = Client.GetRealZoneText()
     report.subZoneText = Client.GetSubZoneText()
 
-    local x, y = Client.GetPlayerMapPosition("player")
     report.playerX = x
     report.playerY = y
 
@@ -445,6 +486,8 @@ end
 -- deliberately zooms out to browse a continent -- that zoneIndex 0 is left
 -- alone and correctly hides the layer.
 local RECENTER_SECONDS = 2
+-- How long the map must read closed before a continent view is re-centred.
+local CLOSED_SETTLE = 0.5
 
 function MapContext:InspectPrimed()
     local report = self:Inspect()
@@ -476,9 +519,20 @@ function MapContext:InspectPrimed()
     -- IsWorldMapOpen, not IsGameUIHidden: UnrealUI's minimized map keeps
     -- UIParent shown, and this re-centred a continent the player was
     -- browsing on it every RECENTER_SECONDS (user report 2026-11-27).
+    -- Closed must also be read twice, CLOSED_SETTLE apart: the open signal is
+    -- a tick within the last 0.1 s, so one slow frame on the mobile client
+    -- read as closed and re-centred the continent being browsed (user report
+    -- 2026-11-29).
+    local now = Client.Now()
+    local mapOpen = Client.IsWorldMapOpen()
+    if mapOpen == false then
+        self.mapClosedSince = self.mapClosedSince or now
+    else
+        self.mapClosedSince = nil
+    end
     if (not report.zoneIndex or report.zoneIndex == 0) and not self.parkedAreaId
-        and Client.IsWorldMapOpen() == false then
-        local now = Client.Now()
+        and mapOpen == false and now and self.mapClosedSince
+        and now - self.mapClosedSince >= CLOSED_SETTLE then
         if now and (not self.recenteredAt or now - self.recenteredAt >= RECENTER_SECONDS) then
             self.recenteredAt = now
             self.recenters = (self.recenters or 0) + 1
@@ -545,6 +599,49 @@ function MapContext:GetViewedZone()
     end
     report.viewedAreaId = report.areaId
     return report.areaId, report, report.areaIdHow
+end
+
+-- The continent the MAP is showing, while it shows one: zoneIndex 0 (no zone
+-- selected) on continent 1 or 2. Returns { continent, areaIds, zoneKeys }:
+-- the areas of the client's own zone list for that continent (GetMapZones
+-- answers for the selected continent, which a continent view is) and their
+-- normalized names. nil for a zone view, the cosmic layer, or an unread list.
+-- Rebuilt only when the client hands back a new list.
+function MapContext:GetViewedContinent()
+    local report = self:InspectPrimed()
+    if report.zoneIndex and report.zoneIndex ~= 0 then
+        return nil
+    end
+    local continent = report.continent
+    if continent ~= 1 and continent ~= 2 then
+        return nil
+    end
+    local list = Client.GetMapZoneNames(continent)
+    if type(list) ~= "table" or table.getn(list) == 0 then
+        return nil
+    end
+    local cached = self.viewedContinent
+    if cached and cached.continent == continent and cached.list == list then
+        return cached
+    end
+    local areaIds, zoneKeys = {}, {}
+    local index = 1
+    local total = table.getn(list)
+    while index <= total do
+        local name = list[index]
+        local areaId = self:ResolveAreaId(name)
+        if areaId then
+            table.insert(areaIds, areaId)
+        end
+        local key = type(name) == "string" and UQ.NameKey(name) or nil
+        if key then
+            zoneKeys[key] = true
+        end
+        index = index + 1
+    end
+    cached = { continent = continent, list = list, areaIds = areaIds, zoneKeys = zoneKeys }
+    self.viewedContinent = cached
+    return cached
 end
 
 -- Showing another zone -------------------------------------------------------

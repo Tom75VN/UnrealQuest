@@ -299,8 +299,9 @@ local MAX_TURNIN_LOCATIONS_PER_QUEST = 8
 -- the square the other pins' 14x14 contract assumes. Height keeps the
 -- confirmed 14 and width is derived from the source's own aspect ratio, so
 -- Client.SetWorldMapPinSize stops SetAllPoints from squashing the glyph into
--- a square.
-local TURNIN_ICON_HEIGHT = 14
+-- a square. On mobile the "!" and "?" draw 20% larger (user request,
+-- 2026-11-30), easier to see and tap; the hover scale applies on top.
+local TURNIN_ICON_HEIGHT = 14 * (Client.IsMobile() and 1.2 or 1)
 local TURNIN_ICON_WIDTH = TURNIN_ICON_HEIGHT * 19 / 32
 -- The 64x64 source is displayed just under two thirds of its own size: 38px
 -- leaves the 14px turn-in marker clear inside the ring without letting the
@@ -310,7 +311,7 @@ local FOLLOWED_TURNIN_RING_SIZE = 38
 local FOLLOWED_TURNIN_LEVEL_BOOST = 4
 -- media/Textures/Map/Pins/questIcon.tga is also 19x32. Keep the giver "!" at the
 -- confirmed pin height without stretching its artwork into a square.
-local GIVER_ICON_HEIGHT = 14
+local GIVER_ICON_HEIGHT = TURNIN_ICON_HEIGHT
 local GIVER_ICON_WIDTH = GIVER_ICON_HEIGHT * 19 / 32
 -- Hovering one "!" or "?" grows it so the hovered marker reads as the one
 -- under the mouse. Other markers keep their own size and opacity -- area
@@ -1762,6 +1763,8 @@ function WorldMapPins:GetArea(index)
         Client.SetObjectScript(area, "OnMouseUp", function(first)
             Client.ForwardWorldMapMouse(area, "OnMouseUp", first)
         end)
+        -- On mobile only the quest number icon opens an area.
+        Client.MarkWorldMapPinTouchInert(area)
     end
     return area
 end
@@ -1806,6 +1809,7 @@ function WorldMapPins:GetFollowedTurnInRing(index)
         Client.SetWorldMapPinMouseEnabled(ring, false)
         -- Above objective dots, below the '?' itself.
         Client.RaiseWorldMapPin(ring, FOLLOWED_TURNIN_LEVEL_BOOST)
+        Client.SetWorldMapPinZoomGrows(ring)
         Client.SetWorldMapPinSize(
             ring, FOLLOWED_TURNIN_RING_SIZE, FOLLOWED_TURNIN_RING_SIZE)
     end
@@ -1840,6 +1844,7 @@ function WorldMapPins:GetHoverTurnInRing(index)
         Client.SetWorldMapPinPixelAligned(ring, true)
         Client.SetWorldMapPinMouseEnabled(ring, false)
         Client.RaiseWorldMapPin(ring, FOLLOWED_TURNIN_LEVEL_BOOST)
+        Client.SetWorldMapPinZoomGrows(ring)
         Client.SetWorldMapPinSize(
             ring, FOLLOWED_TURNIN_RING_SIZE, FOLLOWED_TURNIN_RING_SIZE)
     end
@@ -1955,13 +1960,20 @@ function WorldMapPins:FollowZoomMove()
     if markersChanged then
         self:RestoreMarkersAfterMove()
     end
-    local move = Client.GetWorldMapZoom().moveVersion
+    local zoomState = Client.GetWorldMapZoom()
+    local move = zoomState.moveVersion
     if move == self.lastFollowMove then
         return
     end
     self.lastFollowMove = move
     if Client.IsWorldMapOpen() == false then
         return
+    end
+    -- The stock mobile map's + / - just zoomed: icons get their size back on
+    -- the next frame instead of the next refresh (user request 2026-11-30).
+    local driver = UQ:GetModule("Driver")
+    if zoomState.stock and driver then
+        driver:Wake("map.worldpins")
     end
     local sources = self.zoomFollowSources
     if not sources then
@@ -2422,12 +2434,33 @@ function WorldMapPins:FollowQuest(quest, origin)
     return changed and true or false
 end
 
+-- True when `quest` is already the followed quest: a map click on it then
+-- changes nothing.
+local function IsFollowedQuest(quest)
+    local mainQuest = MainQuest()
+    return quest and mainQuest and mainQuest:IsMain(quest.titleKey) or false
+end
+
 function WorldMapPins:OnAreaClick(area)
     -- The release that ended a map drag is not a click.
     if Client.IsWorldMapDragging() then
         return false
     end
-    return self:FollowQuest(area and area.unrealQuestQuest, "worldMapObjective")
+    -- On mobile one touch can reach both the drawer (or a marker) and the
+    -- area under it: the drawer's tap followed a quest, then this click on
+    -- release toggled it, or another quest, and automatic following took
+    -- over a second later (user report 2026-11-29). A click under the
+    -- drawer is the drawer's, and an area means "follow this quest", never
+    -- the tracker's unfollow toggle, as a quest number does.
+    local drawer = UQ:GetModule("MapDrawer")
+    if drawer and drawer.CoversCursor and drawer:CoversCursor() then
+        return false
+    end
+    local quest = area and area.unrealQuestQuest
+    if IsFollowedQuest(quest) then
+        return false
+    end
+    return self:FollowQuest(quest, "worldMapObjective")
 end
 
 function WorldMapPins:OnQuestMarkerEnter(pin)
@@ -2473,15 +2506,39 @@ function WorldMapPins:OnQuestMarkerLeave(pin)
     self:ReleaseHoverTooltip(pin)
 end
 
-function WorldMapPins:OnQuestMarkerClick(pin)
+-- On the mobile map the quest drawer (Quest/MapDrawer.lua) owns marker taps:
+-- a tap opens the marker's card (the hover tooltip's stand-in). A quest
+-- number is followed first, as the desktop click does (user request
+-- 2026-11-29).
+function WorldMapPins:DrawerTakesTap(pin)
+    local drawer = UQ:GetModule("MapDrawer")
+    if not drawer or not drawer.IsActive or not drawer:IsActive() then
+        return false
+    end
+    drawer:TakeMarkerClick(pin)
+    return true
+end
+
+-- Follows a quest-number marker's quest; already followed, nothing changes.
+function WorldMapPins:FollowMarkerQuest(pin)
     local quest = pin and pin.unrealQuestQuest
-    local mainQuest = MainQuest()
-    if quest and mainQuest and mainQuest:IsMain(quest.titleKey) then
+    if IsFollowedQuest(quest) then
         -- A pin means "follow this quest", not the tracker's deliberate
         -- follow/unfollow toggle. Clicking the current target is idempotent.
         return false
     end
     return self:FollowQuest(quest, "worldMapQuestNumber")
+end
+
+function WorldMapPins:OnQuestMarkerClick(pin)
+    -- A touch the drawer answered (closing its card) is not the marker's.
+    local drawer = UQ:GetModule("MapDrawer")
+    if drawer and drawer.CoversCursor and drawer:CoversCursor() then
+        return false
+    end
+    local followed = self:FollowMarkerQuest(pin)
+    self:DrawerTakesTap(pin)
+    return followed
 end
 
 local function QuestHasMapId(quest, questId)
@@ -3752,6 +3809,7 @@ function WorldMapPins:GetGiverPin(index)
         -- shift-click -- it takes the mouse for its own tooltip but has no
         -- OnClick to run. See Client.RaiseWorldMapPin.
         Client.RaiseWorldMapPin(pin, GIVER_LEVEL_BOOST)
+        Client.SetWorldMapPinZoomGrows(pin)
         -- Base size the hover grow/shrink scales from and returns to.
         pin.unrealQuestBaseWidth = GIVER_ICON_WIDTH
         pin.unrealQuestBaseHeight = GIVER_ICON_HEIGHT
@@ -3986,6 +4044,7 @@ function WorldMapPins:OnGiverClick(pin)
     local ctrlHeld = Client.IsControlKeyDown()
     RecordGiverClick(shiftHeld)
     if not shiftHeld and not ctrlHeld then
+        self:DrawerTakesTap(pin)
         return
     end
 
@@ -4063,6 +4122,7 @@ function WorldMapPins:GetTurnInPin(index)
         Client.SetWorldMapPinTexture(pin, Client.ACTIVE_QUEST_TEXTURE)
         Client.SetWorldMapPinSize(pin, TURNIN_ICON_WIDTH, TURNIN_ICON_HEIGHT)
         Client.RaiseWorldMapPin(pin, TURNIN_LEVEL_BOOST)
+        Client.SetWorldMapPinZoomGrows(pin)
         -- Base size the hover grow/shrink scales from and returns to.
         pin.unrealQuestBaseWidth = TURNIN_ICON_WIDTH
         pin.unrealQuestBaseHeight = TURNIN_ICON_HEIGHT
@@ -4091,8 +4151,15 @@ local function FirstTurnInQuest(point)
 end
 
 function WorldMapPins:OnTurnInClick(pin)
-    return self:FollowQuest(FirstTurnInQuest(pin and pin.unrealQuestTurnIn),
-        "worldMapTurnIn")
+    if self:DrawerTakesTap(pin) then
+        return false
+    end
+    local quest = FirstTurnInQuest(pin and pin.unrealQuestTurnIn)
+    -- Follow only, as a quest number: never the unfollow toggle.
+    if IsFollowedQuest(quest) then
+        return false
+    end
+    return self:FollowQuest(quest, "worldMapTurnIn")
 end
 
 function WorldMapPins:OnTurnInEnter(pin)
@@ -5015,6 +5082,14 @@ function WorldMapPins:Refresh()
         RecordDiagnostic("probeIsolation", nil, nil, 0, 0, 0)
         return
     end
+    -- The map's "Quest markers" layer is off. Dirty, so switching it back on
+    -- rebuilds the scene at once.
+    if not self:QuestMarkersShown() then
+        HideAllPools()
+        self.dirty = true
+        self:MarkPass("skip:layerOff")
+        return
+    end
     if not self.canvasDetected then
         self.canvasDetected = true
         UQ:DeclareCapability("worldMapCanvas", "detected",
@@ -5806,6 +5881,180 @@ function WorldMapPins:GetRelevantBagItemIds(quests)
     end
     table.sort(ids)
     return ids
+end
+
+-- Mobile map drawer (Quest/MapDrawer.lua) ----------------------------------
+
+-- The map's "Quest markers" layer: off hides this layer and the quest vendor
+-- pins on the world map; the minimap keeps both. Only unrealMap's layout
+-- has the switch, so anywhere else the markers always show.
+function WorldMapPins:QuestMarkersShown()
+    local config = UQ:GetModule("Config")
+    if not config or config:Get("mapQuestMarkers") ~= false then
+        return true
+    end
+    local drawer = UQ:GetModule("MapDrawer")
+    return not (drawer and drawer.HasLayers and drawer:HasLayers())
+end
+
+function WorldMapPins:SetQuestMarkersShown(shown)
+    local config = UQ:GetModule("Config")
+    if config then
+        config:Set("mapQuestMarkers", shown and true or false)
+    end
+    self.dirty = true
+    self:Refresh()
+    local vendors = UQ:GetModule("QuestVendorPins")
+    if vendors then
+        vendors.lastWorldDrawAt = nil
+        if vendors.Refresh then
+            vendors:Refresh()
+        end
+    end
+end
+
+-- The canvas box (WorldMapButton fractions u0, v0, u1, v1) around what the
+-- drawn scene shows for `quest`: its numbered markers and objective dots or
+-- cells, or its turn-in once complete (and when nothing else is drawn), and
+-- how many points went into it. Nil when nothing of it is on this map.
+function WorldMapPins:GetQuestCanvasBounds(quest)
+    if not quest then
+        return nil
+    end
+    local u0, v0, u1, v1, count = 1, 1, 0, 0, 0
+    local function Take(pin)
+        local u, v = pin and pin.unrealQuestMapX, pin and pin.unrealQuestMapY
+        if type(u) ~= "number" or type(v) ~= "number" then
+            return
+        end
+        if u < u0 then u0 = u end
+        if v < v0 then v0 = v end
+        if u > u1 then u1 = u end
+        if v > v1 then v1 = v end
+        count = count + 1
+    end
+    local index
+    if quest.isComplete ~= 1 then
+        index = 1
+        while index <= (self.visibleCount or 0) do
+            local pin = self.pool[index]
+            if pin and SameQuest(pin.unrealQuestQuest, quest) then
+                Take(pin)
+            end
+            index = index + 1
+        end
+        index = 1
+        while index <= (self.areaVisibleCount or 0) do
+            local area = self.areaPool[index]
+            if area and SameQuest(area.unrealQuestQuest, quest) then
+                Take(area)
+            end
+            index = index + 1
+        end
+    end
+    if count == 0 then
+        index = 1
+        while index <= (self.turnInVisibleCount or 0) do
+            local pin = self.turnInPool[index]
+            local quests = pin and pin.unrealQuestTurnIn and pin.unrealQuestTurnIn.quests
+            local questIndex = 1
+            while quests and quests[questIndex] do
+                if SameQuest(quests[questIndex], quest) then
+                    Take(pin)
+                    break
+                end
+                questIndex = questIndex + 1
+            end
+            index = index + 1
+        end
+    end
+    if count == 0 then
+        return nil
+    end
+    return u0, v0, u1, v1, count
+end
+
+-- A pin the player can see at its place: placed, inside the zoomed window
+-- and not withheld by a hover (Client.PositionWorldMapPin's flags).
+local function PinOnScreen(pin)
+    return pin and type(pin.unrealQuestMapX) == "number"
+        and pin.unrealQuestInViewShown ~= false and not pin.unrealQuestSuppressed
+end
+
+-- The marker nearest cursor pixels x, y within `radius` pixels: a numbered
+-- quest marker, a "?" or a "!" first; failing those, an objective dot or a
+-- drawn area cell. Returns the pin and its kind ("quest", "turnIn", "giver",
+-- "objective"), or nil. Pixels come from the zoom host's canvas transform
+-- (Client.MobileMapCanvasPixels), never from a scaled pin's edges
+-- (frames.scaled_frame_edge_coordinates_mixed_space).
+function WorldMapPins:FindMarkerNear(x, y, radius)
+    if type(x) ~= "number" or type(y) ~= "number" or type(radius) ~= "number" then
+        return nil
+    end
+    local groups = {
+        { self.pool, self.visibleCount, "quest", "unrealQuestQuest" },
+        { self.turnInPool, self.turnInVisibleCount, "turnIn", "unrealQuestTurnIn" },
+        { self.giverPool, self.giverVisibleCount, "giver", "unrealQuestGiver" },
+        { self.areaPool, self.areaVisibleCount, "objective", "unrealQuestQuest" },
+    }
+    local best, bestKind, bestDistance = nil, nil, radius * radius
+    local groupIndex = 1
+    while groups[groupIndex] do
+        local group = groups[groupIndex]
+        local index = 1
+        while index <= (group[2] or 0) do
+            local pin = group[1][index]
+            if PinOnScreen(pin) and pin[group[4]] and not pin.unrealQuestHoverOnly then
+                local px, py = Client.MobileMapCanvasPixels(pin.unrealQuestMapX, pin.unrealQuestMapY)
+                if px then
+                    local distance = (px - x) * (px - x) + (py - y) * (py - y)
+                    if distance <= bestDistance then
+                        best, bestKind, bestDistance = pin, group[3], distance
+                    end
+                end
+            end
+            index = index + 1
+        end
+        -- Dots and cells only when no marker was in reach.
+        if best and groupIndex == 3 then
+            return best, bestKind
+        end
+        groupIndex = groupIndex + 1
+    end
+    return best, bestKind
+end
+
+-- The tooltip lines of the pin's own marker, for the drawer's card: the
+-- quest's, the turn-in point's, or the giver's (without its shift-click hint,
+-- a desktop gesture).
+function WorldMapPins:BuildCardLines(pin)
+    local database = Database()
+    if not database or not pin then
+        return nil
+    end
+    if pin.unrealQuestGiver then
+        return BuildGiverTooltipLines(database, pin.unrealQuestGiver,
+            pin.unrealQuestAvailableQuestIds or {}, true)
+    end
+    if pin.unrealQuestTurnIn then
+        return BuildTurnInTooltipLines(database, pin.unrealQuestTurnIn)
+    end
+    if pin.unrealQuestQuest then
+        return BuildQuestTooltipLines(database, pin.unrealQuestQuest)
+    end
+    return nil
+end
+
+-- The log quest a pin stands for: its own, or the first one handed in at a
+-- turn-in point (a complete one first). Givers offer quests not in the log.
+function WorldMapPins:GetPinQuest(pin)
+    if not pin then
+        return nil
+    end
+    if pin.unrealQuestTurnIn then
+        return FirstTurnInQuest(pin.unrealQuestTurnIn)
+    end
+    return pin.unrealQuestQuest
 end
 
 function WorldMapPins:GetStatus()

@@ -727,7 +727,12 @@ local function BuildTurnIn(liveTitle, database, language, completable)
     local read = Dialogue.turnInRewards or {}
     local turnIn = { completable = completable and true or false,
         logIndex = logIndex, choices = {}, rewards = {}, lines = {} }
-    local function Copy(source, target)
+    -- GearAdvisor's marks on the choices, read from the quest log entry,
+    -- as the completion page shows them from the quest-giver window.
+    local gear = UQ:GetModule("GearAdvisor")
+    local marks = logIndex and gear and gear.GetQuestLogMarks
+        and gear:GetQuestLogMarks(logIndex) or nil
+    local function Copy(source, target, withMarks)
         local index = 1
         while source and index <= table.getn(source) do
             local item = source[index]
@@ -735,12 +740,14 @@ local function BuildTurnIn(liveTitle, database, language, completable)
                 name = ItemName(database, language, item.name),
                 texture = item.texture, count = item.count,
                 kind = item.kind, index = item.index,
+                advisor = marks and (withMarks and marks[item.index]
+                    or not withMarks and marks.guaranteed and marks.guaranteed[item.index]) or nil,
             })
             index = index + 1
         end
     end
-    Copy(read.choices, turnIn.choices)
-    Copy(read.rewards, turnIn.rewards)
+    Copy(read.choices, turnIn.choices, true)
+    Copy(read.rewards, turnIn.rewards, false)
     if type(read.money) == "number" and read.money > 0 then
         turnIn.money = read.money
         table.insert(turnIn.lines, MoneyLine(read.money,
@@ -771,7 +778,8 @@ local function BuildRewardPanel(database, language, choices, rewards, marks,
                 texture = item.texture, count = item.count,
                 usable = item.usable,
                 tooltipType = kind, index = item.index,
-                advisor = withMarks and marks and marks[index] or nil,
+                advisor = marks and (withMarks and marks[index]
+                    or not withMarks and marks.guaranteed and marks.guaranteed[index]) or nil,
             }
             if selectable and kind == "choice" then
                 tile.payload = { kind = "rewardChoice", index = item.index }
@@ -967,11 +975,12 @@ local function BuildView(mode)
                 .. tostring(nativeObjective or "")
             ApplyPages(view, view.interactionKey .. "\031" .. body, body)
             local choices = Client.GetQuestDialogueItems("choice")
+            local rewards = Client.GetQuestDialogueItems("reward")
             local gear = UQ:GetModule("GearAdvisor")
             local marks = gear and gear.GetDialogueMarks
-                and gear:GetDialogueMarks(choices) or nil
+                and gear:GetDialogueMarks(choices, rewards) or nil
             view.turnIn = BuildRewardPanel(database, language, choices,
-                Client.GetQuestDialogueItems("reward"), marks, false, 0)
+                rewards, marks, false, 0)
             SetClickActions(view, "accept")
             -- A theme's action button on the card's bottom band
             -- (Client.RenderQuestDialogueActionButton).
@@ -1024,7 +1033,7 @@ local function BuildView(mode)
             local rewards = Client.GetQuestDialogueItems("reward")
             local gear = UQ:GetModule("GearAdvisor")
             local marks = gear and gear.GetDialogueMarks
-                and gear:GetDialogueMarks(choices) or nil
+                and gear:GetDialogueMarks(choices, rewards) or nil
             view.turnIn = BuildRewardPanel(database, language, choices, rewards,
                 marks, true, Dialogue.selectedChoice)
             local spell = Client.GetQuestDialogueRewardSpell()
@@ -1040,7 +1049,8 @@ local function BuildView(mode)
             index = 1
             while index <= table.getn(rewards) do
                 table.insert(inspectorCards, ItemRow(rewards[index], false, 0,
-                    database, language, nil))
+                    database, language, marks and marks.guaranteed
+                        and marks.guaranteed[index] or nil))
                 index = index + 1
             end
             if spell then

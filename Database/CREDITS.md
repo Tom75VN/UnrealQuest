@@ -8,6 +8,9 @@ The database content originates from the VMaNGOS world database and is packaged 
 - VMaNGOS — world database source used by pfQuest
 
 UnrealQuest changes only the Lua table namespace/packaging so the data can be loaded through `UnrealQuestData`. The underlying Vanilla data is retained unchanged; the set of bundled locales is reduced.
+`tools/pack_database.py` writes the bulky tables in a compact layout: text as one string per
+language, lists positionally, item records without any relation omitted, and patrol routes
+without the fields the addon never reads (delay, script, orientation, instance world positions).
 
 Included locales: enUS, esES, frFR, ruRU, zhCN. pfQuest's deDE, koKR, ptBR and zhTW
 tables were dropped to keep the bundled database small. A client reporting one of

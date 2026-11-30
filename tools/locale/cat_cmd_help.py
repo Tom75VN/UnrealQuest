@@ -138,6 +138,18 @@ STRINGS = {
     "/uq tracker items             показывать кнопки предметов задания или нет",
     "/uq tracker items             是否显示任务物品按钮",
 ),
+"CMD_HELP_TRACKER_MOBILE": (
+    "/uq tracker mobile            compact mobile tracker, or the full window",
+    "/uq tracker mobile            suivi compact mobile, ou la fenêtre complète",
+    "/uq tracker mobile            компактный мобильный трекер или полное окно",
+    "/uq tracker mobile            紧凑的移动端追踪器，或完整窗口",
+),
+"CMD_HELP_TRACKER_JOURNAL": (
+    "/uq tracker journal           fullscreen mobile quest journal, or the standard quest log",
+    "/uq tracker journal           journal de quêtes mobile plein écran, ou le journal standard",
+    "/uq tracker journal           полноэкранный мобильный журнал заданий или обычный журнал",
+    "/uq tracker journal           全屏移动端任务日志，或标准任务日志",
+),
 "CMD_HELP_TRACKER_WIDTH": (
     "/uq tracker width <110-600>   how wide the window is",
     "/uq tracker width <110-600>   largeur de la fenêtre",

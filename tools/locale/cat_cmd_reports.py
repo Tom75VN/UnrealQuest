@@ -776,6 +776,22 @@ STRINGS = {
     "boutons d'objet de quête du suivi : %s",
     "кнопки предметов задания в трекере: %s",
     "追踪器任务物品按钮：%s"),
+"CMD_TRACKER_MOBILE_SET": (
+    "compact mobile tracker %s",
+    "suivi compact mobile : %s",
+    "компактный мобильный трекер: %s",
+    "紧凑移动端追踪器：%s"),
+"CMD_TRACKER_MOBILE_DESKTOP_NOTE": (
+    "it only appears on the mobile client",
+    "il n'apparaît que sur le client mobile",
+    "он появляется только в мобильном клиенте",
+    "它只在移动客户端上显示"),
+"CMD_TRACKER_JOURNAL_SET": (
+    "fullscreen mobile quest journal %s",
+    "journal de quêtes mobile plein écran : %s",
+    "полноэкранный мобильный журнал заданий: %s",
+    "全屏移动端任务日志：%s",
+),
 "CMD_TRACKER_NATIVE_HIDDEN": (
     "native quest watch panel hidden", "panneau de suivi natif masqué",
     "родная панель слежения скрыта", "原生任务监视面板已隐藏"),

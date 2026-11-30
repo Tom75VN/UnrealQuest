@@ -152,6 +152,10 @@ local defaults = {
     -- (Core/SupportPopup.lua). Account-wide, like unrealMap's.
     supportPopupDismissed = false,
 
+    -- Not an option: set by the close button of the mobile map's unrealMap
+    -- notice (Quest/MapDrawer.lua), which then never shows again.
+    mapNoticeUnrealMapDismissed = false,
+
     -- Shows the fixed respawn duration recorded by the bundled world data on
     -- creature and game-object tooltips. A zero or absent duration is unknown
     -- and stays hidden rather than being presented as an instant respawn.
@@ -462,6 +466,24 @@ local defaults = {
     -- still sink below every quest still in progress. On by default.
     trackerRecentFirst = true,
 
+    -- On the Android client only: the compact panel under the player portrait
+    -- (Quest/MobileTracker.lua) stands in for the HUD window. Toggled by /uq
+    -- tracker mobile. Ignored on desktop.
+    trackerMobileCompact = true,
+    -- The mobile panel shrunk to the addon logo by the player (a tap on the
+    -- title row's logo); a tap on the logo opens it again. Kept across
+    -- sessions.
+    trackerMobileMinimized = false,
+    -- On the Android client only: the fullscreen quest journal
+    -- (Quest/MobileJournal.lua) replaces the stock Quest Log. Toggled by /uq
+    -- tracker journal. Ignored on desktop.
+    trackerMobileJournal = true,
+
+    -- The map Layers menu's "Quest markers" switch on unrealMap's mobile
+    -- world map (Quest/MapDrawer.lua), which only that layout offers and only
+    -- it reads.
+    mapQuestMarkers = true,
+
     -- The native five-quest panel is redundant while this window is up, and is
     -- restored the moment either this setting or trackerEnabled is turned off.
     trackerHideNativeWatch = true,
@@ -492,6 +514,9 @@ local defaults = {
     -- the window that now holds UnrealQuest's page, so a second one would be
     -- two buttons for one destination.
     minimapButton = true,
+    -- Where the player dragged it on the minimap's rim, in degrees
+    -- counter-clockwise from the right; false keeps the default spot.
+    minimapButtonAngle = false,
 
     settingsPoint = "CENTER",
     settingsRelativePoint = "CENTER",
@@ -780,7 +805,10 @@ function Config:OnInit()
 
     self.store = UnrealQuestDB
     self.characterStore = UnrealQuestCharDB
-    UQ.debug = UnrealQuestDB.debug and true or false
+    -- Debug chat output is session-only: always off at login, whatever an
+    -- older build saved. `/uq debug` turns it on until the next reload.
+    UnrealQuestDB.debug = false
+    UQ.debug = false
 end
 
 -- Which store a section belongs to. Everything else about a section -- the

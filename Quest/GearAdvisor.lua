@@ -428,38 +428,68 @@ local function EquippedScore(group, cache, weights)
     return lowest
 end
 
--- Ranks the offered choices. Returns { [choiceIndex] = { arrow, coin } } and
--- whether every input was available (an incomplete result is not cached).
-function GearAdvisor:Evaluate(rewards, spec)
+local function GiverLines(kind, index)
+    return Client.GetQuestGiverItemTooltipLines(kind, index)
+end
+
+-- Ranks the offered choices. Returns { [choiceIndex] = { arrow, coin },
+-- guaranteed = { [rewardIndex] = { arrow } } } and whether every input was
+-- available (an incomplete result is not cached). A guaranteed reward is not
+-- ranked: green when it beats what is worn (the player should put it on),
+-- red when it does not. readLines(kind, index) gives a reward's tooltip rows,
+-- kind "choice" or "reward"; the quest-giver window's by default.
+function GearAdvisor:Evaluate(rewards, spec, readLines, guaranteed)
+    readLines = readLines or GiverLines
     local weights = spec and WEIGHTS[spec]
-    local marks = {}
+    local marks = { guaranteed = {} }
     local complete = true
     local cache = {}
     local upgrades = {}
+
+    -- "upgrade", "worse", or nil for a reward that is not gear the player
+    -- can wear (or whose inputs are missing, which marks the result incomplete).
+    local function Judge(kind, reward, index)
+        if not weights or not reward.usable then
+            return nil
+        end
+        local lines = readLines(kind, index)
+        if not lines then
+            complete = false
+            return nil
+        end
+        local item = GearAdvisor.ParseItem(lines)
+        reward.group = item.group
+        if not item.group then
+            return nil
+        end
+        reward.score = GearAdvisor.Score(item.stats, weights)
+        reward.equipped = EquippedScore(item.group, cache, weights)
+        if reward.equipped == nil then
+            complete = false
+            return nil
+        end
+        return reward.score > reward.equipped and "upgrade" or "worse"
+    end
+
     local total = table.getn(rewards)
     local index = 1
     while index <= total do
-        local reward = rewards[index]
         marks[index] = { arrow = nil, coin = false }
-        if weights and reward.usable then
-            local lines = Client.GetQuestGiverItemTooltipLines("choice", index)
-            if not lines then
-                complete = false
-            else
-                local item = GearAdvisor.ParseItem(lines)
-                reward.group = item.group
-                if item.group then
-                    reward.score = GearAdvisor.Score(item.stats, weights)
-                    reward.equipped = EquippedScore(item.group, cache, weights)
-                    if reward.equipped == nil then
-                        complete = false
-                    elseif reward.score > reward.equipped then
-                        table.insert(upgrades, index)
-                    else
-                        marks[index].arrow = "worse"
-                    end
-                end
-            end
+        local verdict = Judge("choice", rewards[index], index)
+        if verdict == "upgrade" then
+            table.insert(upgrades, index)
+        elseif verdict == "worse" then
+            marks[index].arrow = "worse"
+        end
+        index = index + 1
+    end
+
+    index = 1
+    while guaranteed and index <= table.getn(guaranteed) do
+        local verdict = Judge("reward", guaranteed[index], index)
+        if verdict then
+            marks.guaranteed[index] = { arrow = verdict == "upgrade" and "best" or "worse",
+                coin = false }
         end
         index = index + 1
     end
@@ -518,7 +548,7 @@ end
 
 function GearAdvisor:Clear()
     if self.applied then
-        Client.ClearQuestRewardGearMarks()
+        Client.ClearQuestRewardGearMarks("complete")
         self.applied = nil
     end
     self.signature = nil
@@ -526,30 +556,41 @@ function GearAdvisor:Clear()
     self.marks = nil
 end
 
--- The offered choices, or nil while any of them is not cached yet.
-local function ReadChoices()
-    local choices = Client.GetQuestGiverRewardCounts()
-    local rewards = {}
-    local index = 1
-    while index <= choices do
-        local name, _, usable = Client.GetQuestGiverItemDetails("choice", index)
-        if not name then
-            return nil
+-- The quest-giver window's item rewards, { choices = {...}, rewards = {...} }
+-- of { name, usable }, or nil while any of them is not cached yet.
+local function ReadGiverItems()
+    local counts = { Client.GetQuestGiverRewardCounts() }
+    local items = { choices = {}, rewards = {} }
+    local kinds = { { "choice", "choices" }, { "reward", "rewards" } }
+    local kind = 1
+    while kind <= 2 do
+        local list = items[kinds[kind][2]]
+        local index = 1
+        while index <= (counts[kind] or 0) do
+            local name, _, usable = Client.GetQuestGiverItemDetails(kinds[kind][1], index)
+            if not name then
+                return nil
+            end
+            list[index] = { name = name, usable = usable }
+            index = index + 1
         end
-        rewards[index] = { name = name, usable = usable }
-        index = index + 1
+        kind = kind + 1
     end
-    return rewards
+    return items
 end
 
-local function Signature(rewards, spec)
+local function Signature(items, spec)
     local parts = { spec or "-", tostring(Client.GetPlayerLevel() or 0) }
-    local index = 1
-    while index <= table.getn(rewards) do
-        table.insert(parts, rewards[index].name .. (rewards[index].usable and "+" or "-"))
-        index = index + 1
+    local function Add(list, tag)
+        local index = 1
+        while index <= table.getn(list) do
+            table.insert(parts, tag .. list[index].name .. (list[index].usable and "+" or "-"))
+            index = index + 1
+        end
     end
-    index = 1
+    Add(items.choices, "c:")
+    Add(items.rewards, "r:")
+    local index = 1
     while index <= table.getn(GEAR_SLOTS) do
         table.insert(parts, tostring(Client.GetEquippedItemLink(GEAR_SLOTS[index])))
         index = index + 1
@@ -557,66 +598,98 @@ local function Signature(rewards, spec)
     return table.concat(parts, "|")
 end
 
+local function HasItems(items)
+    return items and (table.getn(items.choices) + table.getn(items.rewards)) > 0
+end
+
+-- Marks the reward buttons of `surfaceName` ("complete" or "log"): the
+-- choices come first on both panels, then the guaranteed rewards. Each
+-- button is also checked by name, so one this module did not predict is
+-- never marked.
+local function ApplyButtons(marks, items, surfaceName)
+    local choices = table.getn(items.choices)
+    local index = 1
+    while index <= 10 do
+        local mark, item
+        if index <= choices then
+            mark, item = marks[index], items.choices[index]
+        else
+            mark = marks.guaranteed and marks.guaranteed[index - choices]
+            item = items.rewards[index - choices]
+        end
+        if mark and item and Client.GetQuestRewardButtonText(index, surfaceName) == item.name then
+            Client.SetQuestRewardGearMark(index, mark.arrow, mark.coin, surfaceName)
+        else
+            Client.SetQuestRewardGearMark(index, nil, false, surfaceName)
+        end
+        index = index + 1
+    end
+end
+
 function GearAdvisor:Refresh()
+    self:RefreshQuestLog()
     if not Enabled() or not Client.IsQuestGiverCompletionShown() then
         self:Clear()
         return
     end
-    local rewards = ReadChoices()
-    if not rewards or table.getn(rewards) == 0 then
+    local items = ReadGiverItems()
+    if not HasItems(items) then
         self:Clear()
         return
     end
     local spec = self:ResolveSpec()
-    local signature = Signature(rewards, spec)
+    local signature = Signature(items, spec)
     if signature ~= self.signature
         or (self.incomplete and self.incomplete >= RETRY_PASSES) then
-        local marks, complete = self:Evaluate(rewards, spec)
+        local marks, complete = self:Evaluate(items.choices, spec, nil, items.rewards)
         self.marks = marks
-        self.rewards = rewards
+        self.rewards = items.choices
         self.signature = signature
         self.incomplete = (not complete) and 0 or nil
     elseif self.incomplete then
         self.incomplete = self.incomplete + 1
     end
+    ApplyButtons(self.marks, items, "complete")
+    self.applied = true
+end
 
-    -- Choice buttons come first on the panel; each is also checked by name,
-    -- so a button this module did not predict is never marked.
+-- Whether a dialogue reward list (Client.GetQuestDialogueItems) is the same
+-- items, in the same order, as the window's own read.
+local function SameNames(shown, read)
+    shown = type(shown) == "table" and shown or {}
+    if table.getn(shown) ~= table.getn(read) then
+        return false
+    end
     local index = 1
-    while index <= 10 do
-        local mark = self.marks[index]
-        local reward = rewards[index]
-        if mark and reward and Client.GetQuestRewardButtonText(index) == reward.name then
-            Client.SetQuestRewardGearMark(index, mark.arrow, mark.coin)
-        else
-            Client.SetQuestRewardGearMark(index, nil, false)
+    while index <= table.getn(read) do
+        if shown[index].name ~= read[index].name then
+            return false
         end
         index = index + 1
     end
-    self.applied = true
+    return true
 end
 
 -- The marks for the dialogue's reward panel, on the accept page as well as
 -- the completion page: the quest-giver item calls answer on both, so this
 -- evaluates on its own cache rather than through Refresh, which only runs
--- while the stock completion window is up.
-function GearAdvisor:GetDialogueMarks(choices)
-    if type(choices) ~= "table" or table.getn(choices) == 0 or not Enabled() then
+-- while the stock completion window is up. Choices by position, guaranteed
+-- rewards under `guaranteed`.
+function GearAdvisor:GetDialogueMarks(choices, rewards)
+    if not Enabled() then
         return nil
     end
-    local rewards = ReadChoices()
-    if not rewards or table.getn(rewards) ~= table.getn(choices) then return nil end
-    local index = 1
-    while index <= table.getn(choices) do
-        if rewards[index].name ~= choices[index].name then return nil end
-        index = index + 1
+    local items = ReadGiverItems()
+    if not HasItems(items) or not SameNames(choices, items.choices)
+        or (rewards and not SameNames(rewards, items.rewards)) then
+        return nil
     end
     local spec = self:ResolveSpec()
-    local signature = Signature(rewards, spec)
+    local signature = Signature(items, spec)
     local cache = self.dialogueCache
     if not cache or signature ~= cache.signature
         or (cache.incomplete and cache.incomplete >= RETRY_PASSES) then
-        local marks, complete = self:Evaluate(rewards, spec)
+        local marks, complete = self:Evaluate(items.choices, spec, nil, items.rewards)
         cache = { signature = signature, marks = marks,
             incomplete = (not complete) and 0 or nil }
         self.dialogueCache = cache
@@ -624,6 +697,67 @@ function GearAdvisor:GetDialogueMarks(choices)
         cache.incomplete = cache.incomplete + 1
     end
     return cache.marks
+end
+
+-- The marks for one quest-log entry, keyed by the client's choice index and,
+-- under `guaranteed`, its reward index; and the items ({ choices, rewards }
+-- of { name, usable, index }): the Quest Log, the mobile journal and the
+-- dialogue's progress page. The same evaluation as the quest-giver window,
+-- with the tooltips read through SetQuestLogItem. Cached per entry; the item
+-- list is re-read at most every LOG_READ_INTERVAL while the result is complete.
+local LOG_READ_INTERVAL = 1
+
+function GearAdvisor:GetQuestLogMarks(questIndex)
+    if type(questIndex) ~= "number" or not Enabled() then
+        return nil
+    end
+    self.logCache = self.logCache or {}
+    local now = Client.Now() or 0
+    local cache = self.logCache[questIndex]
+    if cache and not cache.incomplete and cache.readAt
+        and now - cache.readAt < LOG_READ_INTERVAL then
+        return cache.marks, cache.items
+    end
+    local items = Client.GetQuestLogItemDetails(questIndex)
+    if not HasItems(items) then
+        self.logCache[questIndex] = nil
+        return nil
+    end
+    local spec = self:ResolveSpec()
+    local signature = Signature(items, spec)
+    if not cache or signature ~= cache.signature
+        or (cache.incomplete and cache.incomplete >= RETRY_PASSES) then
+        local marks, complete = self:Evaluate(items.choices, spec, function(kind, index)
+            return Client.GetQuestLogItemTooltipLines(questIndex, kind, index)
+        end, items.rewards)
+        cache = { signature = signature, marks = marks, items = items,
+            incomplete = (not complete) and 0 or nil }
+        self.logCache[questIndex] = cache
+    elseif cache.incomplete then
+        cache.incomplete = cache.incomplete + 1
+    end
+    cache.readAt = now
+    return cache.marks, cache.items
+end
+
+-- The Quest Log's reward buttons (QuestLogItem<N>), laid out as the
+-- completion window's.
+function GearAdvisor:RefreshQuestLog()
+    local questIndex = Enabled() and Client.IsQuestLogRewardPaneShown()
+        and Client.GetQuestLogSelection() or nil
+    local marks, items = nil, nil
+    if questIndex then
+        marks, items = self:GetQuestLogMarks(questIndex)
+    end
+    if not marks then
+        if self.logApplied then
+            Client.ClearQuestRewardGearMarks("log")
+            self.logApplied = nil
+        end
+        return
+    end
+    ApplyButtons(marks, items, "log")
+    self.logApplied = true
 end
 
 -- Diagnostic lines for /uq gear: the spec and each choice's numbers.
@@ -655,7 +789,10 @@ function GearAdvisor:OnInit()
         .. "and GetTalentTabInfo's background return is FOCUSED_RUNTIME_PROBE "
         .. "(talent.tab_info_background_textures). Equip: effects are parsed in "
         .. "English only; sell prices are bundled Vanilla data. The upside-down "
-        .. "arrow uses swapped top/bottom texture coordinates, not probed here")
+        .. "arrow uses swapped top/bottom texture coordinates, not probed here. "
+        .. "Quest log choices (Quest Log, mobile journal, dialogue progress page) "
+        .. "read GetQuestLogChoiceInfo (isUsable) and GameTooltip:SetQuestLogItem, "
+        .. "documented, not probed")
 end
 
 function GearAdvisor:OnEnable()

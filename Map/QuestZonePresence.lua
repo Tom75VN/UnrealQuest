@@ -399,6 +399,51 @@ function QuestZonePresence:HasPoints(quest, areaId)
     return CachedPresence(self, quest, areaId, "area:", "Compute")
 end
 
+-- The same question over a set of areas (a continent's zones, for the mobile
+-- map drawer): true when any has work, false when every answer is false, nil
+-- when none could be asked -- Compute's nil does not depend on the area, so
+-- the first nil ends the walk. Memoized per `setKey` in its own table, so the
+-- single-area memo the tracker leans on is never thrown away by it.
+function QuestZonePresence:HasPointsInAreas(quest, areaIds, setKey)
+    if type(quest) ~= "table" or type(areaIds) ~= "table" or setKey == nil then
+        return nil
+    end
+    local bagItems = BagItems()
+    local token = "noBags"
+    if bagItems and bagItems.GetToken then
+        token = bagItems:GetToken()
+    end
+    if self.setCacheKey ~= setKey or self.setCacheToken ~= token
+        or (self.setCacheCount or 0) >= MAX_CACHE_ENTRIES then
+        self.setCache = {}
+        self.setCacheCount = 0
+        self.setCacheKey = setKey
+        self.setCacheToken = token
+    end
+    local key = QuestSignature(quest)
+    local entry = self.setCache[key]
+    if entry then
+        return entry.value
+    end
+    local value = nil
+    local index = 1
+    local total = table.getn(areaIds)
+    while index <= total do
+        local answer = self:Compute(quest, areaIds[index])
+        if answer == nil then
+            break
+        end
+        value = answer
+        if answer then
+            break
+        end
+        index = index + 1
+    end
+    self.setCache[key] = { value = value }
+    self.setCacheCount = self.setCacheCount + 1
+    return value
+end
+
 -- Memoized ComputeInstance. Same contract as HasPoints, keyed by instance map.
 function QuestZonePresence:HasInstanceWork(quest, mapId)
     if type(quest) ~= "table" or type(mapId) ~= "number" then

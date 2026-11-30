@@ -5,7 +5,7 @@ Two-page Dragonflight Quest Log for a session with no unrealUI.
 
 The stock quest list is expanded down the left page and the stock detail pane is
 moved onto the right one, inside imported Dragonflight page art
-(media/Textures/QuestLog/, geometry in Compatibility/ClientAPI.lua). The client still
+(media/Textures/QuestLog/Desktop/, geometry in Compatibility/ClientAPI.lua). The client still
 owns selection, scrolling, quest actions and detail population, while
 UnrealQuest's existing level, translation, tracking, reward and action-button
 modules continue to decorate those same native widgets.
@@ -21,7 +21,10 @@ and only as many are installed as end inside the list page. That count is also
 what QUESTS_DISPLAYED is set to, so everything past it is what the client's own
 FauxScrollFrame scrolls -- exactly as the native log behaves.
 
-STANDALONE ONLY.
+STANDALONE ONLY, DESKTOP ONLY.
+
+The Android client ships its own touch Quest Log layout; on it this module
+applies nothing (see Resolve).
 
 unrealUI owns the Quest Log under every one of its themes: its Modern theme
 draws its own two-pane window, its Modern WoW theme and its Classic WoW theme
@@ -47,10 +50,53 @@ local HOST_POLL_INTERVAL = 0.5
 local HOST_POLL_SECONDS = 15
 local REWARD_LAYOUT_INTERVAL = 0.2
 
+-- Same pixel of slack the flag row gives the pane before it hides
+-- (Quest/QuestLogButtons.lua): the art does not travel with the scrolled text.
+local ART_SCROLL_TOLERANCE = 1
+
 StandaloneQuestLog.mode = nil
 StandaloneQuestLog.waited = 0
 StandaloneQuestLog.applied = false
 StandaloneQuestLog.rewardJobStarted = false
+
+-- The model entry of the quest selected in the native log: by quest-log index,
+-- and by title when the index is stale or names another copy of the quest. The
+-- title is read back either way, so a row that moved between two scans never
+-- lends its art to another quest.
+function StandaloneQuestLog:GetSelectedQuest()
+    local selection = Client.GetQuestLogSelection()
+    local state = selection and UQ:GetModule("QuestState")
+    if not state then
+        return nil
+    end
+    local title, _, _, isHeader = Client.GetQuestLogEntry(selection)
+    local titleKey = title and not isHeader and UQ.NameKey(title)
+    if not titleKey then
+        return nil
+    end
+    local quests = state:GetOrderedQuests()
+    local index = 1
+    while quests[index] do
+        if quests[index].index == selection and quests[index].titleKey == titleKey then
+            return quests[index]
+        end
+        index = index + 1
+    end
+    return state:GetQuest(titleKey)
+end
+
+-- The selected quest's category art on the details page, only while that page
+-- shows its heading. Resolver and client both skip an unchanged answer.
+function StandaloneQuestLog:RefreshCategoryArt()
+    local resolver = UQ:GetModule("JournalArtResolver")
+    local quest = self:GetSelectedQuest()
+    local offset = Client.GetQuestLogDetailScrollOffset()
+    local slug = nil
+    if resolver and quest and not (offset and offset > ART_SCROLL_TOLERANCE) then
+        slug = resolver:Resolve(quest)
+    end
+    return Client.SetStandaloneQuestLogCategoryArt(slug)
+end
 
 function StandaloneQuestLog:StartRewardLayoutJob()
     if self.rewardJobStarted or not self.applied then
@@ -71,6 +117,7 @@ function StandaloneQuestLog:StartRewardLayoutJob()
             if Client.IsStandaloneQuestLogShown() then
                 Client.RefreshStandaloneQuestLogRewards()
                 Client.RefreshStandaloneQuestLogFoldFaces()
+                StandaloneQuestLog:RefreshCategoryArt()
             end
         end)
 end
@@ -107,6 +154,21 @@ function StandaloneQuestLog:Resolve(force)
         return self.mode
     end
 
+    -- The Android client draws its own full-screen, touch-sized Quest Log
+    -- (framed rows, big footer buttons). The desktop two-page spread re-anchors
+    -- the same widgets at 676x440 and the client lays them out again, leaving
+    -- page art, the book ring and the close cell scattered over the screen
+    -- (mobile.questlog_native_layout, user screenshot 2026-11-28). The native
+    -- mobile layout wins, exactly as unrealUI does on desktop.
+    if Client.IsMobile() then
+        self.mode = "mobile"
+        UQ:DeclareCapability("standaloneQuestLog", "detected",
+            "mobile client (IsAndroidClient): the client draws its own Quest Log "
+            .. "layout, so UnrealQuest's two-page Quest Log is left off and the "
+            .. "native frame unchanged")
+        return self.mode
+    end
+
     if not force then
         return nil
     end
@@ -127,6 +189,11 @@ function StandaloneQuestLog:Resolve(force)
             .. "art over their stock glyph, which is hidden through GetNormalTexture "
             .. "(documented, not probed) and SetVertexColor's alpha; needs one in-game "
             .. "look that the stock glyph stays gone after a native refresh")
+        UQ:DeclareCapability("questLogCategoryArt", "unverified",
+            "the selected quest's category art is an ARTWORK texture on the page "
+            .. "chrome, dimmed through SetVertexColor's alpha; needs one in-game look "
+            .. "that it draws above the right page, below the native text, and leaves "
+            .. "that text readable")
         local rows = Client.GetStandaloneQuestLogRows()
         UQ:DeclareCapability("standaloneQuestLog", "unverified",
             "no unrealUI in this session, so the native Quest Log was rebuilt as the "

@@ -32,8 +32,11 @@ Table shapes this adapter depends on:
   instances[mapId]  name, type (0 dungeon / 1 raid), min and entrances whose
                       trigger IDs resolve through areatrigger[id].coords
   waypoint_index[unitId][continentGroup] = { routeId, ... }
-  waypoint_routes[routeId].zones[zoneId] = {
-                      { x, y, delay, script, orientation, order }, ... }
+  waypoint_routes[routeId] = "meta|zoneId:x,y,order x,y,order;zoneId:..." with
+                      x and y in hundredths; decoded by PatrolZones
+
+  packed[table name]    the quests/items/units/objects text tables before they
+                      are first read, one string each (see TextTable)
 
   Every "_enUS" text table above also ships as "_ruRU", "_zhCN", "_esES", and
   so on for every locale Database/ has a folder for. Client.GetLocale() picks
@@ -218,19 +221,75 @@ end
 -- could not read a token from) falls back to enUS rather than going blank.
 local locale = "enUS"
 
--- Returns db[baseName .. "_" .. locale] if that table exists, else
--- db[baseName .. "_enUS"]. Both are checked with type(), not existence alone,
--- since a malformed or half-loaded locale file must degrade the same way a
--- missing one does.
+-- Packed text -------------------------------------------------------------
+-- Building every bundled language into tables at login cost about a third of
+-- the addon's load time and heap, for text the session never read. A language
+-- therefore arrives as one string (tools/pack_database.py) and becomes its
+-- table here, the first time something asks for it.
+local function UnpackField(text)
+    if text == "\\-" then
+        return nil
+    end
+    if string.find(text, "\\", 1, true) then
+        return (string.gsub(text, "\\\\", "\\"))
+    end
+    return text
+end
+
+local function UnpackText(baseName, packed)
+    local result = {}
+    if baseName == "quests" then
+        local id, title, objectives, description
+        for id, title, objectives, description in string.gfind(packed,
+            "([0-9]+)\t([^\t\r\n]*)\t([^\t\r\n]*)\t([^\t\r\n]*)") do
+            result[tonumber(id)] = {
+                T = UnpackField(title),
+                O = UnpackField(objectives),
+                D = UnpackField(description),
+            }
+        end
+    else
+        local id, name
+        for id, name in string.gfind(packed, "([0-9]+)\t([^\r\n]*)") do
+            result[tonumber(id)] = UnpackField(name)
+        end
+    end
+    return result
+end
+
+local function TextTable(baseName, language)
+    local key = baseName .. "_" .. language
+    local existing = db[key]
+    if type(existing) == "table" then
+        return existing
+    end
+    local packed = db.packed
+    if type(packed) ~= "table" or type(packed[key]) ~= "string" then
+        return nil
+    end
+    local result = UnpackText(baseName, packed[key])
+    db[key] = result
+    packed[key] = nil
+    return result
+end
+
+-- Returns the client locale's table for baseName if it exists, else the enUS
+-- one. Both are checked with type(), not existence alone, since a malformed or
+-- half-loaded locale file must degrade the same way a missing one does.
+-- The answer is kept: this is asked once per name lookup.
+local localeTables = {}
+
 local function LocaleTable(baseName)
     if not db then
         return nil
     end
-    local localized = db[baseName .. "_" .. locale]
-    if type(localized) == "table" then
-        return localized
+    local known = localeTables[baseName]
+    if known then
+        return known
     end
-    return db[baseName .. "_enUS"]
+    known = TextTable(baseName, locale) or TextTable(baseName, "enUS")
+    localeTables[baseName] = known
+    return known
 end
 
 -- Unlike LocaleTable, this is an exact lookup with no English fallback. A
@@ -241,11 +300,7 @@ local function ExactLocaleTable(baseName, language)
     if not db or type(language) ~= "string" or language == "" then
         return nil
     end
-    local localized = db[baseName .. "_" .. language]
-    if type(localized) ~= "table" then
-        return nil
-    end
-    return localized
+    return TextTable(baseName, language)
 end
 
 -- Recorded gaps in the bundled data -----------------------------------------
@@ -424,6 +479,13 @@ function Database:OnInit()
     if type(resolved) == "string" and resolved ~= "" then
         locale = resolved
     end
+    localeTables = {}
+    -- Decoded here, behind the loading screen, rather than on the first frame
+    -- in the world that happens to ask.
+    LocaleTable("quests")
+    LocaleTable("units")
+    LocaleTable("objects")
+    LocaleTable("items")
 
     if db["quests_" .. locale] then
         UQ:DeclareCapability("questDatabaseLocale", "detected",
@@ -437,17 +499,33 @@ function Database:OnInit()
         "bundled world data loaded; keyed by quest ID, so quest log rows reach it only through title matching")
 end
 
+-- The index builds share one slot per frame, so a login frame never pays for
+-- several chunks at once. Driver order is registration order: titles and quest
+-- givers, which the tracker and the maps wait for, finish before the rest.
+local lastIndexTick = nil
+
+local function ScheduleIndex(name, method)
+    local driver = UQ:GetModule("Driver")
+    if not driver then
+        return
+    end
+    driver:Schedule(name, 0, function()
+        if lastIndexTick == driver.tickCount then
+            return
+        end
+        lastIndexTick = driver.tickCount
+        Database[method](Database)
+    end)
+end
+
 function Database:OnEnable()
     if not self.available then
         return
     end
-    local driver = UQ:GetModule("Driver")
-    if driver then
-        driver:Schedule("database.index", 0, function() Database:IndexChunk() end)
-        driver:Schedule("database.itemnames", 0, function() Database:IndexItemNameChunk() end)
-        driver:Schedule("database.giverindex", 0, function() Database:IndexGiverChunk() end)
-        driver:Schedule("database.respawnindex", 0, function() Database:IndexRespawnChunk() end)
-    end
+    ScheduleIndex("database.index", "IndexChunk")
+    ScheduleIndex("database.giverindex", "IndexGiverChunk")
+    ScheduleIndex("database.itemnames", "IndexItemNameChunk")
+    ScheduleIndex("database.respawnindex", "IndexRespawnChunk")
 end
 
 -- Raw table access ----------------------------------------------------------
@@ -516,6 +594,26 @@ function Database:GetQuestSkill(questId)
         return nil
     end
     return skill
+end
+
+-- The one class a quest is restricted to: quests[id].class is a bitmask where
+-- class ID n contributes 2^(n - 1) (docs/WORLD-DATA-NOTES.md). nil when the
+-- quest is open to every class or to several.
+function Database:GetQuestClassId(questId)
+    local quest = self:GetQuest(questId)
+    local mask = quest and quest.class
+    if type(mask) ~= "number" or mask <= 0 then
+        return nil
+    end
+    local bit, classId = 1, 1
+    while bit < mask do
+        bit = bit * 2
+        classId = classId + 1
+    end
+    if bit ~= mask then
+        return nil
+    end
+    return classId
 end
 
 -- Skill line id -> lowercased names the client may list it under: the
@@ -1302,6 +1400,30 @@ function Database:SearchMobsByName(query, zoneQuery)
     return matches
 end
 
+-- Decodes one packed route into zoneId -> list of { x, y, order }, once. A
+-- route is only ever wanted for the few creatures a map draws, so the other
+-- couple of thousand stay strings.
+local function PatrolZones(routeId)
+    local route = db.waypoint_routes[routeId]
+    if type(route) ~= "string" then
+        return type(route) == "table" and route or nil
+    end
+    local zones = {}
+    local zoneId, list
+    for zoneId, list in string.gfind(route, "([0-9]+):([^;]*)") do
+        local points = {}
+        local count = 0
+        local x, y, order
+        for x, y, order in string.gfind(list, "(%-?[0-9]+),(%-?[0-9]+),([0-9]+)") do
+            count = count + 1
+            points[count] = { tonumber(x) / 100, tonumber(y) / 100, tonumber(order) }
+        end
+        zones[tonumber(zoneId)] = points
+    end
+    db.waypoint_routes[routeId] = zones
+    return zones
+end
+
 -- Permanent open-world patrol routes for one creature in one direct area.
 -- The lightweight unit index points into the two regional route files. Route
 -- points already use the same database-area percentages as unit coordinates,
@@ -1310,7 +1432,7 @@ end
 -- `closed` is true only when this area carries the route's complete original
 -- waypoint order. Some routes are projected in full onto two adjacent area
 -- maps; others genuinely cross a boundary and each map receives only a subset.
--- Counting zone tables cannot distinguish those cases, but point[6] can.
+-- Counting zone tables cannot distinguish those cases, but point[3] can.
 function Database:GetUnitPatrolRoutes(unitId, areaId)
     local routes = {}
     if not db or type(unitId) ~= "number" or type(areaId) ~= "number"
@@ -1331,21 +1453,20 @@ function Database:GetUnitPatrolRoutes(unitId, areaId)
             local routeTotal = table.getn(routeIds)
             while routeIndex <= routeTotal do
                 local routeId = routeIds[routeIndex]
-                local route = db.waypoint_routes[routeId]
-                local points = type(route) == "table" and type(route.zones) == "table"
-                    and route.zones[areaId] or nil
+                local zones = PatrolZones(routeId)
+                local points = zones and zones[areaId] or nil
                 if type(routeId) == "number" and not seen[routeId]
                     and type(points) == "table" and table.getn(points) > 0 then
                     seen[routeId] = true
                     local maxOrder = nil
                     local _, zonePoints
-                    for _, zonePoints in pairs(route.zones) do
+                    for _, zonePoints in pairs(zones) do
                         if type(zonePoints) == "table" then
                             local zonePointIndex = 1
                             local zonePointTotal = table.getn(zonePoints)
                             while zonePointIndex <= zonePointTotal do
                                 local zonePoint = zonePoints[zonePointIndex]
-                                local order = type(zonePoint) == "table" and zonePoint[6] or nil
+                                local order = type(zonePoint) == "table" and zonePoint[3] or nil
                                 if type(order) == "number" and (not maxOrder or order > maxOrder) then
                                     maxOrder = order
                                 end
@@ -1358,15 +1479,15 @@ function Database:GetUnitPatrolRoutes(unitId, areaId)
                     local firstPoint = points[1]
                     local lastPoint = points[pointTotal]
                     if maxOrder and type(firstPoint) == "table" and type(lastPoint) == "table"
-                        and firstPoint[6] == 1 and lastPoint[6] == maxOrder then
+                        and firstPoint[3] == 1 and lastPoint[3] == maxOrder then
                         completeOrder = true
                         local pointIndex = 2
                         while pointIndex <= pointTotal do
                             local point = points[pointIndex]
                             local previous = points[pointIndex - 1]
                             if type(point) ~= "table" or type(previous) ~= "table"
-                                or type(point[6]) ~= "number" or type(previous[6]) ~= "number"
-                                or point[6] ~= previous[6] + 1 then
+                                or type(point[3]) ~= "number" or type(previous[3]) ~= "number"
+                                or point[3] ~= previous[3] + 1 then
                                 completeOrder = false
                                 break
                             end
@@ -3235,10 +3356,7 @@ function Database:StartRankIndex()
         return self.rankIndexReady
     end
     self.rankIndexRequested = true
-    local driver = UQ:GetModule("Driver")
-    if driver then
-        driver:Schedule("database.rankindex", 0, function() Database:IndexRankChunk() end)
-    end
+    ScheduleIndex("database.rankindex", "IndexRankChunk")
     return self.rankIndexReady
 end
 
@@ -3314,7 +3432,7 @@ function Database:IndexRankChunk()
                 if perArea then
                     self.rankedUnitCount = self.rankedUnitCount + 1
                     if self:IsAlertWorthy(unitId) then
-                        local key = UQ.NameKey(self:GetUnitName(unitId))
+                        local key = UQ.FoldName(self:GetUnitName(unitId))
                         if key then
                             local named = self.rankedUnitNameIndex[key]
                             if not named then
@@ -3464,7 +3582,7 @@ function Database:IndexChunk()
         indexCursor = questId
 
         if type(record) == "table" then
-            local key = UQ.NameKey(record.T)
+            local key = UQ.FoldName(record.T)
             if key then
                 local bucket = self.titleIndex[key]
                 if not bucket then
@@ -3580,9 +3698,8 @@ local function AdvanceRespawnIndexSource(module)
 end
 
 local function AddRespawnDurations(module, name, entity)
-    local key = UQ.NameKey(name)
     local coords = type(entity) == "table" and entity.coords or nil
-    if not key or type(coords) ~= "table" then
+    if type(coords) ~= "table" then
         return
     end
 
@@ -3603,7 +3720,9 @@ local function AddRespawnDurations(module, name, entity)
         end
         coordinateIndex = coordinateIndex + 1
     end
-    if not minimum then
+    -- The name is folded last: most records have no timer to file under it.
+    local key = minimum and UQ.FoldName(name)
+    if not key then
         return
     end
 

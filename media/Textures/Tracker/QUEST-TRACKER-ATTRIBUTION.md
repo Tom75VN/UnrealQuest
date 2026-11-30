@@ -45,8 +45,8 @@ right column (pushed) is not wired: a pressed face needs OnMouseDown /
 OnMouseUp, which have no runtime record on this client.
 
 The hover glow behind the glyph is not a new file: it reuses
-`media/Textures/QuestLog/QuestLogRedButton.tga`'s own shared hover-glow cell
-(`media/Textures/QuestLog/ATTRIBUTION.md`), already imported for the standalone Quest
+`media/Textures/Interface/QuestLogRedButton.tga`'s own shared hover-glow cell
+(`media/Textures/QuestLog/Desktop/ATTRIBUTION.md`), already imported for the standalone Quest
 Log's close button. Additive blending is measured inert on this client
 (`rendering.setblendmode_add_inert`), so it is drawn plain `BLEND` like every
 other texture in this file and shown/hidden by the button's own

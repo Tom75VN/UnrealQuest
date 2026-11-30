@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- Quest log: on mobile, a full-screen quest journal with zone artwork, search, rewards and quick quest buttons.
+- Quest log: on mobile, clear Share Quest and Abandon Quest icons in a framed menu.
+- Quest log: on mobile, a gold active More button for quest actions.
+- Quest log: on mobile, complete quests come first in their zone's list.
+- Quest log: on mobile, tap a reward to see its tooltip; tap anywhere to close it.
+- Quest log: upgrade arrows and best-value coin on choose-one rewards, on PC and mobile, before you reach the quest giver.
+- Quest rewards: a green or red arrow on guaranteed gear tells you whether to put it on.
+- Quest log: without unrealUI, the desktop quest page shows the quest's zone, capital, dungeon, raid, class or profession artwork.
+- World map: on mobile, a quest drawer lists the zone's or continent's quests; tap one to follow it and see it on the map.
+- World map: on mobile, the followed quest's name in the quest drawer is coloured by its level.
+- World map: on mobile, opening the map from the quest tracker shows the quest drawer already open.
+- World map: on mobile, tap a quest number to follow it, as on desktop; any marker opens a quick quest card.
+- World map: on mobile with unrealMap, the map's Layers button shows or hides quest markers, services, dungeons, rares and gathering nodes.
+- World map: on mobile without unrealMap, a Filters button shows or hides services, dungeons, rares and gathering nodes.
+- World map: on mobile without unrealMap, a closable notice under + / - recommends installing it.
+- Quest tracker: compact mobile tracker under your portrait showing your next objective and progress; tap to expand, shrink or see the map.
+
+### Changed
+
+- Quest log: on PC, bigger language flags in the header, off the artwork (Modern WoW look).
+- Quest log: mobile header now has a continuous, less repetitive framed background.
+- World map: on mobile, dragging no longer pops tooltips or areas.
+- World map: on mobile, quest giver "!" and turn-in "?" markers are bigger and easier to tap.
+- World map: clicking the followed quest's area or turn-in "?" no longer unfollows it by accident.
+- Navigation arrow: stays fixed at the top middle on the mobile client.
+- Minimap: without unrealUI, the settings button is now a round logo button you can drag around the rim.
+- Options: without unrealUI, a new metal window in unrealUI's look with a bigger header, logo and close button.
+- Options: much shorter descriptions.
+- Options: on mobile, the window fills the screen with twice-as-big text and controls; world map options get their own tab.
+- Options: tap or click a slider's bar to set its value; on mobile, slide your finger along it.
+- Login: faster loading, less memory used and less background work while you play.
+- Options: without unrealUI, pick the addon language from an "Addon language" dropdown on General instead of header flags.
+- Options: dropdowns take the game's modern settings look and fit their options; the language list shows each flag.
+
+### Fixed
+
+- Quest log: with unrealUI, dragging the window dropped the framerate sharply.
+- Quest log: on mobile, pages and buttons were scattered over the screen.
+- World map: quest areas did not show on mobile.
+- Login reminder: text and buttons overlapped on the mobile client.
+- Quest dialogue: a missing icon left a gap before "Ready to turn in" and "Items still missing".
+- Chat: debug messages kept appearing after every reload once turned on.
+
 ## 0.6.0
 
 ### Added
