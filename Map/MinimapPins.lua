@@ -1580,18 +1580,29 @@ function MinimapPins:Refresh()
     -- resolves silently -- another zone's coordinates against another zone's
     -- yard span still draws pins, they simply do not describe the ground. The
     -- route that produced it is the thing that has to be readable afterwards.
-    local identity = {
-        areaId = areaId,
-        areaIdHow = tostring(report.areaIdHow),
-        mapZoneName = tostring(report.mapZoneName),
-        realZoneText = tostring(report.realZoneText),
-        zoneText = tostring(report.zoneText),
-        areaIdFromMapZone = tostring(report.areaIdFromMapZone),
-        areaIdFromRealZoneText = tostring(report.areaIdFromRealZoneText),
-        areaIdFromZoneText = tostring(report.areaIdFromZoneText),
-        playerX = report.playerX,
-        playerY = report.playerY,
-    }
+    --
+    -- One table reused across passes (ten a second), emptied first so no
+    -- field from an earlier state is written out with this one.
+    local identity = self.identityScratch
+    if not identity then
+        identity = {}
+        self.identityScratch = identity
+    else
+        local field
+        for field in pairs(identity) do
+            identity[field] = nil
+        end
+    end
+    identity.areaId = areaId
+    identity.areaIdHow = tostring(report.areaIdHow)
+    identity.mapZoneName = tostring(report.mapZoneName)
+    identity.realZoneText = tostring(report.realZoneText)
+    identity.zoneText = tostring(report.zoneText)
+    identity.areaIdFromMapZone = tostring(report.areaIdFromMapZone)
+    identity.areaIdFromRealZoneText = tostring(report.areaIdFromRealZoneText)
+    identity.areaIdFromZoneText = tostring(report.areaIdFromZoneText)
+    identity.playerX = report.playerX
+    identity.playerY = report.playerY
     local span, spanEvidence = SpanForZoom(zoom, areaId)
     if not span then
         self:HideAll()
@@ -1701,19 +1712,13 @@ function MinimapPins:Refresh()
     -- from the minimap's centre, which is the player, so they appear to follow
     -- the player around instead of staying on the ground. That is invisible
     -- from the pins themselves, so the counter is persisted here.
+    -- Read straight from the driver's index: this runs ten times a second,
+    -- and GetJobReport built a fresh table per job on every pass.
     local driver = UQ:GetModule("Driver")
-    if driver then
-        local jobs = driver:GetJobReport()
-        local jobIndex = 1
-        local jobTotal = table.getn(jobs)
-        while jobIndex <= jobTotal do
-            local job = jobs[jobIndex]
-            if job.name == "map.minimappins" then
-                identity.jobActive = job.active and true or false
-                identity.jobFailures = job.failures
-            end
-            jobIndex = jobIndex + 1
-        end
+    local job = driver and driver.jobsByName and driver.jobsByName["map.minimappins"]
+    if job then
+        identity.jobActive = job.active and true or false
+        identity.jobFailures = job.failures
     end
     if self.objectiveVisible > 0 or self.giverVisible > 0 or self.turnInVisible > 0 then
         self:Record("rendered", identity)

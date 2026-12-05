@@ -39,7 +39,10 @@ being avoided here, and unrealUI wins by design.
 Client.GetUnrealUIQuestLogMode reads for the diagnostic note below. Resolution
 is delayed until that global appears, or until the same fifteen-second
 late-load grace period used by Core/Settings.lua expires, because addon load
-order does not guarantee unrealUI has run when this module is enabled.
+order does not guarantee unrealUI has run when this module is enabled. The
+wait is skipped when the addon registry says unrealUI cannot load
+(HostCanLoad), and cut short by the window opening: OnLogShown decides and lays
+everything out inside the native OnShow, so the stock log is never drawn first.
 ]]
 
 local UQ = UnrealQuest
@@ -49,6 +52,21 @@ local StandaloneQuestLog = UQ:NewModule("StandaloneQuestLog")
 local HOST_POLL_INTERVAL = 0.5
 local HOST_POLL_SECONDS = 15
 local REWARD_LAYOUT_INTERVAL = 0.2
+local REWARD_LAYOUT_JOB = "questlog.standalone.rewards"
+local PREWARM_JOB = "questlog.standalone.prewarm"
+local PREWARM_SECONDS = 2
+
+-- The modules that decorate the native log on their own polls, in the order
+-- their presentations build on each other: text first, then what reads it.
+local SHOW_PASSES = {
+    { "QuestLogTranslation", "Refresh" },
+    { "QuestLogLevels", "Refresh" },
+    { "QuestLogTracking", "InstallRows" },
+    { "QuestLogTracking", "RefreshMarks" },
+    { "QuestLogButtons", "Refresh" },
+    { "QuestLogRewards", "Refresh" },
+    { "GearAdvisor", "RefreshQuestLog" },
+}
 
 -- Same pixel of slack the flag row gives the pane before it hides
 -- (Quest/QuestLogButtons.lua): the art does not travel with the scrolled text.
@@ -107,7 +125,7 @@ function StandaloneQuestLog:StartRewardLayoutJob()
         return
     end
     self.rewardJobStarted = true
-    driver:Schedule("questlog.standalone.rewards", REWARD_LAYOUT_INTERVAL,
+    driver:Schedule(REWARD_LAYOUT_JOB, REWARD_LAYOUT_INTERVAL,
         function()
             -- Reasserts the window art and the page layout after a native show
             -- recreates the client's own artwork. It watches for the
@@ -120,6 +138,67 @@ function StandaloneQuestLog:StartRewardLayoutJob()
                 StandaloneQuestLog:RefreshCategoryArt()
             end
         end)
+end
+
+-- Loads the page art while the log is still closed, then drops the loader.
+function StandaloneQuestLog:Prewarm()
+    local driver = UQ:GetModule("Driver")
+    if self.prewarmed or not self.applied or not driver then
+        return
+    end
+    self.prewarmed = true
+    local loader = Client.PrewarmTextures(Client.GetStandaloneQuestLogTextures())
+    if not loader then
+        return
+    end
+    driver:Schedule(PREWARM_JOB, PREWARM_SECONDS, function()
+        Client.HideObject(loader)
+        driver:Unschedule(PREWARM_JOB)
+    end)
+end
+
+-- Runs inside the native OnShow, before the window's first frame: whatever the
+-- polls would have put on it 0.2 to 0.3 seconds later is put on it now.
+function StandaloneQuestLog:OnLogShown()
+    if not self.mode then
+        self:Resolve(true)
+    end
+    local journal = UQ:GetModule("MobileJournal")
+    if journal and journal:IsEnabled() then
+        return
+    end
+    if self.applied then
+        Client.RefreshStandaloneQuestLogArt(true)
+    end
+    local index = 1
+    while SHOW_PASSES[index] do
+        local pass = SHOW_PASSES[index]
+        local module = UQ:GetModule(pass[1])
+        if module and module.enabled then
+            pcall(module[pass[2]], module)
+        end
+        index = index + 1
+    end
+    if self.applied then
+        Client.RefreshStandaloneQuestLogRewards()
+        Client.RefreshStandaloneQuestLogFoldFaces()
+        self:RefreshCategoryArt()
+        local driver = UQ:GetModule("Driver")
+        if driver then
+            driver:Wake(REWARD_LAYOUT_JOB)
+        end
+    end
+end
+
+-- Whether unrealUI may still appear this session. The registry calls are
+-- documented, not probed, so they are only believed while they know this very
+-- addon; anything unclear keeps the grace period.
+function StandaloneQuestLog:HostCanLoad()
+    if not Client.IsAddOnInstalled("unrealQuest") then
+        return true
+    end
+    return Client.IsAddOnInstalled("unrealUI")
+        and Client.IsAddOnEnabled("unrealUI") ~= false
 end
 
 -- Which unrealUI surface owns the Quest Log. Diagnostic wording only; nothing
@@ -141,8 +220,9 @@ function StandaloneQuestLog:Resolve(force)
         return self.mode
     end
 
-    if Client.HasObject("UnrealUI") then
-        -- Installed is enough. An older unrealUI without its own Quest Log
+    if Client.ResolveUnrealUIHost() then
+        -- Installed is enough (its desktop UI; on mobile it only hosts the
+        -- settings window, so this addon keeps its own Quest Log). An older unrealUI without its own Quest Log
         -- design is still treated as owning this frame, so UnrealQuest never
         -- modifies a native widget it may skin later in the same load sequence.
         self.mode = "host"
@@ -184,6 +264,7 @@ function StandaloneQuestLog:Resolve(force)
     self.applied = applied and true or false
     if self.applied then
         self:StartRewardLayoutJob()
+        self:Prewarm()
         UQ:DeclareCapability("questLogFoldGlyphs", "unverified",
             "header rows and the collapse-all control draw the tracker's plus/minus "
             .. "art over their stock glyph, which is hidden through GetNormalTexture "
@@ -221,9 +302,24 @@ end
 function StandaloneQuestLog:OnInit()
     UQ:DeclareCapability("standaloneQuestLog", "unverified",
         "waiting to determine whether unrealUI is installed and owns the Quest Log")
+    UQ:DeclareCapability("questLogShowPass", "unverified",
+        "the Quest Log is laid out and decorated inside QuestLogFrame's OnShow, chained as the "
+        .. "dialogue's show guard is; needs one in-game look that its first frame is already "
+        .. "the finished window")
+    UQ:DeclareCapability("questLogArtPrewarm", "unverified",
+        "the page art is drawn on one nearly transparent pixel at login; whether that moves "
+        .. "the client's texture load off the first open is not measured")
+    self:InstallShowHandler()
+end
+
+function StandaloneQuestLog:InstallShowHandler()
+    return Client.AddQuestLogShowHandler("standalone", function()
+        StandaloneQuestLog:OnLogShown()
+    end)
 end
 
 function StandaloneQuestLog:OnEnable()
+    self:InstallShowHandler()
     if self:Resolve(false) then
         return
     end
@@ -234,6 +330,9 @@ function StandaloneQuestLog:OnEnable()
         return
     end
 
+    if not self:HostCanLoad() then
+        self.waited = HOST_POLL_SECONDS
+    end
     driver:Schedule("questlog.standalone", HOST_POLL_INTERVAL, function(elapsed)
         StandaloneQuestLog.waited = StandaloneQuestLog.waited
             + (elapsed or HOST_POLL_INTERVAL)

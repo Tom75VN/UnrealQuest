@@ -131,9 +131,11 @@ function frameMeta:RegisterForClicks(a, b, c, d)
     self.clickTokens = self.clickTokens or {}
     for _, token in ipairs({a, b, c, d}) do table.insert(self.clickTokens, token) end
 end
+function frameMeta:SetAllPoints(frame) self.allPoints = frame end
 function frameMeta:ClearAllPoints()
     self.point = nil
     self.points = nil
+    self.allPoints = nil
     self.dragLeft = nil
     self.dragBottom = nil
 end
@@ -2377,7 +2379,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.1'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.2'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -5980,6 +5982,52 @@ check("a collapsed header and an all-collapsed log show the plus glyph",
     and QuestLogCollapseAllButton.unrealQuestFoldFace.unrealQuestArtPiece == 'plusNormal'"""))
 rt.execute("""
     UQ_TEST_LOG[1][5] = nil
+    UQ_TEST_LOG_OFFSET = 0
+    QuestLogTitle1.unrealQuestFoldFace:Hide()
+    QuestLogTitle2:SetText('  Kobold Camp Cleanup')
+    UQ_TEST_SHOW_SHOWN = QuestLogFrame:IsShown()
+    QuestLogFrame:Show()
+    UQ_TEST_STOCK_ART = QuestLogFrame:CreateTexture(nil, 'BACKGROUND')
+    UQ_TEST_STOCK_ART:SetTexture('Interface\\\\QuestFrame\\\\UI-QuestLog-TopLeft')
+    UQ_TEST_STOCK_ART:Show()
+    QuestLogFrame:GetScript('OnShow')()
+""")
+check("the log's own OnShow finishes the window before any tick", rt.eval("""(function()
+    local levelled = string.find(QuestLogTitle2:GetText(), '%[%d+%] Kobold Camp Cleanup')
+    return levelled ~= nil and not UQ_TEST_STOCK_ART:IsShown()
+        and QuestLogTitle1.unrealQuestFoldFace:IsShown()
+end)()"""))
+rt.execute("UQ_TEST_STOCK_ART:SetTexture('Interface\\\\QuestFrame\\\\UI-QuestLog-TopLeft') UQ_TEST_STOCK_ART:Show()")
+rt.execute("UQ_TEST_TICK(0.05, 1)")
+check("artwork recreated after that OnShow is gone on the next tick", rt.eval(
+    "not UQ_TEST_STOCK_ART:IsShown()"))
+check("the grace period is skipped only when the registry rules unrealUI out", rt.eval("""(function()
+    local module = UnrealQuest:GetModule('StandaloneQuestLog')
+    local saved = UQ_TEST_ADDONS
+    UQ_TEST_ADDONS = {}
+    local blind = module:HostCanLoad()
+    UQ_TEST_RegisterAddOn('unrealQuest', true, true)
+    local absent = module:HostCanLoad()
+    UQ_TEST_RegisterAddOn('unrealUI', false, false)
+    local disabled = module:HostCanLoad()
+    UQ_TEST_RegisterAddOn('unrealUI', true, false)
+    local enabled = module:HostCanLoad()
+    UQ_TEST_ADDONS = saved
+    return blind == true and absent == false and disabled == false and enabled == true
+end)()"""))
+check("a log opened during the grace period is decided in its OnShow", rt.eval("""(function()
+    local module = UnrealQuest:GetModule('StandaloneQuestLog')
+    local mode = module.mode
+    module.mode = nil
+    QuestLogFrame:GetScript('OnShow')()
+    local decided = module.mode
+    module.mode = mode
+    return decided == 'standalone'
+end)()"""))
+check("the page art is loaded while the log is closed", rt.eval(
+    "UnrealQuest:GetModule('StandaloneQuestLog').prewarmed == true"))
+rt.execute("""
+    if not UQ_TEST_SHOW_SHOWN then QuestLogFrame:Hide() end
     UQ_TEST_LOG_OFFSET = UQ_TEST_FOLD_OFFSET
 """)
 rt.execute("""
@@ -11084,9 +11132,17 @@ check("the minimap shape is read from GetMinimapShape, then unrealUI, else round
     UnrealUI = { MinimapIsSquare = function() error('boom') end }
     shape, source = Client.GetMinimapShape()
     local broken = shape == 'round' and source == 'default'
+    UnrealUI = nil
+    local savedMobile = UnrealUIMobile
+    UnrealUIMobile = { minimap = { maskOk = true } }
+    shape, source = Client.GetMinimapShape()
+    local mobile = shape == 'square' and source == 'unrealUI mobile'
+    UnrealUIMobile = { minimap = { maskOk = false } }
+    mobile = mobile and Client.GetMinimapShape() == 'round'
+    UnrealUIMobile = savedMobile
     UnrealUI = savedHost
     GetMinimapShape = savedGet
-    return stock and declared and corner and host and broken
+    return stock and declared and corner and host and broken and mobile
 end)()"""))
 check("a square minimap shows corner dots and clamps givers to its sides",
       rt.eval("""(function()
@@ -11362,7 +11418,7 @@ check("quest areas carry numbered POI circle markers", rt.eval("""(function()
     local hover = marker and marker.unrealQuestHoverLayer
     local glow = marker and marker.unrealQuestGlowLayer
     return pins.visibleCount > 0 and marker ~= nil and marker.shown == true
-        and marker.width == 24 and marker.height == 24
+        and marker.width == UnrealQuest.Client.WORLD_MAP_QUEST_POI_SIZE and marker.height == UnrealQuest.Client.WORLD_MAP_QUEST_POI_SIZE
         -- Glow (+2) and circle (+3) both clear a dot (+1) over the cells (+0).
         and marker.frameLevel == pins.areaPool[1].frameLevel + 4
         and marker.mouseEnabled ~= false
@@ -11379,7 +11435,7 @@ check("quest areas carry numbered POI circle markers", rt.eval("""(function()
         and glow.mouseEnabled == false
         and circle.unrealQuestTexture.path
             == UnrealQuest.Client.WORLD_MAP_QUEST_POI_CIRCLE_TEXTURE
-        and math.abs(glow.width - 24 * UnrealQuest.Client.QUEST_POI_GLOW_SCALE) < 1e-6
+        and math.abs(glow.width - UnrealQuest.Client.WORLD_MAP_QUEST_POI_SIZE * UnrealQuest.Client.QUEST_POI_GLOW_SCALE) < 1e-6
         and glow.unrealQuestTexture.vertex[4] == UnrealQuest.Client.QUEST_POI_GLOW_ALPHA
         and glow.unrealQuestTexture.texCoord[1] == 192 / 512
         and marker.unrealQuestLabel == nil
@@ -13952,46 +14008,79 @@ end)()"""))
 # frames over 50ms in a two-minute sample. The sweep exists to force children
 # back through the map's draw path after the fullscreen map redraws over them,
 # so with the map off screen it has nothing to do.
-check("the stable-tick sweep is skipped while the map is off screen",
+# A still map re-places nothing once it has settled (MuMu test 2026-12-02:
+# markers stayed exact without it), open or closed.
+check("a settled map re-places nothing", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    pins.dirty = false
+    for _, open in ipairs({ false, true }) do
+        UIParent.shown = not open
+        UQ_TEST_TICK(0.25, 1)
+        pins.settleUntil = nil
+        UQ_TEST_TICK(0.25, 1)
+        if (pins.rollTotal or 0) <= 0 then return false end
+        local full, before = pins.fullReapplies, pins.rollReapplied or 0
+        UQ_TEST_TICK(0.25, 24)
+        if pins.fullReapplies ~= full or (pins.rollReapplied or 0) ~= before then
+            UIParent.shown = true
+            return false
+        end
+    end
+    UIParent.shown = true
+    return true
+end)()"""))
+check("opening the map sweeps immediately and opens the settle window",
       rt.eval("""(function()
     local pins = UnrealQuest:GetModule('WorldMapPins')
     UIParent.shown = true
-    pins.dirty = false
-    pins.settleUntil = nil
-    -- Start from a sweep that has just happened, rather than from whatever the
-    -- preceding tests left behind: the gate is an interval since the last one,
-    -- so a stale timestamp would let one through and read as a failure here.
-    pins.lastReapply = nil
-    UQ_TEST_TICK(0.5, 1)
-    local before = pins.lastReapply
-    if before == nil then return false end
-    -- Two seconds: twice the on-screen interval, so an ungated sweep runs.
-    UQ_TEST_TICK(0.5, 4)
-    return pins.lastReapply == before
-end)()"""))
-check("opening the map sweeps immediately rather than waiting out the slow interval",
-      rt.eval("""(function()
-    local pins = UnrealQuest:GetModule('WorldMapPins')
-    local before = pins.lastReapply
+    UQ_TEST_TICK(0.25, 1)
+    local before = pins.fullReapplies or 0
     UIParent.shown = false            -- the fullscreen map hides the game UI
-    UQ_TEST_TICK(0.5, 1)
-    local swept = pins.lastReapply ~= before
-    -- ...and the full-rate window is reopened, not merely one sweep allowed.
+    UQ_TEST_TICK(0.25, 1)
+    local swept = (pins.fullReapplies or 0) > before
     local settling = pins.settleUntil ~= nil
     UIParent.shown = true
     return swept and settling
 end)()"""))
-check("an off-screen layer still repairs itself eventually", rt.eval("""(function()
+# The open-map hitch: re-placing every dot in one tick made the frame rate
+# unsteady. While settling, the same forcing rolls over every frame.
+check("a settling map re-forces every frame without a burst",
+      rt.eval("""(function()
     local pins = UnrealQuest:GetModule('WorldMapPins')
+    UIParent.shown = false
+    UQ_TEST_TICK(0.25, 1)
+    pins:MarkSettling()
+    UQ_TEST_TICK(0.05, 1)
+    local total = pins.rollTotal or 0
+    if total < 20 then return false end
+    local full, worst = pins.fullReapplies, 0
+    local before = pins.rollReapplied or 0
+    for _ = 1, 20 do
+        local step = pins.rollReapplied or 0
+        UQ_TEST_TICK(0.05, 1)
+        local done = (pins.rollReapplied or 0) - step
+        if done > worst then worst = done end
+    end
+    local swept = (pins.rollReapplied or 0) - before
     UIParent.shown = true
-    pins.dirty = false
+    return pins.fullReapplies == full and swept >= total - 1
+        and worst <= math.ceil(total / 10)
+end)()"""))
+check("/uq perf idle on brings the still-map sweep back for the session",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    SlashCmdList.UNREALQUEST('perf idle on')
+    if pins.idleForcing ~= true then return false end
+    UIParent.shown = false
+    UQ_TEST_TICK(0.25, 1)
     pins.settleUntil = nil
-    UQ_TEST_TICK(0.5, 1)
-    local before = pins.lastReapply
-    -- Past OFFSCREEN_REAPPLY_INTERVAL: the test for "on screen" is not a probe
-    -- result, so a wrong answer must cost a stale interval, never a stuck layer.
-    UQ_TEST_TICK(0.5, 24)
-    return pins.lastReapply ~= before
+    UQ_TEST_TICK(0.25, 1)
+    local before = pins.rollReapplied or 0
+    UQ_TEST_TICK(0.05, 20)
+    local swept = (pins.rollReapplied or 0) - before >= (pins.rollTotal or 1) - 1
+    SlashCmdList.UNREALQUEST('perf idle off')
+    UIParent.shown = true
+    return swept and pins.idleForcing == nil
 end)()"""))
 # Every early return in Refresh hides every pool, and Refresh runs four times a
 # second, so a continent view or an unindexed database used to walk the whole
@@ -14877,6 +14966,140 @@ check("a map resize repositions cached contour patches without rebuilding them",
     contours:Reapply(true)
     return resized and math.abs(texture.width - oldWidth) < 0.001
 end)()"""))
+# The mobile client draws the dialogue larger and hides unrealUI's unit frames
+# although unrealUI does not count as loaded there (user report 2026-12-05).
+check("mobile dialogue is larger and hides unrealUI unit frames", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior, priorAndroid, priorFrame = UnrealUI, IsAndroidClient, UnrealUIUnitPlayer
+    UnrealUI = { mobile = true }
+    UnrealUIUnitPlayer = CreateFrame("Button", "UnrealUIUnitPlayer", UIParent)
+    UnrealUIUnitPlayer:Show()
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol("IsAndroidClient")
+    Client.ForgetSymbol("UnrealUIUnitPlayer")
+    local larger = Client.GetQuestDialogueMobileScale("minimal") > 1.6
+        and Client.GetQuestDialogueMobileScale("parchment") > 1.6
+        and Client.GetQuestDialogueFlagScale() == 1.56
+    Client.SetGameInterfaceHidden(true)
+    local hidden = not UnrealUIUnitPlayer:IsShown()
+    Client.SetGameInterfaceHidden(false)
+    local restored = UnrealUIUnitPlayer:IsShown()
+    IsAndroidClient = nil
+    Client.ForgetSymbol("IsAndroidClient")
+    local desktop = Client.GetQuestDialogueMobileScale("minimal") == 1
+        and Client.GetQuestDialogueFlagScale() == 1
+    UnrealUIUnitPlayer:Hide()
+    UnrealUI, IsAndroidClient, UnrealUIUnitPlayer = prior, priorAndroid, priorFrame
+    Client.ForgetSymbol("IsAndroidClient")
+    Client.ForgetSymbol("UnrealUIUnitPlayer")
+    return larger and hidden and restored and desktop
+end)()"""))
+# The mobile client's stock fonts read larger than desktop's, so a dialogue
+# label sized from its template is brought back to the desktop size (user
+# report 2026-12-05: Parchment text overlapped).
+check("mobile dialogue ignores the larger mobile template sizes", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local priorAndroid, priorFont, priorTemplate = IsAndroidClient, CreateFont, GameFontNormalSmall
+    CreateFont = function() return { SetFont = function() return true end } end
+    GameFontNormalSmall = { GetFont = function() return "Fonts/FRIZQT__.TTF", 16 end }
+    Client.ForgetSymbol("CreateFont")
+    local function designSize(android)
+        IsAndroidClient = android and function() return 1 end or nil
+        Client.ForgetSymbol("IsAndroidClient")
+        local label = {
+            GetFont = function() return "Fonts/FRIZQT__.TTF", 25.6 end,
+            SetFontObject = function() end,
+        }
+        Client.ScaleQuestDialogueFont(label)
+        table.remove(Client.QUEST_DIALOGUE_FONT.labels)
+        return label.unrealQuestFontDesignSize
+    end
+    local mobile = designSize(true)
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol("IsAndroidClient")
+    local floored = Client.GetQuestDialogueMinFont() == 18
+    local desktop = designSize(false)
+    floored = floored and Client.GetQuestDialogueMinFont() == 6
+    IsAndroidClient, CreateFont, GameFontNormalSmall = priorAndroid, priorFont, priorTemplate
+    Client.ForgetSymbol("IsAndroidClient")
+    Client.ForgetSymbol("CreateFont")
+    return floored and math.abs(mobile - 16) < 0.001 and math.abs(desktop - 25.6) < 0.001
+end)()"""))
+# On mobile the prose labels take no template, so no template shadow.
+check("mobile dialogue prose is created without a template", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local priorAndroid = IsAndroidClient
+    local parent = { CreateFontString = function(_, name, layer, template)
+        return { template = template, SetFont = function() return true end }
+    end }
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol("IsAndroidClient")
+    local mobile = Client.CreateQuestDialogueProse(parent)
+    IsAndroidClient = nil
+    Client.ForgetSymbol("IsAndroidClient")
+    local desktop = Client.CreateQuestDialogueProse(parent)
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol("IsAndroidClient")
+    return mobile.template == nil and desktop.template == "GameFontNormalSmall"
+end)()"""))
+# On mobile the card and the panel under it are centred as one group.
+check("mobile dialogue centres the card with its panel", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local frame = UnrealQuestDialogueFrame
+    local priorAndroid = IsAndroidClient
+    local priorMode, priorHeight = frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight
+    local priorWidth, priorScreen = UQ_TEST_SCREEN_WIDTH, UQ_TEST_SCREEN_HEIGHT
+    UQ_TEST_SCREEN_WIDTH, UQ_TEST_SCREEN_HEIGHT = 1600, 900
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol("IsAndroidClient")
+    local card = Client.GetQuestDialogueLayout(frame).card
+    frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight = true, 100
+    Client.LayoutQuestDialogue(frame)
+    local expected = (card.ELEMENTS_GAP + 100 + card.ELEMENTS_PAD)
+        * Client.QUEST_DIALOGUE_UNIT / 2
+    local grouped = math.abs(frame.unrealQuestRestY - expected) < 0.001
+    frame.unrealQuestElementsMode = false
+    Client.LayoutQuestDialogue(frame)
+    local alone = frame.unrealQuestRestY == 0
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol("IsAndroidClient")
+    frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight = priorMode, priorHeight
+    Client.LayoutQuestDialogue(frame)
+    UQ_TEST_SCREEN_WIDTH, UQ_TEST_SCREEN_HEIGHT = priorWidth, priorScreen
+    return grouped and alone
+end)()"""))
+# Objective dots grow with a zoomed map on mobile only (user report
+# 2026-12-02: too small to read on a phone); desktop keeps them at their size.
+check("objective dots grow under a zoomed map on mobile only", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior, priorAndroid = UnrealUI, IsAndroidClient
+    UnrealUI = {
+        WorldMapZoomState = function() return 4, 1, 1 end,
+        WorldMapZoomWindow = function() return 0, 0, 1, 1 end,
+        -- The zoom is the addon's own view, as with unrealMap on MuMu, so the
+        -- stock mobile map reader stays out of it.
+        WorldMapZoomView = function() return true end,
+    }
+    local dot = Client.CreateWorldMapPin('MobileGrowProbe', 1, 1, 1)
+    Client.SetWorldMapPinMobileZoomGrows(dot, true)
+    local function scaleOn(android)
+        IsAndroidClient = android and function() return 1 end or nil
+        Client.ForgetSymbol("IsAndroidClient")
+        Client.worldMapZoomCache = nil
+        Client.PositionWorldMapPin(dot, 0.5, 0.5)
+        return dot.unrealQuestZoomScale
+    end
+    local desktop = scaleOn(false)
+    local mobile = scaleOn(true)
+    Client.SetWorldMapPinMobileZoomGrows(dot, false)
+    local plain = scaleOn(true)
+    UnrealUI, IsAndroidClient = prior, priorAndroid
+    Client.ForgetSymbol("IsAndroidClient")
+    Client.worldMapZoomCache = nil
+    Client.HideObject(dot)
+    return math.abs(desktop - 0.25) < 0.001 and math.abs(mobile - 0.5) < 0.001
+        and math.abs(plain - 0.25) < 0.001
+end)()"""))
 # unrealMap's "Hide map markers while moving the map": while the zoom provider
 # says so, every world-map frame of this addon is hidden in one pass, no
 # re-apply or redraw shows one again, the hovered pin gets its OnLeave, and
@@ -14894,6 +15117,10 @@ check("markers hidden while the zoomed map moves come back as they were",
         WorldMapZoomMarkersHidden = function() return Z.hidden end,
     }
     Client.IsWorldMapOpen = function() return true end
+    -- The automatic move-hide (desktop too since 2026-12-03) is off here:
+    -- this checks the path `/uq perf movehide off` keeps.
+    local priorMoveHide = Client.worldMapMoveHide
+    Client.worldMapMoveHide = false
     local function tick()
         Client.worldMapZoomCache = nil
         pins:FollowZoomMove()
@@ -14961,9 +15188,45 @@ check("markers hidden while the zoomed map moves come back as they were",
     UnrealUI = prior
     Client.worldMapZoomCache = nil
     Client.IsWorldMapOpen = priorOpen
+    Client.worldMapMoveHide = priorMoveHide
     return shownBefore >= 5 and shownHidden == 0 and shownStill == 0
         and left == 1 and Client.worldMapHoveredPin == nil and same
 end)()"""), str(rt.eval("UQ_TEST_HIDE_DIAG")))
+# The end of a drag at the same scale re-placed every marker in one tick, the
+# hitch felt after each pan (MuMu 2026-12-02); only a new scale needs it.
+check("a pan re-places nothing, a zoom step re-places every marker",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local prior, priorOpen = UnrealUI, Client.IsWorldMapOpen
+    local Z = { zoom = 2, version = 0, move = 0 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return 0.2, 0.2, 0.7, 0.7 end,
+    }
+    Client.IsWorldMapOpen = function() return true end
+    -- The automatic move-hide (desktop too since 2026-12-03) is off here:
+    -- this checks the path `/uq perf movehide off` keeps.
+    local priorMoveHide = Client.worldMapMoveHide
+    Client.worldMapMoveHide = false
+    local function settle()
+        Z.version = Z.version + 1
+        Client.worldMapZoomCache = nil
+        local before = pins.fullReapplies or 0
+        pins:ReapplyVisiblePools()
+        return (pins.fullReapplies or 0) - before
+    end
+    settle()
+    local pan = settle()
+    Z.zoom = 4
+    local step = settle()
+    local panAgain = settle()
+    UnrealUI = prior
+    Client.worldMapZoomCache = nil
+    Client.IsWorldMapOpen = priorOpen
+    Client.worldMapMoveHide = priorMoveHide
+    return pan == 0 and step == 1 and panAgain == 0
+end)()"""))
 # A drag frame of the zoomed map visits only the points the window edges swept
 # past (Client.FollowWorldMapPinsInView). Every followed pin, its linked
 # layers and every patrol stamp must still match the window after each frame,
@@ -14981,6 +15244,10 @@ check("a zoomed-map drag culls markers by edge band with nothing left outside",
         WorldMapZoomWindow = function() return Z.l, Z.t, Z.r, Z.b end,
     }
     Client.IsWorldMapOpen = function() return true end
+    -- The automatic move-hide (desktop too since 2026-12-03) is off here:
+    -- this checks the path `/uq perf movehide off` keeps.
+    local priorMoveHide = Client.worldMapMoveHide
+    Client.worldMapMoveHide = false
     local calls = 0
     Client.UpdateWorldMapPinInView = function(frame, zoom)
         calls = calls + 1
@@ -15070,6 +15337,7 @@ check("a zoomed-map drag culls markers by edge band with nothing left outside",
     end
     UQ_TEST_CULL_DIAG = 'points=' .. points .. ' full=' .. fullCalls
         .. ' small=' .. smallCalls .. ' wrong=' .. failures
+    Client.worldMapMoveHide = priorMoveHide
     UnrealUI = prior
     Client.worldMapZoomCache = nil
     pins.lastFollowMove = nil
@@ -15078,6 +15346,292 @@ check("a zoomed-map drag culls markers by edge band with nothing left outside",
     Client.UpdateWorldMapPinInView = priorUpdate
     return points >= 5 and failures == 0 and smallCalls < fullCalls
 end)()"""), str(rt.eval("UQ_TEST_CULL_DIAG")))
+# Off-view markers carry no anchor (moving the canvas re-resolves every
+# anchored child, hidden ones included); one panned back into view is placed
+# again with its point before it is shown.
+check("off-view markers are detached and re-placed when panned back",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local prior, priorOpen = UnrealUI, Client.IsWorldMapOpen
+    local Z = { zoom = 3, version = 1, move = 0, l = 0, t = 0, r = 0.34, b = 0.34 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return Z.l, Z.t, Z.r, Z.b end,
+    }
+    Client.IsWorldMapOpen = function() return true end
+    local function at(l, t)
+        Z.l, Z.t, Z.r, Z.b = l, t, l + 0.34, t + 0.34
+        Z.move = Z.move + 1
+        Client.worldMapZoomCache = nil
+        pins:FollowZoomMove()
+    end
+    local bad, outside, inside = 0, 0, 0
+    local pools = { { 'pool', 'visibleCount' }, { 'areaPool', 'areaVisibleCount' },
+        { 'dotBorderPool', 'dotBorderVisibleCount' }, { 'giverPool', 'giverVisibleCount' },
+        { 'turnInPool', 'turnInVisibleCount' } }
+    local function audit()
+        for _, p in ipairs(pools) do for i = 1, pins[p[2]] do
+            local f = pins[p[1]][i]
+            local x, y = f.unrealQuestMapX, f.unrealQuestMapY
+            if type(x) == 'number' and not f.unrealQuestSuppressed then
+                local inView = x >= Z.l and x <= Z.r and y >= Z.t and y <= Z.b
+                if inView then
+                    inside = inside + 1
+                    if f.shown and not f.point then bad = bad + 1 end
+                else
+                    outside = outside + 1
+                    if f.point or f.shown then bad = bad + 1 end
+                end
+            end
+        end end
+    end
+    local tx, ty = pins.pool[1].unrealQuestMapX - 0.17, pins.pool[1].unrealQuestMapY - 0.17
+    local fx, fy = tx > 0.5 and 0 or 0.66, ty > 0.5 and 0 or 0.66
+    for step = 0, 20 do
+        at(fx + (tx - fx) * step / 20, fy + (ty - fy) * step / 20)
+        audit()
+    end
+    at(fx, fy)
+    audit()
+    UQ_TEST_DETACH_DIAG = 'inside=' .. inside .. ' outside=' .. outside .. ' bad=' .. bad
+    UnrealUI = prior
+    Client.IsWorldMapOpen = priorOpen
+    Client.worldMapZoomCache = nil
+    Client.worldMapCull.dirty = true
+    pins.lastFollowMove = nil
+    pins:FollowZoomMove()
+    return bad == 0 and inside > 0 and outside > 0
+end)()"""), str(rt.eval("UQ_TEST_DETACH_DIAG")))
+# The markers hide while the zoomed map moves (user request 2026-12-02, on
+# desktop too since 2026-12-03), whatever unrealMap's own option says, and
+# come back without re-anchoring the pools once it stops at the same scale.
+check("map markers hide while the map moves, on mobile and desktop",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local config = UnrealQuest:GetModule('Config')
+    local priorOption = config:Get('mapHideMarkersOnMove')
+    config:Set('mapHideMarkersOnMove', true)
+    local prior, priorOpen, priorAndroid = UnrealUI, Client.IsWorldMapOpen, IsAndroidClient
+    local Z = { zoom = 3, version = 1, move = 0, l = 0.1, t = 0.1, r = 0.44, b = 0.44 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return Z.l, Z.t, Z.r, Z.b end,
+        WorldMapZoomView = function() return true end,
+    }
+    Client.IsWorldMapOpen = function() return true end
+    local cx, cy = pins.pool[1].unrealQuestMapX, pins.pool[1].unrealQuestMapY
+    Z.l, Z.t, Z.r, Z.b = cx - 0.17, cy - 0.17, cx + 0.17, cy + 0.17
+    Client.worldMapZoomCache = nil
+    Client.ReapplyWorldMapPins(pins.pool, pins.visibleCount)
+    pins.lastZoomMove, pins.lastZoomScale = Z.version, Z.zoom
+    Client.worldMapMoveSeen, Client.worldMapMoveAt = nil, nil
+    local function frame(moved)
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.03
+        if moved then Z.move = Z.move + 1 end
+        Client.worldMapZoomCache = nil
+        pins:FollowZoomMove()
+    end
+    local function shown()
+        local count = 0
+        for i = 1, pins.visibleCount do
+            if pins.pool[i].shown then count = count + 1 end
+        end
+        return count
+    end
+    local results = {}
+    for _, android in ipairs({ true, false }) do
+        IsAndroidClient = android and function() return 1 end or nil
+        Client.ForgetSymbol('IsAndroidClient')
+        frame(false); frame(false)
+        local before = shown()
+        frame(true); frame(true)
+        local moving, hidden = shown(), Client.worldMapMarkersHidden and true or false
+        local held = UnrealQuest:GetModule('Driver').moveHold and true or false
+        -- Hidden frames are un-anchored while it moves, and every frame
+        -- shown afterwards has its anchor back.
+        local frames = Client.worldMapMarkerFrames
+        local anchored = 0
+        for i = 1, table.getn(frames) do
+            local f = frames[i]
+            if f ~= Client.worldMapPressedPin and (f.point or f.allPoints) then
+                anchored = anchored + 1
+            end
+        end
+        local full, light = pins.fullReapplies or 0, pins.lightRestores or 0
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+        -- A tiny per-frame budget, so the restore must take several frames
+        -- (one frame of it was the ~20 fps dip at each drag stop).
+        pins.restoreSlotsPerTick = 2
+        pins.restoreTicks = 0
+        frame(false)
+        local partial = pins.restoring and true or false
+        local heldDuring = UnrealQuest:GetModule('Driver').moveHold and true or false
+        local stepped = 0
+        while pins.restoring and stepped < 400 do
+            frame(false)
+            stepped = stepped + 1
+        end
+        pins.restoreSlotsPerTick = nil
+        local after = shown()
+        local driver = UnrealQuest:GetModule('Driver')
+        local released = not driver.moveHold
+        -- Released jobs resume one per tick, never all in the same frame.
+        local ticks, jobs, distinct = {}, 0, 0
+        for i = 1, table.getn(driver.jobs) do
+            local job = driver.jobs[i]
+            if job.moveHeld and job.active then
+                jobs = jobs + 1
+                if job.readyTick and not ticks[job.readyTick] then
+                    ticks[job.readyTick] = true
+                    distinct = distinct + 1
+                end
+            end
+        end
+        local staggered = distinct == jobs
+        local loose = 0
+        for i = 1, table.getn(frames) do
+            local f = frames[i]
+            -- The two hand-made pins of earlier checks belong to no layer
+            -- and were re-shown with a bare Show; they are left out.
+            if f.shown and not (f.point or f.allPoints)
+                and f ~= UQ_TEST_QUEST_POI_MARKER and f ~= UQ_TEST_SUPPRESSED then
+                loose = loose + 1
+            end
+        end
+        results[android and 'mobile' or 'desktop'] = {
+            anchored = anchored, loose = loose, held = held, released = released,
+            before = before, moving = moving, hidden = hidden, after = after,
+            partial = partial, ticks = pins.restoreTicks or 0,
+            heldDuring = heldDuring, staggered = staggered,
+            full = (pins.fullReapplies or 0) - full,
+            light = (pins.lightRestores or 0) - light }
+    end
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol('IsAndroidClient')
+    UnrealUI = prior
+    Client.IsWorldMapOpen = priorOpen
+    Client.worldMapZoomCache = nil
+    local diag, ok = {}, true
+    for _, name in ipairs({ 'mobile', 'desktop' }) do
+        local m = results[name]
+        table.insert(diag, name .. ' ' .. m.before .. '/' .. m.moving .. '/' .. m.after
+            .. ' full=' .. m.full .. ' light=' .. m.light
+            .. ' restoreTicks=' .. m.ticks .. ' partial=' .. tostring(m.partial)
+            .. ' heldDuring=' .. tostring(m.heldDuring) .. ' staggered=' .. tostring(m.staggered)
+            .. ' anchoredWhileMoving=' .. m.anchored .. ' shownLoose=' .. m.loose)
+        ok = ok and m.before > 0 and m.hidden and m.moving == 0 and m.after == m.before
+            and m.full == 0 and m.light == 1 and m.anchored == 0 and m.loose == 0
+            and m.held and m.released
+            and m.ticks > 1 and m.partial and m.heldDuring and m.staggered
+    end
+    UQ_TEST_MOVEHIDE_DIAG = table.concat(diag, ' | ')
+    config:Set('mapHideMarkersOnMove', priorOption)
+    return ok
+end)()"""), str(rt.eval("UQ_TEST_MOVEHIDE_DIAG")))
+# "Hide markers while dragging the map" is off by default: a drag then hides
+# nothing, on mobile or desktop.
+check("markers stay shown while dragging with the option off (default)",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local config = UnrealQuest:GetModule('Config')
+    if config.defaults.mapHideMarkersOnMove ~= false then return false end
+    local priorOption = config:Get('mapHideMarkersOnMove')
+    config:Set('mapHideMarkersOnMove', false)
+    local prior, priorOpen, priorAndroid = UnrealUI, Client.IsWorldMapOpen, IsAndroidClient
+    local Z = { zoom = 3, version = 1, move = 0 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return 0.2, 0.2, 0.54, 0.54 end,
+        WorldMapZoomView = function() return true end,
+    }
+    Client.IsWorldMapOpen = function() return true end
+    local hidden = false
+    for _, android in ipairs({ true, false }) do
+        IsAndroidClient = android and function() return 1 end or nil
+        Client.ForgetSymbol('IsAndroidClient')
+        Client.worldMapMoveSeen, Client.worldMapMoveAt = nil, nil
+        for i = 1, 4 do
+            UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.03
+            Z.move = Z.move + 1
+            Client.worldMapZoomCache = nil
+            pins:FollowZoomMove()
+            if Client.worldMapMarkersHidden then hidden = true end
+        end
+    end
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol('IsAndroidClient')
+    UnrealUI = prior
+    Client.IsWorldMapOpen = priorOpen
+    Client.worldMapZoomCache = nil
+    Client.worldMapMoveSeen, Client.worldMapMoveAt = nil, nil
+    config:Set('mapHideMarkersOnMove', priorOption)
+    pins:FollowZoomMove()
+    return not hidden
+end)()"""))
+# A fling's friction tail no longer keeps mobile markers hidden until it
+# fully stops (user report 2026-12-02): once fast, then slowed below
+# GLIDE_SLOW, the hide is released while the window still glides; a
+# new fast move hides again.
+check("mobile markers come back during the slow tail of a fling glide",
+      rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior, priorAndroid = UnrealUI, IsAndroidClient
+    local Z = { zoom = 3, version = 1, move = 0, l = 0.2, t = 0.2, r = 0.54, b = 0.54 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return Z.l, Z.t, Z.r, Z.b end,
+        WorldMapZoomView = function() return true end,
+    }
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol('IsAndroidClient')
+    Client.worldMapMoveSeen, Client.worldMapMoveAt, Client.worldMapGlide = nil, nil, nil
+    local priorWanted = Client.worldMapMoveHideWanted
+    Client.worldMapMoveHideWanted = true
+    local width = Z.r - Z.l
+    -- One frame at `speed` window widths per second along x.
+    local function frame(speed)
+        local dt = 0.02
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + dt
+        if speed > 0 then
+            local dx = speed * width * dt
+            Z.l, Z.r = Z.l + dx, Z.r + dx
+            Z.move = Z.move + 1
+        end
+        Client.worldMapZoomCache = nil
+        return Client.GetWorldMapZoom().markersHidden
+    end
+    frame(0); frame(0)
+    local fastHidden = frame(3) and frame(3) and frame(3)
+    -- Friction 5 per second, as the zoom glide.
+    local speed, tailShownAt, framesLeft = 3, nil, 0
+    for i = 1, 200 do
+        speed = speed * 0.9
+        if speed < 0.05 then break end
+        local hidden = frame(speed)
+        if not hidden and not tailShownAt then tailShownAt = speed end
+        if tailShownAt then framesLeft = framesLeft + 1 end
+    end
+    local rehidden = frame(3) and frame(3) and frame(3)
+    -- A slow drag that never went fast stays hidden.
+    Client.worldMapGlide, Client.worldMapMoveAt = nil, nil
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 2
+    frame(0)
+    local slowHidden = frame(0.3) and frame(0.3) and frame(0.3)
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol('IsAndroidClient')
+    UnrealUI = prior
+    Client.worldMapZoomCache, Client.worldMapGlide = nil, nil
+    Client.worldMapMoveSeen, Client.worldMapMoveAt = nil, nil
+    Client.worldMapMoveHideWanted = priorWanted
+    UQ_TEST_GLIDE_DIAG = 'fast=' .. tostring(fastHidden) .. ' tailShownAt=' .. tostring(tailShownAt)
+        .. ' glideFramesShown=' .. framesLeft .. ' rehidden=' .. tostring(rehidden)
+        .. ' slow=' .. tostring(slowHidden)
+    return fastHidden and tailShownAt ~= nil and tailShownAt > 0.1 and framesLeft > 3
+        and rehidden and slowHidden
+end)()"""), str(rt.eval("UQ_TEST_GLIDE_DIAG")))
 # A drag frame of the zoomed map re-crops only the contour patches the window
 # edge crosses; the result must match a full re-apply at every position, a
 # group wholly in view must not be written at all, and a group skipped while
@@ -18147,13 +18701,16 @@ check("the mobile client pins the navigator to the top middle", rt.eval("""(func
     nav:RefreshArrow()
     local point = frame.point
     local ok = point[1] == "TOP" and point[2] == UIParent and point[3] == "TOP"
-        and point[4] == 0 and point[5] == -8
+        -- Drawn 35% larger, with a gap that clears the XP bar.
+        and point[4] == 0 and math.abs(frame:GetScale() - 0.5 * 1.35) < 0.0001
+        and math.abs(point[5] * frame:GetScale() + 18) < 0.0001
         -- The desktop position stays saved.
         and UnrealQuestDB.navigatorX == 80 and UnrealQuestDB.navigatorY == -40
     IsAndroidClient = previous
     UnrealQuest.Client.ForgetSymbol("IsAndroidClient")
     nav:RefreshArrow()
     return ok and frame.point[1] == "CENTER" and frame.point[5] == -40
+        and frame:GetScale() == 0.5
 end)()"""))
 
 rt.execute("""
@@ -22898,8 +23455,13 @@ end)()"""))
 rt.execute("""
     SelectQuestLogEntry(2)
     QuestLogFrame:Show()
-    UnrealQuest:GetModule('MobileJournal'):Tick()
+    QuestLogFrame:GetScript('OnShow')()
 """)
+check("the journal is up and the stock Quest Log invisible before any tick", rt.eval(
+    "UnrealQuestMobileJournal:IsShown() and QuestLogFrame:GetAlpha() == 0"))
+rt.execute("UnrealQuest:GetModule('MobileJournal'):Tick()")
+check("the stock Quest Log gets its alpha back once hidden", rt.eval(
+    "not QuestLogFrame:IsShown() and QuestLogFrame:GetAlpha() == 1"))
 check("a stock Quest Log the client opens is replaced by the journal on its quest", rt.eval("""(function()
     local journal = UnrealQuest:GetModule('MobileJournal')
     return not QuestLogFrame:IsShown() and UnrealQuestMobileJournal:IsShown()

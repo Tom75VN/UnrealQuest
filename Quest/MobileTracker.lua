@@ -42,6 +42,7 @@ local MobileTracker = UQ:NewModule("MobileTracker")
 
 local FRAME_NAME = "UnrealQuestMobileTracker"
 local JOB = "mobiletracker.frame"
+local CHAT_JOB = "mobiletracker.chat"
 -- Combat is polled on this job; the quest model and the followed quest wake
 -- it early.
 local INTERVAL = 0.25
@@ -518,7 +519,11 @@ function MobileTracker:Refresh()
         return
     end
     local trackerFrame = UQ:GetModule("TrackerFrame")
-    if not self:IsActive() or not Setting("trackerEnabled")
+    -- The open chat input takes the screen: the panel steps aside until it
+    -- closes (user request 2026-12-01). Watched every tick by CHAT_JOB.
+    local chatOpen = Client.IsChatInputOpen() == true
+    self.chatOpen = chatOpen
+    if not self:IsActive() or not Setting("trackerEnabled") or chatOpen
             or (trackerFrame and trackerFrame.suppressed) then
         Client.HideObject(frame)
         self.signature = nil
@@ -604,12 +609,25 @@ function MobileTracker:Activate()
         "UnitAffectingCombat('player') polled every 0.25s; no Android runtime record")
     UQ:DeclareCapability("mobileTrackerPortraitAnchor", "unverified",
         "anchored under UnrealUIUnitPlayer or PlayerFrame when shown; neither has an Android layout record")
+    UQ:DeclareCapability("mobileChatInputState", "unverified",
+        "panel hides while ChatFrameEditBox is visible; no Android record that the client's chat opens through it")
     UQ:DeclareCapability("mobileTrackerObjectiveWrap", "documented",
         "objective labels wrap at spaces and size their row from Region:GetHeight; no Android runtime record")
 
     local driver = UQ:GetModule("Driver")
     if driver then
         driver:Schedule(JOB, INTERVAL, function() MobileTracker:Refresh() end)
+        -- The chat input is read every tick, so the panel goes on the frame
+        -- the chat opens rather than up to INTERVAL later (user report
+        -- 2026-12-01: too slow). One global read and IsVisible per tick;
+        -- the full refresh runs only when the state flips.
+        driver:Schedule(CHAT_JOB, 0, function()
+            local open = Client.IsChatInputOpen() == true
+            if open ~= MobileTracker.chatOpen then
+                MobileTracker.chatOpen = open
+                MobileTracker:Refresh()
+            end
+        end)
     end
     if not self.listening then
         self.listening = true

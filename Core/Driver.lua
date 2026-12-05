@@ -154,6 +154,10 @@ end
 local census = {
     mapOpenFrames = 0, mapOpenSum = 0, mapOpenSlow = 0, mapOpenWorst = 0,
     mapShutFrames = 0, mapShutSum = 0, mapShutSlow = 0, mapShutWorst = 0,
+    -- A subset of map-open frames: markers hidden for a moving map (mobile
+    -- drags), so a drag's own frame rate reads apart from the restore after
+    -- it. One field read a frame, no client call.
+    movingFrames = 0, movingSum = 0, movingSlow = 0, movingWorst = 0,
 }
 local CENSUS_SLOW_FRAME = 0.1
 local censusWriteAt = nil
@@ -171,7 +175,10 @@ local censusSampledAt = nil
 local function RecordFrame(delta, now)
     if not censusSampledAt or now - censusSampledAt >= CENSUS_RESAMPLE then
         censusSampledAt = now
-        censusHidden = Client.IsGameUIHidden()
+        -- Not IsGameUIHidden: the mobile map and unrealUI's minimized map
+        -- keep UIParent shown, so every map-open frame landed in "closed"
+        -- (MuMu, 2026-12-02).
+        censusHidden = Client.IsWorldMapOpen()
     end
     local hidden = censusHidden
     if hidden then
@@ -182,6 +189,16 @@ local function RecordFrame(delta, now)
         end
         if delta > census.mapOpenWorst then
             census.mapOpenWorst = delta
+        end
+        if Client.worldMapMarkersHidden then
+            census.movingFrames = census.movingFrames + 1
+            census.movingSum = census.movingSum + delta
+            if delta >= CENSUS_SLOW_FRAME then
+                census.movingSlow = census.movingSlow + 1
+            end
+            if delta > census.movingWorst then
+                census.movingWorst = delta
+            end
         end
     elseif hidden == false then
         census.mapShutFrames = census.mapShutFrames + 1
@@ -426,7 +443,8 @@ local function OnUpdate()
     local total = table.getn(Driver.jobs)
     while index <= total do
         local job = Driver.jobs[index]
-        if job.active then
+        if job.active and not job.paused
+            and not (job.moveHeld and Driver.moveHold) then
             job.accumulated = job.accumulated + delta
             local held = job.readyTick and Driver.tickCount < job.readyTick
             if not held and job.accumulated >= job.interval then
@@ -519,6 +537,14 @@ function Driver:Schedule(name, interval, callback)
             self.scheduledCount = (self.scheduledCount or 0) + 1
             job.readyTick = self.scheduledCount * STARTUP_STAGGER_TICKS
         end
+        job.paused = self:IsPausedName(name)
+        -- World-map work that waits while markers are hidden for a moving
+        -- map (Driver:SetMoveHold). Not the follow that brings them back,
+        -- the minimap layers or the loot watch, which serve other surfaces.
+        job.moveHeld = string.sub(name, 1, 4) == "map."
+            and name ~= "map.zoomfollow"
+            and string.sub(name, 1, 11) ~= "map.minimap"
+            and string.sub(name, 1, 8) ~= "map.loot"
     end
     job.interval = interval or 0
     job.callback = callback
@@ -545,6 +571,98 @@ function Driver:Wake(name)
     end
 end
 
+-- Held while WorldMapPins hides every marker for a moving map (mobile): the
+-- map layers then have nothing on screen to update, and with every UnrealQuest
+-- map job paused a drag ran ~2.5 fps faster on MuMu (2026-12-02). Their
+-- intervals resume where they were when it is released (after the staged
+-- marker restore, WorldMapPins:FinishMarkersAfterMove), one job per tick, so
+-- the jobs that came due during the move never all run in the same frame.
+function Driver:SetMoveHold(held)
+    if held then
+        self.moveHold = true
+        return
+    end
+    if not self.moveHold then
+        return
+    end
+    self.moveHold = nil
+    local tick = self.tickCount or 0
+    local spread = 0
+    local index = 1
+    local total = table.getn(self.jobs)
+    while index <= total do
+        local job = self.jobs[index]
+        if job.moveHeld and job.active then
+            spread = spread + 1
+            if not job.readyTick or job.readyTick < tick + spread then
+                job.readyTick = tick + spread
+            end
+        end
+        index = index + 1
+    end
+end
+
+-- /uq perf ---------------------------------------------------------------------
+--
+-- No job can time itself on this client (see the stall census above), so a
+-- frame-rate cost is found by bisection instead: the player pauses a group of
+-- jobs by name prefix and reads the frame rate of a fresh census window.
+-- Pauses last for the session only; a reload resumes everything.
+Driver.pausedPrefixes = {}
+
+function Driver:IsPausedName(name)
+    local prefix
+    for prefix in pairs(self.pausedPrefixes) do
+        if prefix == "all" or string.sub(name, 1, string.len(prefix)) == prefix then
+            return true
+        end
+    end
+    return false
+end
+
+-- Pauses (or resumes) every job whose name starts with prefix; "all" matches
+-- every job, and resuming "all" clears every pause. Returns how many jobs match.
+function Driver:SetPaused(prefix, paused)
+    if prefix == "all" and not paused then
+        self.pausedPrefixes = {}
+    elseif paused then
+        self.pausedPrefixes[prefix] = true
+    else
+        self.pausedPrefixes[prefix] = nil
+    end
+    local matched = 0
+    local index = 1
+    local total = table.getn(self.jobs)
+    while index <= total do
+        local job = self.jobs[index]
+        if prefix == "all" or string.sub(job.name, 1, string.len(prefix)) == prefix then
+            matched = matched + 1
+        end
+        job.paused = self:IsPausedName(job.name)
+        index = index + 1
+    end
+    return matched
+end
+
+-- The frame-rate window since the last reset, then a fresh one.
+function Driver:TakeCensus()
+    local taken = {
+        shutFrames = census.mapShutFrames, shutSum = census.mapShutSum,
+        shutWorst = census.mapShutWorst, shutSlow = census.mapShutSlow,
+        openFrames = census.mapOpenFrames, openSum = census.mapOpenSum,
+        openWorst = census.mapOpenWorst, openSlow = census.mapOpenSlow,
+        movingFrames = census.movingFrames, movingSum = census.movingSum,
+        movingWorst = census.movingWorst, movingSlow = census.movingSlow,
+    }
+    census.movingFrames, census.movingSum = 0, 0
+    census.movingSlow, census.movingWorst = 0, 0
+    census.mapOpenFrames, census.mapOpenSum = 0, 0
+    census.mapOpenSlow, census.mapOpenWorst = 0, 0
+    census.mapShutFrames, census.mapShutSum = 0, 0
+    census.mapShutSlow, census.mapShutWorst = 0, 0
+    return taken
+end
+
 function Driver:GetJobReport()
     local report = {}
     local index = 1
@@ -555,6 +673,7 @@ function Driver:GetJobReport()
             name = job.name,
             interval = job.interval,
             active = job.active,
+            paused = job.paused,
             failures = job.failures,
         })
         index = index + 1

@@ -223,6 +223,11 @@ local defaults = {
     -- of the markers underneath. See Map/WorldMapPins.lua.
     mapClusterTooltips = true,
 
+    -- Quest markers hide while the zoomed world map is dragged and come back
+    -- as it slows down: a smoother drag with many markers. Off by default
+    -- (user request 2026-12-03). Read every frame by Map/WorldMapPins.lua.
+    mapHideMarkersOnMove = false,
+
     -- The same quest scene as the world map, drawn around the player on the
     -- minimap: one dot per raw quest-creature spawn plus the "!" and "?" markers,
     -- creature positions are shown only while actually in view; distant
@@ -479,9 +484,9 @@ local defaults = {
     -- tracker journal. Ignored on desktop.
     trackerMobileJournal = true,
 
-    -- The map Layers menu's "Quest markers" switch on unrealMap's mobile
-    -- world map (Quest/MapDrawer.lua), which only that layout offers and only
-    -- it reads.
+    -- The "Quest markers" switch of unrealMap's mobile Layers menu
+    -- (Quest/MapDrawer.lua) and of the desktop map header's Filters menu
+    -- (Map/MapFilterMenu.lua). Read only where one of them exists.
     mapQuestMarkers = true,
 
     -- The native five-quest panel is redundant while this window is up, and is

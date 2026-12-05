@@ -116,9 +116,14 @@ local ARC_ALPHA_AT_TARGET = 0.35
 local ETA_INTERVAL = 3
 local ETA_MIN_SPEED = 0.5
 
--- Gap under the top screen edge for the dial pinned there on the mobile
--- client, in the dial's own units.
-local PINNED_TOP_GAP = 8
+-- The dial pinned on the mobile client draws 35% larger (user request,
+-- 2026-12-01), on top of navigatorScale.
+local PINNED_SCALE = 1.35
+
+-- Gap under the top screen edge for the pinned dial, in the dial's own units;
+-- divided by its extra scale so the gap on screen does not grow with it. Large
+-- enough to clear the XP bar along that edge (user report, 2026-12-05).
+local PINNED_TOP_GAP = 36 / PINNED_SCALE
 
 -- The arc is 512x257; the arrow region is square. These are the authored
 -- dimensions before BASE_RENDER_SCALE is applied.
@@ -993,7 +998,7 @@ function Navigator:Placement()
         scale = 1
     end
     if self:IsPinned() then
-        return 0, -PINNED_TOP_GAP, scale * BASE_RENDER_SCALE, "TOP", "TOP"
+        return 0, -PINNED_TOP_GAP, scale * BASE_RENDER_SCALE * PINNED_SCALE, "TOP", "TOP"
     end
     -- Offsets are in the dial's own units, so the sanity bound scales with it.
     local limitX, limitY = Client.GetNavigatorOffsetLimits(scale * BASE_RENDER_SCALE)

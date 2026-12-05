@@ -1611,6 +1611,7 @@ function Dialogue:Refresh()
             insetY = flagY,
             framed = Theme() ~= "parchment" and Theme() ~= "minimal",
             theme = Theme(),
+            scale = Client.GetQuestDialogueFlagScale(),
             place = function(button, anchor, offsetX, offsetY)
                 return Client.PlaceQuestDialogueFlag(button, anchor, offsetX, offsetY)
             end,

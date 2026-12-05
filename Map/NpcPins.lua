@@ -417,12 +417,18 @@ function NpcPins:ToggleMenu(anchor)
         return
     end
     Client.ShowNpcFilterMenu(menuAnchor, self:GetMenuEntries(), function(entry)
-        if entry and type(entry.setting) == "string" then
-            Store(entry.setting, entry.checked and true or false)
-            NpcPins.dirty = true
-            NpcPins:Refresh()
-        end
+        NpcPins:ApplyMenuEntry(entry)
     end)
+end
+
+-- Stores a toggled GetMenuEntries row and redraws. Shared with the world map
+-- header's Filters menu (Map/MapFilterMenu.lua).
+function NpcPins:ApplyMenuEntry(entry)
+    if entry and type(entry.setting) == "string" then
+        Store(entry.setting, entry.checked and true or false)
+        self.dirty = true
+        self:Refresh()
+    end
 end
 
 -- The same categories as switches for unrealMap's mobile Layers menu
@@ -1705,12 +1711,31 @@ function NpcPins:Refresh()
         end
     end
 
+    -- Drawn once per target rebuild (lastWorldDrawAt nil), then only when
+    -- the open map's view changed (WorldMapPins:WorldLayerDrawKey): a still
+    -- map needs no re-placing (MuMu 2026-12-02, see SETTLE_SECONDS there).
+    -- Closing forgets the key, so the first tick after opening redraws.
     local now = Client.Now()
-    if not self.lastWorldDrawAt or type(now) ~= "number"
-        or now < self.lastWorldDrawAt
-        or now - self.lastWorldDrawAt >= WORLD_REFRESH_INTERVAL then
+    local drawKey = nil
+    if Client.IsWorldMapOpen() == false then
+        self.lastWorldDrawKey = nil
+    else
+        local pins = UQ:GetModule("WorldMapPins")
+        drawKey = pins and pins.WorldLayerDrawKey and pins:WorldLayerDrawKey() or "open"
+        -- The tracked creature's ring moves with MobNavigator's target.
+        local markX, markY = self:NavMarkPoint(self.lastAreaId)
+        drawKey = drawKey .. ":" .. tostring(markX) .. ":" .. tostring(markY)
+    end
+    -- Nothing is drawn while markers are hidden for a moving map: placing a
+    -- pin anchors it again, and hidden anchored pins are what a drag pays
+    -- for (Client.DetachHiddenWorldMapFrame); the restore redraws.
+    if not Client.worldMapMarkersHidden and (not self.lastWorldDrawAt
+        or type(now) ~= "number" or now < self.lastWorldDrawAt
+        or (drawKey and drawKey ~= self.lastWorldDrawKey
+            and now - self.lastWorldDrawAt >= WORLD_REFRESH_INTERVAL)) then
         self:DrawWorldMap()
         self.lastWorldDrawAt = now
+        self.lastWorldDrawKey = drawKey
     end
     -- Same rule as the quest layer's own pins: indoors without IsIndoors the
     -- minimap scale cannot be chosen, so service pins are withheld there

@@ -670,6 +670,7 @@ UQ.RegisterLocale("zhCN", {
     ["SETTINGS_MAP_CLUSTER"] = "将重叠的地图标记一并说明",
     ["SETTINGS_MAP_CLUSTER_NOTE"] = "图标相接的标记无法分别悬停；此选项会将它们全部列出。",
     ["SETTINGS_MAP_DOT_SIZE"] = "世界地图圆点大小",
+    ["SETTINGS_MAP_HIDE_ON_MOVE"] = "拖动地图时隐藏标记",
     ["SETTINGS_MAP_OBJECTIVE_STYLE"] = "任务目标显示方式：",
     ["SETTINGS_MAP_SHOW_ALL_AREAS"] = "显示所有区域",
     ["SETTINGS_MAP_STYLE_AREAS"] = "区域",

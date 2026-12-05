@@ -4,12 +4,14 @@ UnrealQuest / Quest/MobileJournal.lua
 The fullscreen quest journal of the Android client (docs/QUEST-TRACKER.md,
 "Mobile quest journal"). Only active when Client.IsMobile() says so and the
 trackerMobileJournal option is on; on desktop this module creates nothing and
-schedules nothing. Its frames are built on the first open.
+schedules nothing. Its frames are built shortly after login, hidden, so the
+first open only shows them.
 
 It stands in for the stock Quest Log there: the mobile tracker's Open
 Journal, the map drawer's Quest Journal and the tracker window's Alt-click
 open it (MobileJournal:Open), and a stock Quest Log the client shows is hidden
-again and replaced by it within one poll (CLOSED_INTERVAL).
+again and replaced by it: at once from its own OnShow (OnNativeLogShown),
+within one poll (CLOSED_INTERVAL) otherwise.
 
   header  emblem, "Quest Log", "N / M Quests", close
   left    All / Zone tabs (no Tracked tab: mobile follows one
@@ -48,6 +50,11 @@ local JOB = "mobilejournal.frame"
 -- a model change asks sooner.
 local CLOSED_INTERVAL = 0.15
 local REFRESH_INTERVAL = 0.25
+-- Seconds after activation the closed journal is built, and how long its
+-- texture loader stays up after that.
+local PREBUILD_JOB = "mobilejournal.prebuild"
+local PREBUILD_DELAY = 2
+local PREWARM_SECONDS = 2
 -- The quest page's description and rewards are read again this often.
 local DETAIL_READ_INTERVAL = 2
 -- Touch reading, the values unrealMap's MapMobile.lua and the map drawer use.
@@ -2023,6 +2030,41 @@ function MobileJournal:Toggle(quest, origin)
     return self:Open(quest, origin)
 end
 
+-- Builds the closed journal once, then drops its texture loader.
+function MobileJournal:Prebuild()
+    local driver = UQ:GetModule("Driver")
+    if not driver then
+        return
+    end
+    driver:Unschedule(PREBUILD_JOB)
+    if self.prewarmed or not self:IsEnabled() or not self:EnsureBuilt() then
+        return
+    end
+    self.prewarmed = true
+    local mainQuest = UQ:GetModule("MainQuest")
+    local quest = mainQuest and mainQuest:GetQuest()
+    local loader = Client.PrewarmTextures(Client.GetMobileJournalTextures(
+        quest and self:ZoneArtFor(quest)))
+    if loader then
+        driver:Schedule(PREBUILD_JOB, PREWARM_SECONDS, function()
+            Client.HideObject(loader)
+            driver:Unschedule(PREBUILD_JOB)
+        end)
+    end
+end
+
+-- Inside the stock window's own OnShow: the journal is up before that window's
+-- first frame, and the next Tick hides it outside the client's show.
+function MobileJournal:OnNativeLogShown()
+    if not self:IsEnabled() or not self:EnsureBuilt() then
+        Client.SetNativeQuestLogConcealed(false)
+        return
+    end
+    Client.SetNativeQuestLogConcealed(true)
+    local selection = Client.GetQuestLogSelection()
+    self.takeoverOpened = self:Open(selection and self:QuestAtIndex(selection) or nil, "native")
+end
+
 -- The quest at a stock Quest Log row, from the model.
 function MobileJournal:QuestAtIndex(index)
     local state = UQ:GetModule("QuestState")
@@ -2039,6 +2081,7 @@ end
 
 function MobileJournal:Tick()
     if not self:IsEnabled() then
+        Client.SetNativeQuestLogConcealed(false)
         if self.shown then
             self:Close()
         end
@@ -2050,8 +2093,12 @@ function MobileJournal:Tick()
         local selection = Client.GetQuestLogSelection()
         Client.HideNativeQuestLog()
         self.takeovers = self.takeovers + 1
-        self:Open(selection and self:QuestAtIndex(selection) or nil, "native")
+        if not self.takeoverOpened then
+            self:Open(selection and self:QuestAtIndex(selection) or nil, "native")
+        end
     end
+    self.takeoverOpened = nil
+    Client.SetNativeQuestLogConcealed(false)
     if not self.shown then
         return
     end
@@ -2112,7 +2159,16 @@ function MobileJournal:Activate()
         "ChatFrameEditBox Show/Insert/SetFocus (client API reference) with the plain [title]; not probed on Android")
     UQ:DeclareCapability("mobileJournalQuestActions", "documented",
         "SetAbandonQuest/AbandonQuest, QuestLogPushQuest, GetQuestLogPushable, GetQuestLogQuestText, GetQuestLogRewardInfo/ChoiceInfo; client API reference, not probed")
+    UQ:DeclareCapability("mobileJournalShowTakeover", "unverified",
+        "opened from the stock Quest Log's OnShow with that window at alpha 0 until the next tick hides it; not probed on Android")
     Schedule(CLOSED_INTERVAL)
+    Client.AddQuestLogShowHandler("mobileJournal", function()
+        MobileJournal:OnNativeLogShown()
+    end)
+    local driver = UQ:GetModule("Driver")
+    if driver then
+        driver:Schedule(PREBUILD_JOB, PREBUILD_DELAY, function() MobileJournal:Prebuild() end)
+    end
     if not self.listening then
         self.listening = true
         local function Changed()

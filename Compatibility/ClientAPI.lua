@@ -80,6 +80,20 @@ local function ResolveObject(name)
     return value
 end
 
+-- unrealUI's namespace when it runs its full desktop UI, else nil. On the
+-- mobile client unrealUI exists with UnrealUI.mobile = true and runs only its
+-- settings window (user request, 2026-12-02), so every integration except
+-- hosting the settings page and following its language treats it as absent.
+-- Core/Settings.lua and Core/Locale.lua keep the plain global lookup.
+-- Host integration, not a client API assumption.
+function Client.ResolveUnrealUIHost()
+    local host = ResolveObject("UnrealUI")
+    if type(host) ~= "table" or host.mobile then
+        return nil
+    end
+    return host
+end
+
 -- Reads one of the client's own localized format strings (QUEST_MONSTERS_KILLED
 -- and friends). These are plain string globals, not functions or frames, so
 -- neither Resolve nor ResolveObject above can reach them.
@@ -1872,7 +1886,7 @@ end
 -- dragging the map, or has just ended a drag that the next press clears.
 -- False without either addon.
 function Client.IsWorldMapDragging()
-    local ui = ResolveObject("UnrealUI")
+    local ui = Client.ResolveUnrealUIHost()
     if not ui or type(ui.WorldMapZoomDragging) ~= "function" then
         return false
     end
@@ -1886,7 +1900,7 @@ end
 -- holds the page's anchors pinned until release: Quest Log polls wait for it.
 -- False without unrealUI, where nothing moves this window.
 function Client.IsQuestLogDragging()
-    local ui = ResolveObject("UnrealUI")
+    local ui = Client.ResolveUnrealUIHost()
     if not ui or type(ui.IsWindowDragging) ~= "function" then
         return false
     end
@@ -2030,6 +2044,7 @@ function Client.HideObject(object)
         ok = Client.SetWorldMapPinShown(object, false)
     else
         ok = pcall(object.Hide, object)
+        Client.DetachHiddenWorldMapFrame(object)
     end
     local layers = object.unrealQuestLinkedLayers
     local index = 1
@@ -2038,10 +2053,28 @@ function Client.HideObject(object)
         local layer = layers[index]
         if layer and type(layer.Hide) == "function" then
             pcall(layer.Hide, layer)
+            Client.DetachHiddenWorldMapFrame(layer)
         end
         index = index + 1
     end
     return ok and true or false
+end
+
+-- A hidden world-map frame of this addon (a pin, a quest-number layer, a
+-- contour group, the stroke layer) is also un-anchored: moving the canvas
+-- re-resolves every anchored child, hidden ones included, and with them
+-- dragging the zoomed map ran ~41 fps against ~56 with them un-anchored
+-- (MuMu 2026-12-02, /uq perf strip). Every path that shows one places it
+-- first: Client.PositionWorldMapPin / ReapplyWorldMapPins for pins (and
+-- Client.UpdateWorldMapPinInView, which re-places a detached pin),
+-- Client.ReapplyWorldMapAreaGroup and Client.ReapplyWorldMapStrokeLayer.
+function Client.DetachHiddenWorldMapFrame(frame)
+    if Client.worldMapDetachOffView and frame ~= Client.worldMapPressedPin
+        and (frame.unrealQuestWorldMapMarker or frame.unrealQuestWorldMapLayer)
+        and not frame.unrealQuestDetached then
+        pcall(frame.ClearAllPoints, frame)
+        frame.unrealQuestDetached = true
+    end
 end
 
 -- Creates one pooled, non-interactive coloured map marker. The historically
@@ -2284,7 +2317,7 @@ function Client.GetWorldMapZoom()
     cache.markersHidden = false
     cache.stock = false
     local zoomState, zoomWindow, markersHidden
-    local ui = ResolveObject("UnrealUI")
+    local ui = Client.ResolveUnrealUIHost()
     if ui and type(ui.WorldMapZoomState) == "function"
         and type(ui.WorldMapZoomWindow) == "function" then
         zoomState, zoomWindow = ui.WorldMapZoomState, ui.WorldMapZoomWindow
@@ -2322,8 +2355,99 @@ function Client.GetWorldMapZoom()
         end
     end
     Client.ReadStockMobileMapZoom(cache, ui)
+    -- Markers hidden while the zoomed map moves, whatever unrealMap's own
+    -- option says (user request 2026-12-02: ~38 fps dragging with every dot
+    -- shown, ~46 with none, on mobile; the owner applied it to desktop too,
+    -- 2026-12-03). Only with "Hide markers while dragging the map" on
+    -- (worldMapMoveHideWanted, set each frame by WorldMapPins:FollowZoomMove;
+    -- off by default, 2026-12-03); worldMapMoveHide is the /uq perf switch. Moving = the move counter changed between two close reads
+    -- in the last MOVE_HIDE_SECONDS; a change seen across a long gap (the map
+    -- reopened) is not a move. Not the stock mobile map, whose counter only
+    -- changes when a zoom step lands.
+    if Client.worldMapMoveHide and Client.worldMapMoveHideWanted
+        and not cache.stock and type(now) == "number" then
+        local seen, seenAt = Client.worldMapMoveSeen, Client.worldMapMoveSeenAt
+        if seen ~= nil and seen ~= cache.moveVersion and seenAt
+            and now - seenAt <= 0.5 then
+            Client.worldMapMoveAt = now
+        end
+        Client.worldMapMoveSeen, Client.worldMapMoveSeenAt = cache.moveVersion, now
+        local movedAt = Client.worldMapMoveAt
+        if movedAt and now >= movedAt
+            and now - movedAt < Client.MOVE_HIDE_SECONDS then
+            cache.markersHidden = true
+        end
+    end
+    if not cache.stock and type(now) == "number" then
+        Client.ReleaseWorldMapGlideTail(cache, now)
+    end
     Client.worldMapZoomCache = cache
     return cache
+end
+Client.MOVE_HIDE_SECONDS = 0.25
+
+-- A fling glides on with exponential friction (unrealUI / unrealMap
+-- GLIDE_FRICTION 5, stopping only at 15 units/s), so markers hidden for the
+-- move stayed off for the whole ~1 s crawl of its tail plus the hide hold
+-- (user report 2026-12-02). Once a move has been fast and its window has
+-- slowed to GLIDE_SLOW window widths per second at the same scale, the
+-- markers come back while the last of it glides; going fast again hides them.
+-- A move that never went fast (a slow drag, a zoom easing) is unchanged.
+-- Speeds: window widths per second, smoothed over frames.
+Client.GLIDE_FAST = 1.2
+Client.GLIDE_SLOW = 0.5
+
+function Client.ReleaseWorldMapGlideTail(cache, now)
+    local glide = Client.worldMapGlide
+    if not glide then
+        glide = {}
+        Client.worldMapGlide = glide
+    end
+    local hidden = cache.markersHidden
+    local width = cache.r - cache.l
+    local cx, cy = (cache.l + cache.r) * 0.5, (cache.t + cache.b) * 0.5
+    local dt = glide.at and now - glide.at
+    if not hidden then
+        -- The move is over: the next one starts from scratch.
+        glide.fast, glide.released, glide.speed = nil, nil, nil
+    elseif cache.zoom <= 1 or width <= 0 or glide.zoom ~= cache.zoom
+        or not dt or dt <= 0 or dt > 0.25 then
+        -- No measurable pan this frame (a zoom step, a long gap): no sample.
+        glide.speed = nil
+        glide.released = nil
+    else
+        local dx, dy = cx - glide.x, cy - glide.y
+        local speed = math.sqrt(dx * dx + dy * dy) / width / dt
+        if glide.speed then
+            speed = glide.speed + (speed - glide.speed) * 0.5
+        end
+        glide.speed = speed
+        if speed >= Client.GLIDE_FAST then
+            glide.fast, glide.released = true, nil
+        elseif glide.fast and speed <= Client.GLIDE_SLOW then
+            glide.released = true
+        end
+    end
+    glide.at, glide.x, glide.y, glide.zoom = now, cx, cy, cache.zoom
+    if hidden and glide.released then
+        cache.markersHidden = false
+    end
+end
+Client.worldMapMoveHide = true
+
+-- Off-view markers are detached from the canvas (ClearAllPoints) as well as
+-- hidden: moving the canvas re-resolves every anchored child, hidden ones
+-- included (frames.anchor_chain_layout_cost), so a hidden but anchored dot
+-- still costs drag time. A detached marker is re-placed in full when it comes
+-- back into view. `/uq perf detach off` keeps them anchored for a session.
+Client.worldMapDetachOffView = true
+
+function Client.DetachWorldMapPin(frame)
+    if Client.worldMapDetachOffView and not frame.unrealQuestDetached
+        and frame ~= Client.worldMapPressedPin then
+        frame:ClearAllPoints()
+        frame.unrealQuestDetached = true
+    end
 end
 
 -- How a canvas marker follows that zoom. Icons and dots keep their size:
@@ -2341,7 +2465,11 @@ function Client.WorldMapPinZoom(frame, x, y)
         -- The stock mobile map draws icons small (0.778 of their size): kept
         -- at that size, quest numbers were lost on the zoomed map (user
         -- report 2026-11-30), so they grow with the square root of its zoom.
-        if zoom.stock and frame.unrealQuestZoomGrows then
+        -- Objective dots grow the same way on any zoomed mobile map
+        -- (unrealMap's included): kept at their size they were too small
+        -- to read on a phone (user report 2026-12-02).
+        if (zoom.stock and frame.unrealQuestZoomGrows)
+            or (frame.unrealQuestMobileZoomGrows and Client.IsMobile()) then
             local growth = math.sqrt(zoom.zoom)
             if growth > Client.STOCK_MAP_ICON_GROWTH then
                 growth = Client.STOCK_MAP_ICON_GROWTH
@@ -2506,6 +2634,7 @@ function Client.GetWorldMapStrokeLayer()
         pcall(layer.Show, layer)
     end
     worldMapStrokeLayer = layer
+    layer.unrealQuestWorldMapLayer = true
     Client.RegisterWorldMapMarkerFrame(layer)
     return layer
 end
@@ -2599,6 +2728,7 @@ function Client.ReapplyWorldMapStrokeLayer()
     end
     if type(worldMapStrokeLayer.SetAllPoints) == "function" then
         pcall(worldMapStrokeLayer.SetAllPoints, worldMapStrokeLayer, canvas)
+        worldMapStrokeLayer.unrealQuestDetached = nil
     end
     Client.KeepAboveWorldMapCanvas(worldMapStrokeLayer, canvas)
     if type(worldMapStrokeLayer.Show) == "function"
@@ -2641,6 +2771,7 @@ function Client.CreateWorldMapAreaGroup(index)
     if type(group.Show) == "function" then
         pcall(group.Show, group)
     end
+    group.unrealQuestWorldMapLayer = true
     Client.RegisterWorldMapMarkerFrame(group)
     return group
 end
@@ -2808,11 +2939,95 @@ function Client.KeepAboveWorldMapCanvas(frame, canvas)
     return pcall(frame.SetFrameLevel, frame, canvasLevel + 1) and true or false
 end
 
+-- Keeps the world-map player arrow drawn over every pin (user request
+-- 2026-12-02). The pins share max(canvasLevel + 20, 120) plus boosts of at
+-- most +8 and a transient +10 flash, so the arrow is lifted to the pin floor
+-- + 30, on the canvas's strata. Two arrows can exist:
+--   * unrealUI's replacement, the named UnrealUIPlayerArrowWorldMap, created
+--     on WorldMapButton at its level + 8, i.e. under the pins (unrealUI
+--     modules/playerarrow.lua; not loaded on the mobile client);
+--   * the client's own arrow, the unnamed PlayerModel child that
+--     CreateWorldMapArrowFrame gives WorldMapFrame (verified, see
+--     docs/CLIENT-COMPATIBILITY.md). It is reached only by walking children,
+--     and walked wrappers may lack writers (questgiver.region_walk_returns_
+--     same_objects.v1), so every write is guarded and a refusal is reported.
+-- Whether the engine draws that model by frame level is unprobed: the
+-- worldMapPlayerArrowOrder capability stays unverified until seen in game.
+-- Re-applied on each refresh (cheap when already above): unrealMap re-levels
+-- the canvas on mobile. A Client field table: file-scope local budget.
+Client.worldMapArrow = { searched = false, native = nil, result = nil }
+
+function Client.KeepWorldMapPlayerArrowOnTop()
+    local state = Client.worldMapArrow
+    local canvas = Client.GetWorldMapCanvas()
+    if not canvas or type(canvas.GetFrameLevel) ~= "function" then
+        return nil
+    end
+    local levelOk, canvasLevel = pcall(canvas.GetFrameLevel, canvas)
+    if not levelOk or type(canvasLevel) ~= "number" then
+        return nil
+    end
+    local floor = canvasLevel + 20
+    if floor < 120 then floor = 120 end
+    local target = floor + 30
+    local strata = nil
+    if type(canvas.GetFrameStrata) == "function" then
+        local strataOk, value = pcall(canvas.GetFrameStrata, canvas)
+        if strataOk and type(value) == "string" then strata = value end
+    end
+    if not state.searched then
+        state.searched = true
+        local list = Client.GetChildList(ResolveObject("WorldMapFrame"))
+        local index = 1
+        while list and index <= table.getn(list) do
+            local child = list[index]
+            if child and Client.GetObjectType(child) == "PlayerModel" then
+                local name = nil
+                if type(child.GetName) == "function" then
+                    local nameOk, value = pcall(child.GetName, child)
+                    if nameOk then name = value end
+                end
+                if not name then
+                    state.native = child
+                    break
+                end
+            end
+            index = index + 1
+        end
+    end
+    local result = { unrealUI = false, native = false, nativeFound = state.native ~= nil,
+        level = target }
+    local function Lift(arrow)
+        if not arrow or type(arrow.SetFrameLevel) ~= "function" then
+            return false
+        end
+        if strata and type(arrow.GetFrameStrata) == "function"
+            and type(arrow.SetFrameStrata) == "function" then
+            local ok, current = pcall(arrow.GetFrameStrata, arrow)
+            if ok and current ~= strata then
+                pcall(arrow.SetFrameStrata, arrow, strata)
+            end
+        end
+        if type(arrow.GetFrameLevel) == "function" then
+            local ok, level = pcall(arrow.GetFrameLevel, arrow)
+            if ok and type(level) == "number" and level >= target then
+                return true
+            end
+        end
+        return pcall(arrow.SetFrameLevel, arrow, target) and true or false
+    end
+    result.unrealUI = Lift(ResolveObject("UnrealUIPlayerArrowWorldMap"))
+    result.native = Lift(state.native)
+    state.result = result
+    return result
+end
+
 function Client.ReapplyWorldMapAreaGroup(group)
     local canvas = Client.GetWorldMapCanvas()
     if not group or not canvas then return false end
     if type(group.SetAllPoints) == "function" then
         pcall(group.SetAllPoints, group, canvas)
+        group.unrealQuestDetached = nil
     end
     Client.KeepAboveWorldMapCanvas(group, canvas)
     if type(group.Show) ~= "function" then return false end
@@ -2894,6 +3109,15 @@ function Client.SetWorldMapPinZoomGrows(frame)
     end
 end
 
+-- Marks a frame that grows like those under ANY zoom, but only on the mobile
+-- client: objective dots and their followed-quest rim. On desktop it keeps
+-- its size.
+function Client.SetWorldMapPinMobileZoomGrows(frame, enabled)
+    if frame then
+        frame.unrealQuestMobileZoomGrows = enabled and true or nil
+    end
+end
+
 function Client.SetWorldMapPinPixelAligned(frame, enabled)
     if not frame then
         return false
@@ -2918,16 +3142,24 @@ function Client.PositionWorldMapPin(frame, x, y)
         return false
     end
     local multiplier, inView = Client.WorldMapPinZoom(frame, x, y)
-    local offsetX = x * width * multiplier
-    local offsetY = -y * height * multiplier
-    if frame.unrealQuestPixelAligned then
-        offsetX = PixelAlignedOffset(offsetX)
-        offsetY = PixelAlignedOffset(offsetY)
-    end
-    pcall(frame.ClearAllPoints, frame)
-    local pointOk = pcall(frame.SetPoint, frame, "CENTER", canvas, "TOPLEFT", offsetX, offsetY)
-    if not pointOk then
-        return false
+    if not inView and Client.worldMapDetachOffView then
+        frame.unrealQuestDetached = nil
+        if not pcall(Client.DetachWorldMapPin, frame) then
+            return false
+        end
+    else
+        local offsetX = x * width * multiplier
+        local offsetY = -y * height * multiplier
+        if frame.unrealQuestPixelAligned then
+            offsetX = PixelAlignedOffset(offsetX)
+            offsetY = PixelAlignedOffset(offsetY)
+        end
+        pcall(frame.ClearAllPoints, frame)
+        local pointOk = pcall(frame.SetPoint, frame, "CENTER", canvas, "TOPLEFT", offsetX, offsetY)
+        if not pointOk then
+            return false
+        end
+        frame.unrealQuestDetached = nil
     end
     -- A hover-suppressed marker still takes its point, so nothing about its
     -- placement drifts while it is withheld; only the Show is skipped. So
@@ -3016,14 +3248,32 @@ local function ReapplyOneWorldMapPin(frame, canvas, width, height)
         end
     end
     local multiplier, inView = Client.WorldMapPinZoom(frame, x, y)
-    local offsetX = x * width * multiplier
-    local offsetY = -y * height * multiplier
-    if frame.unrealQuestPixelAligned then
-        offsetX = PixelAlignedOffset(offsetX)
-        offsetY = PixelAlignedOffset(offsetY)
+    if not inView and Client.worldMapDetachOffView then
+        if frame.unrealQuestDetached and frame.unrealQuestInViewShown == false then
+            -- Already hidden and un-anchored (most of a zoomed pool after a
+            -- drag): nothing to write, only its linked layers to visit.
+            local skipped = frame.unrealQuestLinkedLayers
+            local skipIndex = 1
+            local skipTotal = type(skipped) == "table" and table.getn(skipped) or 0
+            while skipIndex <= skipTotal do
+                ReapplyOneWorldMapPin(skipped[skipIndex], canvas, width, height)
+                skipIndex = skipIndex + 1
+            end
+            return
+        end
+        frame.unrealQuestDetached = nil
+        Client.DetachWorldMapPin(frame)
+    else
+        local offsetX = x * width * multiplier
+        local offsetY = -y * height * multiplier
+        if frame.unrealQuestPixelAligned then
+            offsetX = PixelAlignedOffset(offsetX)
+            offsetY = PixelAlignedOffset(offsetY)
+        end
+        frame:ClearAllPoints()
+        frame:SetPoint("CENTER", canvas, "TOPLEFT", offsetX, offsetY)
+        frame.unrealQuestDetached = nil
     end
-    frame:ClearAllPoints()
-    frame:SetPoint("CENTER", canvas, "TOPLEFT", offsetX, offsetY)
     -- Same rule as Client.PositionWorldMapPin: a suppressed marker still takes
     -- its point, only the Show is withheld; likewise out of the zoomed view.
     Client.NoteWorldMapPinPlaced()
@@ -3043,12 +3293,17 @@ local function ReapplyOneWorldMapPin(frame, canvas, width, height)
     end
 end
 
--- Returns how many of the first `count` slots were re-applied without error.
--- Methods are not type-checked per frame the way the single-frame path checks
--- them: every pooled marker came from Client.CreateWorldMapPin, and the one
--- pcall per frame still contains any failure to that frame alone.
-function Client.ReapplyWorldMapPins(pool, count)
+-- Returns how many of slots `first` (default 1) to `count` were re-applied
+-- without error; `first` lets WorldMapPins:RollReapply spread one sweep over
+-- many frames. Methods are not type-checked per frame the way the single-frame
+-- path checks them: every pooled marker came from Client.CreateWorldMapPin,
+-- and the one pcall per frame still contains any failure to that frame alone.
+function Client.ReapplyWorldMapPins(pool, count, first)
     if type(pool) ~= "table" or type(count) ~= "number" or count <= 0 then
+        return 0
+    end
+    local index = type(first) == "number" and first >= 1 and first or 1
+    if index > count then
         return 0
     end
     local canvas = Client.GetWorldMapCanvas()
@@ -3062,7 +3317,6 @@ function Client.ReapplyWorldMapPins(pool, count)
         return 0
     end
     local applied = 0
-    local index = 1
     while index <= count do
         local frame = pool[index]
         if frame and pcall(ReapplyOneWorldMapPin, frame, canvas, width, height) then
@@ -3085,11 +3339,21 @@ function Client.UpdateWorldMapPinInView(frame, zoom)
     if type(x) ~= "number" or type(y) ~= "number" then
         return
     end
-    local show = (not frame.unrealQuestSuppressed) and (zoom.zoom <= 1
-        or (x >= zoom.l and x <= zoom.r and y >= zoom.t and y <= zoom.b))
+    local inView = zoom.zoom <= 1
+        or (x >= zoom.l and x <= zoom.r and y >= zoom.t and y <= zoom.b)
+    local show = inView and not frame.unrealQuestSuppressed
     if frame.unrealQuestInViewShown ~= show then
+        if show and frame.unrealQuestDetached then
+            -- Back in view without a point: the full placement (point, show,
+            -- linked layers) against the current zoom.
+            Client.ReapplyWorldMapPin(frame)
+            return
+        end
         Client.SetWorldMapPinShown(frame, show)
         frame.unrealQuestInViewShown = show
+    end
+    if not inView then
+        Client.DetachWorldMapPin(frame)
     end
     local layers = frame.unrealQuestLinkedLayers
     local layerIndex = 1
@@ -3125,11 +3389,44 @@ function Client.HideWorldMapMarkerFrames(frames, first, total)
         if frame == Client.worldMapPressedPin then
             -- Kept for its release, as Client.HideObject does.
             Client.SetWorldMapPinShown(frame, false)
-        else
+        elseif not frame.unrealQuestDetached then
+            -- A detached frame is already hidden (only hidden frames are
+            -- detached), so most of the pool costs nothing here.
             frame:Hide()
+            -- Un-anchored too, or the hidden frames still cost every drag
+            -- frame; the restore places what it shows.
+            Client.DetachHiddenWorldMapFrame(frame)
         end
         index = index + 1
     end
+end
+
+-- `/uq perf strip` diagnostic only: hides and un-anchors every registered
+-- world-map frame, to measure what this addon's mere presence on the canvas
+-- costs a drag. GetNumRegions / GetNumChildren are documented, not probed
+-- (pcall; nil when they fail). Returns frames, their regions, canvas children.
+function Client.StripWorldMapMarkerFrames()
+    local frames = Client.worldMapMarkerFrames
+    local total = table.getn(frames)
+    local regions = 0
+    local index = 1
+    while index <= total do
+        local frame = frames[index]
+        pcall(frame.Hide, frame)
+        pcall(frame.ClearAllPoints, frame)
+        frame.unrealQuestDetached = true
+        frame.unrealQuestInViewShown = false
+        local ok, count = pcall(frame.GetNumRegions, frame)
+        if ok and type(count) == "number" then regions = regions + count end
+        index = index + 1
+    end
+    local canvas = Client.GetWorldMapCanvas()
+    local children = nil
+    if canvas then
+        local ok, count = pcall(canvas.GetNumChildren, canvas)
+        if ok then children = count end
+    end
+    return total, regions, children
 end
 
 -- Polled every frame by WorldMapPins:FollowZoomMove. Returns whether markers
@@ -3675,7 +3972,7 @@ end
 --   * no host: the stock tooltip chrome, untouched, as every other tooltip.
 -- Host integration, not a client API assumption.
 function Client.StyleSharedTooltip(tooltip, tooltipName)
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host then
         return false
     end
@@ -5259,7 +5556,10 @@ Client.WORLD_MAP_QUEST_POI_CIRCLE_TEXTURE =
     "Interface\\AddOns\\unrealQuest\\media\\Textures\\Map\\Pins\\questpoi-v2"
 Client.WORLD_MAP_QUEST_POI_NUMBER_TEXTURE =
     "Interface\\AddOns\\unrealQuest\\media\\Textures\\Map\\Pins\\QuestPOINumbers"
-Client.WORLD_MAP_QUEST_POI_SIZE = 24
+-- 27 since 2026-12-02 (was 24, user request). The glyph crop stays the 24px
+-- cut the atlas was tuned for, so the number scales with the circle.
+Client.WORLD_MAP_QUEST_POI_SIZE = 27
+Client.WORLD_MAP_QUEST_POI_GLYPH_REGION = 24
 -- The glow cell fades to nothing at its edge; 1.6x the circle leaves a tight
 -- rim around it, and 0.75 vertex alpha keeps that rim from washing out the
 -- map around the badge.
@@ -5491,7 +5791,7 @@ function Client.SetWorldMapQuestNumber(frame, number, selected)
         return true
     end
     if not QuestPOI.SetGlyph(frame.unrealQuestTexture,
-            number, selected, Client.WORLD_MAP_QUEST_POI_SIZE) then
+            number, selected, Client.WORLD_MAP_QUEST_POI_GLYPH_REGION) then
         return false
     end
     QuestPOI.ApplyMapLayers(frame)
@@ -5662,13 +5962,17 @@ end
 --
 -- The client cannot say: Minimap:SetMaskTexture is documented
 -- (DOCUMENTED_NOT_RUNTIME_VERIFIED) but has no getter, so the mask in force is
--- unreadable. The answer is read from whoever reshaped the minimap instead:
+-- unreadable. The answer is read from whoever reshaped the minimap instead,
+-- the same on desktop and mobile (the platform says nothing about the shape):
 --   1. GetMinimapShape() -- the global minimap-reshaping addons define by
 --      convention (pfUI, SexyMap; the sibling Questline reads it too). Not a
 --      client API: it is absent unless an addon declares a shape.
 --   2. UnrealUI.MinimapIsSquare() -- the sibling skin's square mode, which
 --      does not define the global.
---   3. "round" -- the client's stock mask.
+--   3. UnrealUIMobile.minimap.maskOk -- the sibling's mobile skin sets it once
+--      its square mask was accepted (minimap.mobile_square_is_addon_skin); its
+--      desktop MinimapIsSquare does not cover that skin.
+--   4. "round" -- the client's stock mask.
 -- Only "SQUARE" counts as square. The corner and side shapes of the same
 -- convention stay "round": the inscribed circle lies inside each of them, so
 -- round is the shape every pin is guaranteed to fit. Any source answering
@@ -5692,7 +5996,7 @@ function Client.GetMinimapShape()
         end
     end
     if not square then
-        local host = ResolveObject("UnrealUI")
+        local host = Client.ResolveUnrealUIHost()
         if host and type(host.MinimapIsSquare) == "function" then
             local squareOk, value = pcall(host.MinimapIsSquare)
             if squareOk then
@@ -5703,6 +6007,15 @@ function Client.GetMinimapShape()
                     answered = "unrealUI"
                 end
             end
+        end
+    end
+    if not square then
+        local skinOk, skinned = pcall(function()
+            return getglobal("UnrealUIMobile").minimap.maskOk == true
+        end)
+        if skinOk and skinned then
+            answered = "unrealUI mobile"
+            square = true
         end
     end
     local source = answered or "default"
@@ -7869,7 +8182,7 @@ local ENTITY_TOOLTIP_COVER_PAD = 4
 local ENTITY_TOOLTIP_FADE_HOLD = 0.7
 
 function Client.GetEntityTooltipFadeHold()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if host and type(host.ModuleConfig) == "function" then
         local ok, config = pcall(host.ModuleConfig, "tooltip", {
             followCursor = false,
@@ -7891,7 +8204,7 @@ function Client.SetEntityTooltipFadeHold(seconds)
         return false, Client.GetEntityTooltipFadeHold()
     end
     ENTITY_TOOLTIP_FADE_HOLD = seconds
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if host and type(host.ModuleConfig) == "function" then
         local ok, config = pcall(host.ModuleConfig, "tooltip", {
             followCursor = false,
@@ -7911,7 +8224,7 @@ end
 -- Client.UsesModernWowQuestLog). Resolved on every call so a late-initialising
 -- host is picked up; false when the host or its theme accessor is absent.
 function Client.IsUnrealUIModernWowTheme()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.GetActiveThemeStyle) ~= "function" then
         return false
     end
@@ -7924,7 +8237,7 @@ end
 -- their stock colours there and go dark red on parchment everywhere else (by
 -- request); false when the host or its theme accessor is absent.
 function Client.IsUnrealUIFlatModernTheme()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.GetActiveThemeStyle) ~= "function" then
         return false
     end
@@ -7951,7 +8264,7 @@ end
 -- Resolved per call, like the theme read it replaces, so a host that
 -- initialises late is picked up on the next refresh.
 function Client.UsesModernWowQuestLog()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host then
         local frame = ResolveObject("QuestLogFrame")
         return frame and frame.unrealQuestStandaloneQuestLog == true or false
@@ -7970,7 +8283,7 @@ end
 -- wherever the host draws its Dragonflight page art; a flat unrealUI Quest Log
 -- keeps the flat look.
 function Client.UsesQuestLogTexturedButtons()
-    if not ResolveObject("UnrealUI") then
+    if not Client.ResolveUnrealUIHost() then
         return true
     end
     return Client.UsesModernWowQuestLog()
@@ -7981,7 +8294,7 @@ function Client.GetEntityTooltipStyle()
     -- ThemeStyleUsesNativeChrome describes stock windows, not tooltips; using
     -- it here selected a beveled replacement around our own quest rows.
     -- Resolve the host on each refresh so late availability also recovers.
-    if ResolveObject("UnrealUI") then
+    if Client.ResolveUnrealUIHost() then
         return "modern"
     end
     return "native"
@@ -7992,7 +8305,7 @@ end
 -- anchor only while cursor-follow was enabled. nil keeps callers conservative
 -- when the host is absent or still initializing.
 function Client.IsWorldTooltipCursorFollowEnabled()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.ModuleConfig) ~= "function" then
         return nil
     end
@@ -8011,7 +8324,7 @@ end
 -- the panel tells the host it is covering GameTooltip. Only called while the
 -- native tooltip is fading, so a hover costs no lookup.
 function Client.GetHostWorldTooltipFadeAlpha(panel)
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.WorldTooltipFadeAlpha) ~= "function" then
         return nil
     end
@@ -8028,7 +8341,7 @@ function Client.SetHostTooltipRimAlpha(panel, alpha)
     if not panel or type(panel.unrealQuestRimInset) ~= "number" then
         return
     end
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if host and type(host.SetTooltipRimAlpha) == "function" then
         pcall(host.SetTooltipRimAlpha, panel, alpha)
     end
@@ -8356,7 +8669,7 @@ function OwnedTooltip.ApplyHostRim(panel)
     if not panel or panel.unrealQuestRimInset ~= nil then
         return
     end
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.ApplyTooltipRim) ~= "function" then
         return
     end
@@ -10502,7 +10815,7 @@ function Client.GetUnrealUIQuestLogMode()
         return "modern"
     end
 
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.activeThemeStyle) ~= "string" then
         return nil
     end
@@ -10790,15 +11103,19 @@ end
 -- page layout that artwork sits behind. Runs on the shared driver alongside the
 -- reward-layout observer, and does its work only on a hidden-to-shown
 -- transition rather than on every tick.
-function Client.RefreshStandaloneQuestLogArt()
+--
+-- `showing` is the window's own OnShow asking, before its first drawn frame.
+-- The transition is then left open, so the next tick asserts everything once
+-- more over any artwork the client recreates after that handler.
+function Client.RefreshStandaloneQuestLogArt(showing)
     local frame = ResolveObject("QuestLogFrame")
     if not frame or frame.unrealQuestStandaloneQuestLog ~= true then
         return false
     end
     local shown = Client.IsObjectShown(frame) and true or false
     local was = STANDALONE_QUEST_LOG.wasShown
-    STANDALONE_QUEST_LOG.wasShown = shown
-    if not shown or was then
+    STANDALONE_QUEST_LOG.wasShown = shown and not showing
+    if not shown or (was and not showing) then
         return false
     end
     STANDALONE_QUEST_LOG.StripWindowArt(frame)
@@ -16147,7 +16464,7 @@ function Client.GetStockMobileMapHost()
         Client.stockMobileMapRoot = root
     end
     local view = nil
-    local ui = ResolveObject("UnrealUI")
+    local ui = Client.ResolveUnrealUIHost()
     if ui and type(ui.WorldMapZoomView) == "function" then
         local ok, frame = pcall(ui.WorldMapZoomView)
         view = ok and frame or nil
@@ -16654,13 +16971,13 @@ Client.MOBILE_JOURNAL = {
         -- The check glyph (9..44 x 9..37) centred in its crop.
         Status_Green_Check = { 53, 46, 64, 64 },
         Frame_TL = { 64, 64, 64, 64 },
-        Frame_TR = { 58, 64, 64, 64 },
+        Frame_TR = { 64, 64, 64, 64 },
         Frame_BL = { 64, 64, 64, 64 },
-        Frame_BR = { 58, 64, 64, 64 },
+        Frame_BR = { 64, 64, 64, 64 },
         Frame_T = { 256, 32, 256, 32 },
         Frame_B = { 256, 32, 256, 32 },
         Frame_L = { 32, 256, 32, 256 },
-        Frame_R = { 26, 256, 32, 256 },
+        Frame_R = { 32, 256, 32, 256 },
     },
     -- The panels' nine-slice frame is drawn at this share of its art.
     FRAME_UNIT = 0.5,
@@ -16698,11 +17015,11 @@ Client.MOBILE_JOURNAL = {
     CONTENT_X = 35, CONTENT_RIGHT = 50, DETAIL_TOP = 140, DETAIL_BOTTOM = 762,
     DETAIL_SCROLL_RIGHT = 12, DETAIL_SCROLL_TOP = 140, DETAIL_SCROLL_BOTTOM = 755,
     -- Zone art strip across the page top, over the page frame's dark inner
-    -- band up to its gold line (Frame_T rows 11-13, Frame_R columns 14-16 at
-    -- FRAME_UNIT: 6.5 units in at the top, 6 at the right), under the
+    -- band up to its gold line (Frame_T rows 11-13, Frame_R columns 26-27 of
+    -- 32 at FRAME_UNIT: 6.5 units in at the top, 3 at the right), under the
     -- scrollbar, and tucked ZONE_ART_GAP (negative: under) into the first box
     -- below the title; the art is cropped to it, not stretched.
-    ZONE_ART_INSET = 7, ZONE_ART_RIGHT = 6, ZONE_ART_GAP = -2,
+    ZONE_ART_INSET = 7, ZONE_ART_RIGHT = 3, ZONE_ART_GAP = -2,
     -- Its bottom fades into the page over this height (Art_Fade).
     ZONE_ART_FADE = 48,
     DETAIL_TITLE_SIZE = 56,
@@ -16975,6 +17292,19 @@ end
 function Client.HasChatInput()
     local box = ResolveObject("ChatFrameEditBox")
     return box and type(box.Insert) == "function" and true or false
+end
+
+-- Whether the player has the chat input open: ChatFrameEditBox (the stock
+-- chat input per the EditBox widget reference) is visible (Region:IsVisible,
+-- documented). nil when the box does not resolve. UNVERIFIED on the Android
+-- client: no record says its chat opens through ChatFrameEditBox
+-- (capability mobileChatInputState, open question in CLIENT-COMPATIBILITY).
+function Client.IsChatInputOpen()
+    local box = ResolveObject("ChatFrameEditBox")
+    if not box or type(box.IsVisible) ~= "function" then
+        return nil
+    end
+    return Client.IsObjectVisible(box)
 end
 
 -- Opens the chat input and inserts `text` at its cursor; the player sends it
@@ -17624,6 +17954,133 @@ function Client.HideNativeQuestLog()
 end
 
 -- Native quest log and watch frame ------------------------------------------------
+
+-- Runs `handler` inside QuestLogFrame's own OnShow, after the native one, so
+-- before the window's first frame is drawn (the dialogue's show guard relies
+-- on the same order, user report 2026-10-09). One chained script for every
+-- caller; a caller registering again under its name replaces its handler.
+-- False while the frame does not exist: call again later. An accelerator only:
+-- the polls stay, and OnShow does not fire for a log left open across a
+-- reload (questlog.onshow_does_not_refire_across_reload_while_open).
+Client.questLogShowHandlers = {}
+
+function Client.AddQuestLogShowHandler(name, handler)
+    if type(name) ~= "string" or type(handler) ~= "function" then
+        return false
+    end
+    local handlers = Client.questLogShowHandlers
+    local index = 1
+    while handlers[index] and handlers[index].name ~= name do
+        index = index + 1
+    end
+    handlers[index] = { name = name, handler = handler }
+
+    local frame = ResolveObject("QuestLogFrame")
+    if not frame then
+        return false
+    end
+    if Client.IsScriptChained(frame, "unrealQuestShowHandlers") then
+        return true
+    end
+    local installed = Client.ChainScript(frame, "OnShow", function()
+        local position = 1
+        while handlers[position] do
+            pcall(handlers[position].handler)
+            position = position + 1
+        end
+    end)
+    if not installed then
+        return false
+    end
+    return Client.MarkScriptChained(frame, "unrealQuestShowHandlers")
+end
+
+-- Makes the stock window invisible for the tick between its show and
+-- Client.HideNativeQuestLog: hiding it from inside its own OnShow would
+-- re-enter ShowUIPanel. A parent's alpha multiplies its children here.
+function Client.SetNativeQuestLogConcealed(concealed)
+    local frame = ResolveObject("QuestLogFrame")
+    if not frame or type(frame.SetAlpha) ~= "function" then
+        return false
+    end
+    if concealed then
+        if not frame.unrealQuestConcealedAlpha then
+            frame.unrealQuestConcealedAlpha = Client.GetObjectAlpha(frame) or 1
+        end
+        return pcall(frame.SetAlpha, frame, 0) and true or false
+    end
+    local alpha = frame.unrealQuestConcealedAlpha
+    if not alpha then
+        return true
+    end
+    frame.unrealQuestConcealedAlpha = nil
+    return pcall(frame.SetAlpha, frame, alpha) and true or false
+end
+
+-- Draws each texture once on one nearly transparent screen pixel, so its file
+-- is loaded before a window that uses it opens. Whether the client loads a
+-- texture on SetTexture or on its first draw is unmeasured; this covers both.
+-- Hide the returned frame once drawn; nil when nothing could be created.
+function Client.PrewarmTextures(paths)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent or type(paths) ~= "table" then
+        return nil
+    end
+    local ok, frame = pcall(create, "Frame", nil, parent)
+    if not ok or not frame then
+        return nil
+    end
+    Client.SetObjectSize(frame, 1, 1)
+    Client.AnchorObject(frame, "BOTTOMLEFT", parent, "BOTTOMLEFT", 0, 0)
+    if type(frame.EnableMouse) == "function" then
+        pcall(frame.EnableMouse, frame, false)
+    end
+    local index = 1
+    while paths[index] do
+        local created, texture = pcall(frame.CreateTexture, frame, nil, "BACKGROUND")
+        if created and texture then
+            pcall(texture.SetTexture, texture, paths[index])
+            if type(texture.SetVertexColor) == "function" then
+                pcall(texture.SetVertexColor, texture, 1, 1, 1, 0.01)
+            end
+            if type(texture.SetAllPoints) == "function" then
+                pcall(texture.SetAllPoints, texture, frame)
+            end
+        end
+        index = index + 1
+    end
+    Client.ShowObject(frame)
+    return frame
+end
+
+-- What the standalone Quest Log draws on its first open, for PrewarmTextures.
+function Client.GetStandaloneQuestLogTextures()
+    local token = STANDALONE_QUEST_LOG
+    return {
+        token.textureRoot .. token.pageLeft,
+        token.textureRoot .. token.pageRight,
+        token.redButton,
+        token.bookIcon.path,
+        TrackerArt.sheets.plusMinus,
+    }
+end
+
+-- The mobile journal's large pieces, and the header art `slug` names.
+function Client.GetMobileJournalTextures(slug)
+    local spec = Client.MOBILE_JOURNAL
+    local paths = {}
+    local index = 1
+    local pieces = { "Header_Background", "Section_M", "List_Tile", "Button_Gold_M" }
+    while pieces[index] do
+        paths[index] = spec.TEXTURE .. pieces[index]
+        index = index + 1
+    end
+    if type(slug) == "string" and slug ~= "" then
+        paths[index] = spec.ZONE_ART .. slug
+    end
+    return paths
+end
 
 -- Documented: selects a quest log row, and clears the selection when handed a
 -- header or an out-of-range index. The tracker uses it so a click on one of its
@@ -21758,9 +22215,13 @@ local function PaintNpcFilterRow(row)
         pcall(row.unrealQuestLabel.SetTextColor, row.unrealQuestLabel, 0.94, 0.94, 0.94)
     end
     if row.unrealQuestIcon then
-        if type(entry.icon) == "string" then
-            pcall(row.unrealQuestIcon.SetTexture, row.unrealQuestIcon,
-                NPC_SERVICE_ICON_ROOT .. entry.icon)
+        -- `iconPath` is a whole texture path, for a row that is not a service
+        -- category (the world map filter's "Quest markers").
+        local path = type(entry.iconPath) == "string" and entry.iconPath
+            or type(entry.icon) == "string" and NPC_SERVICE_ICON_ROOT .. entry.icon
+            or nil
+        if path then
+            pcall(row.unrealQuestIcon.SetTexture, row.unrealQuestIcon, path)
             pcall(row.unrealQuestIcon.Show, row.unrealQuestIcon)
         else
             pcall(row.unrealQuestIcon.Hide, row.unrealQuestIcon)
@@ -21921,7 +22382,271 @@ local function SizeNpcFilterRow(row, menuWidth)
     row.unrealQuestLabelWidth = labelWidth
 end
 
-function Client.ShowNpcFilterMenu(anchorFrame, entries, onToggle)
+-- The strata pair the menu and its catcher use. The world map is FULLSCREEN
+-- (behavior.json /mapblackout: WorldMapZoomOutButton scanned at strata
+-- FULLSCREEN), above the HUD pair, so a menu opened from the map header rises
+-- to FULLSCREEN_DIALOG (catcher) and TOOLTIP (menu). SetFrameStrata also sets
+-- the children (documented, not measured), and each row is set explicitly.
+-- Fields on Client, not file-scope locals: this file is at its local budget.
+Client.NPC_FILTER_STRATA_HUD = { catcher = "HIGH", menu = "DIALOG" }
+Client.NPC_FILTER_STRATA_MAP = { catcher = "FULLSCREEN_DIALOG", menu = "TOOLTIP" }
+
+function Client.SetNpcFilterMenuStrata(menu, catcher, pair)
+    if menu.unrealQuestStrata == pair then
+        return
+    end
+    menu.unrealQuestStrata = pair
+    if type(menu.SetFrameStrata) == "function" then
+        pcall(menu.SetFrameStrata, menu, pair.menu)
+    end
+    local pools = { npcFilterRows, Client.NpcFilterGrid.rows }
+    local pool = 1
+    while pools[pool] do
+        local index = 1
+        while pools[pool][index] do
+            local row = pools[pool][index]
+            if type(row.SetFrameStrata) == "function" then
+                pcall(row.SetFrameStrata, row, pair.menu)
+            end
+            index = index + 1
+        end
+        pool = pool + 1
+    end
+    if catcher and type(catcher.SetFrameStrata) == "function" then
+        pcall(catcher.SetFrameStrata, catcher, pair.catcher)
+    end
+end
+
+-- Two-column checkbox grid (the map header's Filters menu) ------------------
+--
+-- The stock mobile map's Filters list on desktop (Quest/MapDrawer.lua
+-- LayoutFilters): icon, label, the Modern WoW checkbox (Client.AddMapDrawerCheckbox),
+-- label gold while checked, balanced columns filled top to bottom. A pool of
+-- its own, so the spyglass list's rows keep their anchors. One table, not
+-- file-scope locals (local budget).
+Client.NpcFilterGrid = {
+    COLUMNS = 2,
+    ROW_HEIGHT = 22,
+    ROW_GAP = 2,
+    COLUMN_GAP = 10,
+    PADDING = 8,
+    INNER = 4,
+    ICON = 16,
+    CHECK = 14,
+    GOLD = { 1.00, 0.82, 0.00 },
+    TEXT = { 0.94, 0.94, 0.94 },
+    rows = {},
+}
+
+function Client.NpcFilterGrid.Paint(row)
+    local grid = Client.NpcFilterGrid
+    local entry = row and row.unrealQuestEntry
+    if not entry then
+        return
+    end
+    Client.SetSettingsCheckbox(row.unrealQuestCheck, entry.checked)
+    local label = row.unrealQuestLabel
+    if label then
+        local color = entry.checked and grid.GOLD or grid.TEXT
+        pcall(label.SetText, label, entry.label or entry.key or "?")
+        pcall(label.SetTextColor, label, color[1], color[2], color[3])
+    end
+    local icon = row.unrealQuestIcon
+    if icon then
+        local path = type(entry.iconPath) == "string" and entry.iconPath
+            or type(entry.icon) == "string" and NPC_SERVICE_ICON_ROOT .. entry.icon
+            or nil
+        if path then
+            pcall(icon.SetTexture, icon, path)
+            pcall(icon.Show, icon)
+        else
+            pcall(icon.Hide, icon)
+        end
+    end
+end
+
+function Client.NpcFilterGrid.Row(menu, index)
+    local grid = Client.NpcFilterGrid
+    local row = grid.rows[index]
+    if row then
+        return row
+    end
+    local create = Resolve("CreateFrame")
+    if not create then
+        return nil
+    end
+    local ok, button = pcall(create, "Button", "UnrealQuestNpcFilterGridRow" .. tostring(index), menu)
+    if not ok or not button then
+        return nil
+    end
+    local level = ReadObjectMethod(menu, "GetFrameLevel")
+    if type(level) == "number" and type(button.SetFrameLevel) == "function" then
+        pcall(button.SetFrameLevel, button, level + 1)
+    end
+    if type(button.EnableMouse) == "function" then
+        pcall(button.EnableMouse, button, true)
+    end
+    if type(button.RegisterForClicks) == "function" then
+        pcall(button.RegisterForClicks, button, "LeftButtonUp")
+    end
+    if type(button.CreateTexture) == "function" then
+        local iconOk, icon = pcall(button.CreateTexture, button, nil, "ARTWORK")
+        if iconOk and icon then
+            Client.SetObjectSize(icon, grid.ICON, grid.ICON)
+            pcall(icon.SetPoint, icon, "LEFT", button, "LEFT", grid.INNER, 0)
+            button.unrealQuestIcon = icon
+        end
+        local hoverOk, hover = pcall(button.CreateTexture, button, nil, "BACKGROUND")
+        if hoverOk and hover then
+            pcall(hover.SetTexture, hover, WORLD_MAP_PIN_TEXTURE)
+            pcall(hover.SetVertexColor, hover, 1, 1, 1, 0.08)
+            pcall(hover.SetAllPoints, hover, button)
+            pcall(hover.Hide, hover)
+            button.unrealQuestHover = hover
+        end
+    end
+    if type(button.CreateFontString) == "function" then
+        local labelOk, label = pcall(button.CreateFontString, button, nil, "OVERLAY", "GameFontHighlight")
+        if labelOk and label then
+            pcall(label.SetPoint, label, "LEFT", button, "LEFT", grid.INNER * 2 + grid.ICON, 0)
+            pcall(label.SetJustifyH, label, "LEFT")
+            StripShadow(label)
+            button.unrealQuestLabel = label
+        end
+    end
+    local check = Client.AddMapDrawerCheckbox(button, grid.CHECK)
+    if check then
+        pcall(check.SetPoint, check, "RIGHT", button, "RIGHT", -grid.INNER, 0)
+    end
+    button.unrealQuestCheck = check
+    pcall(button.SetScript, button, "OnEnter", function()
+        if button.unrealQuestHover then pcall(button.unrealQuestHover.Show, button.unrealQuestHover) end
+    end)
+    pcall(button.SetScript, button, "OnLeave", function()
+        if button.unrealQuestHover then pcall(button.unrealQuestHover.Hide, button.unrealQuestHover) end
+    end)
+    pcall(button.SetScript, button, "OnClick", function()
+        local entry = button.unrealQuestEntry
+        if not entry then
+            return
+        end
+        entry.checked = not entry.checked
+        Client.NpcFilterGrid.Paint(button)
+        if npcFilterMenu and type(npcFilterMenu.unrealQuestOnToggle) == "function" then
+            npcFilterMenu.unrealQuestOnToggle(entry)
+        end
+    end)
+    grid.rows[index] = button
+    return button
+end
+
+-- Lays `entries` out in the grid on `menu`; returns the menu's width and height.
+function Client.NpcFilterGrid.Layout(menu, entries, total)
+    local grid = Client.NpcFilterGrid
+    local index = 1
+    local widest = 0
+    while index <= total do
+        local row = grid.Row(menu, index)
+        if row then
+            row.unrealQuestEntry = entries[index]
+            grid.Paint(row)
+            local width = ReadObjectMethod(row.unrealQuestLabel, "GetStringWidth")
+            if type(width) == "number" and width > widest then
+                widest = width
+            end
+        end
+        index = index + 1
+    end
+    local columns = grid.COLUMNS
+    if total < columns then
+        columns = total
+    end
+    local perColumn = math.ceil(total / columns)
+    local columnWidth = grid.INNER * 4 + grid.ICON + widest
+        + grid.CHECK * ModernCheckbox.width / ModernCheckbox.height
+    index = 1
+    while index <= total do
+        local row = grid.rows[index]
+        if row then
+            local column = math.floor((index - 1) / perColumn)
+            local slot = index - 1 - column * perColumn
+            Client.SetObjectSize(row, columnWidth, grid.ROW_HEIGHT)
+            pcall(row.ClearAllPoints, row)
+            pcall(row.SetPoint, row, "TOPLEFT", menu, "TOPLEFT",
+                grid.PADDING + column * (columnWidth + grid.COLUMN_GAP),
+                -(grid.PADDING + slot * (grid.ROW_HEIGHT + grid.ROW_GAP)))
+            Client.ShowObject(row)
+        end
+        index = index + 1
+    end
+    while grid.rows[index] do
+        Client.HideObject(grid.rows[index])
+        index = index + 1
+    end
+    return 2 * grid.PADDING + columns * columnWidth + (columns - 1) * grid.COLUMN_GAP,
+        2 * grid.PADDING + perColumn * grid.ROW_HEIGHT + (perColumn - 1) * grid.ROW_GAP
+end
+
+-- The x offset that keeps a `width`-wide menu hung under `anchorFrame` inside
+-- the map window: the narrowest of WorldMapFrame, the canvas (WorldMapButton,
+-- which a zoomed map may grow past the window) and the screen, compared in
+-- screen pixels (GetLeft/GetRight times GetEffectiveScale) since the menu
+-- lives on UIParent and the button on the map. Returned in the menu's units;
+-- 0 when an edge cannot be read.
+Client.NpcFilterGrid.MARGIN = 6
+
+function Client.NpcFilterGrid.FitOffset(menu, anchorFrame, width)
+    local menuScale = Client.GetObjectEffectiveScale(menu)
+    local anchorScale = Client.GetObjectEffectiveScale(anchorFrame)
+    local anchorLeft = ReadObjectMethod(anchorFrame, "GetLeft")
+    if not menuScale or not anchorScale or type(anchorLeft) ~= "number" then
+        return 0
+    end
+    local minLeft, maxRight = 0, Client.GetScreenSize()
+    if type(maxRight) == "number" then
+        maxRight = maxRight * (Client.GetObjectEffectiveScale(ResolveObject("UIParent")) or 1)
+    end
+    local names = { "WorldMapFrame", "WorldMapButton" }
+    local index = 1
+    while names[index] do
+        local frame = ResolveObject(names[index])
+        local scale = Client.GetObjectEffectiveScale(frame)
+        local left = ReadObjectMethod(frame, "GetLeft")
+        local right = ReadObjectMethod(frame, "GetRight")
+        if scale and type(left) == "number" and type(right) == "number" and right > left then
+            if left * scale > minLeft then minLeft = left * scale end
+            if type(maxRight) ~= "number" or right * scale < maxRight then maxRight = right * scale end
+        end
+        index = index + 1
+    end
+    if type(maxRight) ~= "number" then
+        return 0
+    end
+    local margin = Client.NpcFilterGrid.MARGIN * menuScale
+    local menuLeft = anchorLeft * anchorScale
+    local shift = 0
+    if menuLeft + width * menuScale > maxRight - margin then
+        shift = maxRight - margin - (menuLeft + width * menuScale)
+    end
+    if menuLeft + shift < minLeft + margin then
+        shift = minLeft + margin - menuLeft
+    end
+    return shift / menuScale
+end
+
+function Client.NpcFilterGrid.Hide()
+    local rows = Client.NpcFilterGrid.rows
+    local index = 1
+    while rows[index] do
+        Client.HideObject(rows[index])
+        index = index + 1
+    end
+end
+
+-- `placement` "below" drops the menu under the anchor, left edges aligned,
+-- and raises it over the world map (the map header's Filters button);
+-- otherwise it opens beside the anchor at HUD strata (the tracker spyglass).
+function Client.ShowNpcFilterMenu(anchorFrame, entries, onToggle, placement)
     local menu = ResolveNpcFilterMenu()
     if not menu or not anchorFrame or type(entries) ~= "table" then
         return false
@@ -21931,6 +22656,37 @@ function Client.ShowNpcFilterMenu(anchorFrame, entries, onToggle)
         return false
     end
     menu.unrealQuestOnToggle = onToggle
+    menu.unrealQuestAnchor = anchorFrame
+    local below = placement == "below"
+    local catcher = ResolveNpcFilterMenuCatcher()
+    Client.SetNpcFilterMenuStrata(menu, catcher,
+        below and Client.NPC_FILTER_STRATA_MAP or Client.NPC_FILTER_STRATA_HUD)
+
+    if below then
+        local index = 1
+        while npcFilterRows[index] do
+            Client.HideObject(npcFilterRows[index])
+            index = index + 1
+        end
+        index = 1
+        while npcFilterSeparators[index] do
+            Client.HideObject(npcFilterSeparators[index])
+            index = index + 1
+        end
+        local width, height = Client.NpcFilterGrid.Layout(menu, entries, total)
+        menu.unrealQuestContentWidth = width
+        pcall(menu.SetWidth, menu, width)
+        pcall(menu.SetHeight, menu, height)
+        pcall(menu.ClearAllPoints, menu)
+        pcall(menu.SetPoint, menu, "TOPLEFT", anchorFrame, "BOTTOMLEFT",
+            Client.NpcFilterGrid.FitOffset(menu, anchorFrame, width), -3)
+        pcall(menu.Show, menu)
+        if catcher then
+            pcall(catcher.Show, catcher)
+        end
+        return true
+    end
+    Client.NpcFilterGrid.Hide()
 
     local index = 1
     while index <= total do
@@ -21998,7 +22754,6 @@ function Client.ShowNpcFilterMenu(anchorFrame, entries, onToggle)
         pcall(menu.SetPoint, menu, "TOPRIGHT", anchorFrame, "TOPLEFT", -5, 0)
     end
     pcall(menu.Show, menu)
-    local catcher = ResolveNpcFilterMenuCatcher()
     if catcher then
         pcall(catcher.Show, catcher)
     end
@@ -22022,18 +22777,84 @@ function Client.HideNpcFilterMenu()
         Client.HideObject(npcFilterSeparators[index])
         index = index + 1
     end
+    Client.NpcFilterGrid.Hide()
     if npcFilterMenuCatcher then
         Client.HideObject(npcFilterMenuCatcher)
     end
     return Client.HideObject(npcFilterMenu)
 end
 
-function Client.IsNpcFilterMenuShown()
+-- `anchorFrame`, when given, asks whether the menu is open FROM that anchor.
+function Client.IsNpcFilterMenuShown(anchorFrame)
     if not npcFilterMenu or type(npcFilterMenu.IsShown) ~= "function" then
+        return false
+    end
+    if anchorFrame and npcFilterMenu.unrealQuestAnchor ~= anchorFrame then
         return false
     end
     local ok, shown = pcall(npcFilterMenu.IsShown, npcFilterMenu)
     return ok and shown and true or false
+end
+
+-- World map header button ---------------------------------------------------
+--
+-- A UIPanelButtonTemplate button (the template is verified on this client:
+-- knowledge.json items.addon_item_use_questitem_v2) on WorldMapFrame, right of
+-- WorldMapZoomOutButton (behavior.json /mapblackout: 110x22, FULLSCREEN, a
+-- desktop scan with the map visible), so it reads as one more header control.
+-- Nil when either frame or the template is missing.
+-- Fields on Client, not file-scope locals: this file is at its local budget.
+Client.WORLD_MAP_HEADER_GAP = 8
+Client.WORLD_MAP_HEADER_TEXT_PAD = 28
+
+function Client.CreateWorldMapHeaderButton(name, text)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("WorldMapFrame")
+    local zoomOut = ResolveObject("WorldMapZoomOutButton")
+    if not create or not parent or not zoomOut or type(name) ~= "string" then
+        return nil
+    end
+    local ok, button = pcall(create, "Button", name, parent, "UIPanelButtonTemplate")
+    if not ok or not button then
+        return nil
+    end
+    local width = ReadObjectMethod(zoomOut, "GetWidth")
+    local height = ReadObjectMethod(zoomOut, "GetHeight")
+    if type(height) ~= "number" or height <= 0 then height = 22 end
+    if type(width) ~= "number" or width <= 0 then width = 110 end
+    if type(button.SetText) == "function" then
+        pcall(button.SetText, button, text or "")
+    end
+    local textWidth = ReadObjectMethod(button, "GetTextWidth")
+    if type(textWidth) == "number" and textWidth + Client.WORLD_MAP_HEADER_TEXT_PAD > width then
+        width = textWidth + Client.WORLD_MAP_HEADER_TEXT_PAD
+    end
+    Client.SetObjectSize(button, width, height)
+    if type(button.SetPoint) == "function" then
+        pcall(button.SetPoint, button, "LEFT", zoomOut, "RIGHT", Client.WORLD_MAP_HEADER_GAP, 0)
+    end
+    if type(button.RegisterForClicks) == "function" then
+        pcall(button.RegisterForClicks, button, "LeftButtonUp")
+    end
+    return button
+end
+
+-- Shows the header button while the map is open and Zoom Out is drawn (unrealMap
+-- hides the native header on dungeon maps); hides it otherwise. Returns whether
+-- it is shown.
+function Client.SyncWorldMapHeaderButton(button)
+    if not button then
+        return false
+    end
+    local zoomOut = ResolveObject("WorldMapZoomOutButton")
+    local shown = Client.IsWorldMapOpen()
+        and ReadObjectMethod(zoomOut, "IsVisible") and true or false
+    if shown then
+        Client.ShowObject(button)
+    else
+        Client.HideObject(button)
+    end
+    return shown
 end
 
 -- Proximity alert panel -----------------------------------------------------
@@ -23508,7 +24329,9 @@ end
 -- cannot go: the dialogue, its tooltips and the game menu live under it.
 --
 -- Two lists. `native` is the stock HUD, always tried. `unrealUI` is only tried
--- when unrealUI is loaded (Client.IsUnrealUILoaded). Either way a frame is only
+-- when unrealUI is loaded (Client.IsUnrealUILoaded) or on the mobile client,
+-- where it draws the same unit frames although it does not count as loaded
+-- there (user screenshot 2026-12-05: they stayed up). Either way a frame is only
 -- hidden when it is shown with an alpha above 0: unrealUI suppresses parts of
 -- the stock target family by alpha 0 alone and forbids Hide() on them (its
 -- core/compat.lua, the Tab-spam collapse), and an alpha-0 frame is invisible
@@ -23562,10 +24385,10 @@ Client.QUEST_DIALOGUE_HIDDEN_FRAMES = (function()
     return { native = native, unrealUI = unrealUI, units = units }
 end)()
 
--- unrealUI's namespace table is there (the same global Core/Settings.lua
--- reads to find its host).
+-- unrealUI runs its desktop UI (Client.ResolveUnrealUIHost: false on the
+-- mobile client, where it only hosts the settings window).
 function Client.IsUnrealUILoaded()
-    return type(ResolveObject("UnrealUI")) == "table"
+    return type(Client.ResolveUnrealUIHost()) == "table"
 end
 
 -- unrealUI's Move UI (its core/mover.lua edit mode) --------------------------
@@ -23581,7 +24404,7 @@ do
     -- addon (alphabetical), and a mover registered before its profile is
     -- loaded would be placed on its default instead of the saved position.
     local function MoverHost()
-        local host = ResolveObject("UnrealUI")
+        local host = Client.ResolveUnrealUIHost()
         if type(host) ~= "table" or type(host.RegisterMover) ~= "function"
             or type(host.GetPosition) ~= "function" or type(host.db) ~= "table" then
             return nil
@@ -23802,7 +24625,9 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
         local lists = Client.QUEST_DIALOGUE_HIDDEN_FRAMES
         if hidden then
             HideList(lists.native)
-            if Client.IsUnrealUILoaded() then HideList(lists.unrealUI) end
+            if Client.IsUnrealUILoaded() or Client.IsMobile() then
+                HideList(lists.unrealUI)
+            end
             HideWorldTooltip()
             return
         end
@@ -23930,15 +24755,36 @@ function Client.GetQuestDialogueThemeScale(theme)
     return Client.QUEST_DIALOGUE_THEME_SCALE[theme or ""] or 1
 end
 
+-- The mobile client draws the whole dialogue, text included, this much larger
+-- (user request), capped at MOBILE_MAX_SCALE of the unscaled card so the
+-- themes already drawn large stay on screen.
+Client.QUEST_DIALOGUE_MOBILE_SCALE = 1.863
+Client.QUEST_DIALOGUE_MOBILE_MAX_SCALE = 2.2356
+-- The language flags keep their own size, so they grow apart from the card.
+Client.QUEST_DIALOGUE_MOBILE_FLAG_SCALE = 1.56
+
+function Client.GetQuestDialogueFlagScale()
+    return Client.IsMobile() and Client.QUEST_DIALOGUE_MOBILE_FLAG_SCALE or 1
+end
+
+function Client.GetQuestDialogueMobileScale(theme)
+    if not Client.IsMobile() then return 1 end
+    local scale = Client.GetQuestDialogueThemeScale(theme)
+    local grown = math.min(scale * Client.QUEST_DIALOGUE_MOBILE_SCALE,
+        Client.QUEST_DIALOGUE_MOBILE_MAX_SCALE)
+    return math.max(grown / scale, 1)
+end
+
 -- Sets the frame and font units for `theme` (the font unit stays at its base
 -- unless the theme has a font scale) and records it as the theme the card is
 -- built for (its portrait hole); called before Client.CreateQuestDialogueFrame.
 function Client.ApplyQuestDialogueThemeScale(theme)
     local scale = Client.GetQuestDialogueThemeScale(theme)
+    local mobile = Client.GetQuestDialogueMobileScale(theme)
     Client.QUEST_DIALOGUE_BUILD_THEME = theme
-    Client.QUEST_DIALOGUE_UNIT = Client.QUEST_DIALOGUE_BASE_UNIT * scale
+    Client.QUEST_DIALOGUE_UNIT = Client.QUEST_DIALOGUE_BASE_UNIT * scale * mobile
     Client.QUEST_DIALOGUE_FONT_UNIT = Client.QUEST_DIALOGUE_BASE_FONT_UNIT
-        * (Client.QUEST_DIALOGUE_THEME_FONT_SCALE[theme or ""] or 1)
+        * (Client.QUEST_DIALOGUE_THEME_FONT_SCALE[theme or ""] or 1) * mobile
     return scale
 end
 
@@ -24039,6 +24885,95 @@ end
 -- label keeps its template's font. Returns true when the Font was attached.
 Client.QUEST_DIALOGUE_FONT = { count = 0, fallbackPath = "Fonts\\FRIZQT__.TTF", fallbackSize = 12 }
 
+-- How much larger the mobile client's stock fonts read than the desktop sizes
+-- every dialogue box is laid out for (GameFontNormalSmall, 10 on desktop).
+-- Inferred from a mobile screenshot of the Parchment card (user report
+-- 2026-12-05): the labels sized from a template drew about 1.6x too large and
+-- overlapped, the ones given a design size did not. Not probed; 1 on desktop
+-- and whenever the template cannot be read or is not larger.
+function Client.GetQuestDialogueTemplateInflation()
+    if not Client.IsMobile() then return 1 end
+    local template = ResolveObject("GameFontNormalSmall")
+    if not template or type(template.GetFont) ~= "function" then return 1 end
+    local ok, _, size = pcall(template.GetFont, template)
+    if ok and type(size) == "number" and size > 10 then return size / 10 end
+    return 1
+end
+
+-- No dialogue label draws smaller than this on the mobile client, in pixels:
+-- the body text's size there (user report 2026-12-05: the kicker, the
+-- objectives heading and the rewards lines were too small to read).
+Client.QUEST_DIALOGUE_MOBILE_MIN_FONT = 18
+
+function Client.GetQuestDialogueMinFont()
+    return Client.IsMobile() and Client.QUEST_DIALOGUE_MOBILE_MIN_FONT or 6
+end
+
+-- No dialogue text has a drop shadow on the mobile client (user request);
+-- desktop is left as it was. Both the offset and the
+-- colour are cleared, on a label or a Font object: a zero offset alone is not
+-- proven to remove a template's shadow (chat.shadow_private_font_matrix_v2),
+-- and FontString:SetFont comes after the creation-time strip.
+function Client.ClearQuestDialogueShadow(object)
+    if not object or not Client.IsMobile() then return end
+    if type(object.SetShadowOffset) == "function" then
+        pcall(object.SetShadowOffset, object, 0, 0)
+    end
+    if type(object.SetShadowColor) == "function"
+        and not pcall(object.SetShadowColor, object, 0, 0, 0, 0) then
+        pcall(object.SetShadowColor, object, 0, 0, 0)
+    end
+end
+
+-- The prose labels (body, its reveal letters, objective text) keep their
+-- template's Font, which Client.ScaleQuestDialogueFont never reaches, so on
+-- the mobile client they are sized on their own face here: FontString:SetFont,
+-- the route of Client.SizeQuestDialogueObjectiveFace. Nothing on desktop.
+function Client.SizeQuestDialogueMobileProse(label)
+    if not Client.IsMobile() or not label or type(label.SetFont) ~= "function" then
+        return false
+    end
+    local path = Client.QUEST_DIALOGUE_FONT.fallbackPath
+    local faces = { ResolveObject("GameFontNormalSmall"), label }
+    local index = 1
+    while index <= 2 do
+        local face = faces[index]
+        if face and type(face.GetFont) == "function" then
+            local ok, readPath = pcall(face.GetFont, face)
+            if ok and type(readPath) == "string"
+                and string.find(string.lower(readPath), "^fonts[\\/]") then
+                path = readPath
+            end
+        end
+        index = index + 1
+    end
+    local height = Client.QUEST_DIALOGUE_MOBILE_MIN_FONT
+    local ok, accepted = pcall(label.SetFont, label, path, height)
+    if not ok or accepted == false then return false end
+    Client.ClearQuestDialogueShadow(label)
+    label.unrealQuestObjectiveFace = { path = path, height = height }
+    return true
+end
+
+-- A prose FontString. On the mobile client it is created WITHOUT a template:
+-- a template's drop shadow stayed on these labels through SetShadowOffset and
+-- SetShadowColor (user report 2026-12-05), and a named Font, the proven way to
+-- drop it, centres wrapped lines. Templateless plus FontString:SetFont is not
+-- yet confirmed in game; if SetFont is refused the template is used.
+function Client.CreateQuestDialogueProse(parent, name)
+    if not parent or type(parent.CreateFontString) ~= "function" then return nil end
+    if Client.IsMobile() then
+        local ok, label = pcall(parent.CreateFontString, parent, name, "OVERLAY")
+        if ok and label and Client.SizeQuestDialogueMobileProse(label) then
+            return label
+        end
+    end
+    local ok, label = pcall(parent.CreateFontString, parent, name,
+        "OVERLAY", "GameFontNormalSmall")
+    if ok then return label end
+    return nil
+end
+
 function Client.ScaleQuestDialogueFont(label, size)
     local createFont = Resolve("CreateFont")
     if not label or not createFont or type(label.SetFontObject) ~= "function" then
@@ -24052,7 +24987,9 @@ function Client.ScaleQuestDialogueFont(label, size)
             and string.find(string.lower(readPath), "^fonts[\\/]") then
             path = readPath
         end
-        if ok and type(readSize) == "number" and readSize > 0 then current = readSize end
+        if ok and type(readSize) == "number" and readSize > 0 then
+            current = readSize / Client.GetQuestDialogueTemplateInflation()
+        end
     end
     -- Preserve the stock/template size before attaching our scaled Font. A
     -- theme can then supply an override and later return to the template size
@@ -24065,9 +25002,12 @@ function Client.ScaleQuestDialogueFont(label, size)
     -- Kept for Client.RescaleQuestDialogueFonts when the font unit changes.
     label.unrealQuestFontDesignSize = designSize
     local height = math.floor(designSize * Client.QUEST_DIALOGUE_FONT_UNIT + 0.5)
-    if height < 6 then height = 6 end
+    local minimum = Client.GetQuestDialogueMinFont()
+    if height < minimum then height = minimum end
     if label.unrealQuestFont and type(label.unrealQuestFont.SetFont) == "function"
         and pcall(label.unrealQuestFont.SetFont, label.unrealQuestFont, path, height) then
+        Client.ClearQuestDialogueShadow(label.unrealQuestFont)
+        Client.ClearQuestDialogueShadow(label)
         return true
     end
     -- One Font per label, so a colour set through one cannot reach another.
@@ -24077,7 +25017,9 @@ function Client.ScaleQuestDialogueFont(label, size)
         or not pcall(font.SetFont, font, path, height) then
         return false
     end
+    Client.ClearQuestDialogueShadow(font)
     if not pcall(label.SetFontObject, label, font) then return false end
+    Client.ClearQuestDialogueShadow(label)
     label.unrealQuestFont = font
     fonts.labels = fonts.labels or {}
     table.insert(fonts.labels, label)
@@ -24208,6 +25150,7 @@ end
 function Client.SizeQuestDialogueObjectiveFace(label, size)
     if not label or type(label.SetFont) ~= "function" then return false end
     if type(size) ~= "number" then
+        if Client.SizeQuestDialogueMobileProse(label) then return true end
         if not label.unrealQuestObjectiveFace then return false end
         label.unrealQuestObjectiveFace = nil
         local template = Resolve("GameFontNormalSmall")
@@ -24228,8 +25171,12 @@ function Client.SizeQuestDialogueObjectiveFace(label, size)
         end
     end
     local height = math.floor(size * Client.QUEST_DIALOGUE_FONT_UNIT + 0.5)
+    if Client.IsMobile() then
+        height = math.max(height, Client.QUEST_DIALOGUE_MOBILE_MIN_FONT)
+    end
     local ok, accepted = pcall(label.SetFont, label, path, height)
     if not ok or accepted == false then return false end
+    Client.ClearQuestDialogueShadow(label)
     label.unrealQuestObjectiveFace = { path = path, height = height }
     return true
 end
@@ -25920,8 +26867,8 @@ function Client.QuestDialogueHasRewardLine(frame, card)
 end
 
 -- The framed flags are 14 pixels tall at any unit (CINEMATIC_FLAG_HEIGHT in
--- Quest/QuestLanguageFlags.lua), so a layout's flagCentre lifts the row by
--- half that rather than by design units.
+-- Quest/QuestLanguageFlags.lua; times Client.GetQuestDialogueFlagScale), so a
+-- layout's flagCentre lifts the row by half that rather than by design units.
 Client.QUEST_DIALOGUE_FLAG_HALF_HEIGHT = 7
 
 function Client.GetQuestDialogueFlagInset(frame)
@@ -25929,7 +26876,8 @@ function Client.GetQuestDialogueFlagInset(frame)
     local unit = Client.QUEST_DIALOGUE_UNIT
     if layout.flagRight and layout.flagCentre then
         return -layout.flagRight * unit,
-            Client.QUEST_DIALOGUE_FLAG_HALF_HEIGHT - layout.flagCentre * unit
+            Client.QUEST_DIALOGUE_FLAG_HALF_HEIGHT * Client.GetQuestDialogueFlagScale()
+                - layout.flagCentre * unit
     end
     local flag = layout.flag
     return flag[1] * unit, flag[2] * unit
@@ -27514,8 +28462,14 @@ function Client.CreateQuestDialogueFrame()
         if type(frame.CreateFontString) ~= "function" then
             return nil
         end
-        local made, label = pcall(frame.CreateFontString, frame, name,
-            "OVERLAY", template)
+        local made, label
+        if keepTemplateFont then
+            label = Client.CreateQuestDialogueProse(frame, name)
+            made = label ~= nil
+        else
+            made, label = pcall(frame.CreateFontString, frame, name,
+                "OVERLAY", template)
+        end
         if not made or not label then
             return nil
         end
@@ -27619,6 +28573,7 @@ function Client.CreateQuestDialogueFrame()
         cineLayout.objectiveHeadingSize)
     frame.unrealQuestCineObjective = CineLabel("UnrealQuestDialogueCineObjective",
         "GameFontNormalSmall", cineLayout.objective, cineInk.objective, nil, true)
+    Client.SizeQuestDialogueMobileProse(frame.unrealQuestCineObjective)
     if frame.unrealQuestCineObjective
         and type(frame.unrealQuestCineObjective.SetWordWrap) == "function" then
         pcall(frame.unrealQuestCineObjective.SetWordWrap, frame.unrealQuestCineObjective, true)
@@ -27686,6 +28641,7 @@ function Client.CreateQuestDialogueFrame()
         "GameFontNormal", classicLayout.objectiveHeading, classicInk.objectiveHeading)
     frame.unrealQuestObjective = CineLabel("UnrealQuestDialogueObjective",
         "GameFontNormalSmall", classicLayout.objective, classicInk.objective, nil, true)
+    Client.SizeQuestDialogueMobileProse(frame.unrealQuestObjective)
     if frame.unrealQuestObjective
         and type(frame.unrealQuestObjective.SetWordWrap) == "function" then
         pcall(frame.unrealQuestObjective.SetWordWrap, frame.unrealQuestObjective, true)
@@ -27705,9 +28661,9 @@ function Client.CreateQuestDialogueFrame()
                 pcall(bodyScroll.SetScrollChild, bodyScroll, child)
             end
             if type(child.CreateFontString) == "function" then
-                local textOk, body = pcall(child.CreateFontString, child,
-                    "UnrealQuestDialogueBody", "OVERLAY", "GameFontNormalSmall")
-                if textOk and body then
+                local body = Client.CreateQuestDialogueProse(child,
+                    "UnrealQuestDialogueBody")
+                if body then
                     Client.WidthQuestDialogue(body, 460)
                     Client.AnchorQuestDialogue(body, "TOPLEFT", child, "TOPLEFT", 0, 0)
                     Client.JustifyQuestDialogueText(body, "LEFT", "TOP")
@@ -27716,6 +28672,7 @@ function Client.CreateQuestDialogueFrame()
                         pcall(body.SetTextColor, body, 0.17, 0.11, 0.05)
                     end
                     StripShadow(body)
+                    Client.SizeQuestDialogueMobileProse(body)
                     frame.unrealQuestBody = body
                 end
             end
@@ -28727,7 +29684,7 @@ function Client.HideQuestLogItemTooltip()
 end
 
 function Client.ShowUnrealUIRewardCompare(kind, index, logIndex)
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host or type(host.ShowItemCompare) ~= "function"
         or (kind ~= "choice" and kind ~= "reward") or type(index) ~= "number" then
         return false
@@ -28751,7 +29708,7 @@ function Client.ShowUnrealUIRewardCompare(kind, index, logIndex)
 end
 
 function Client.HideUnrealUIRewardCompare()
-    local host = ResolveObject("UnrealUI")
+    local host = Client.ResolveUnrealUIHost()
     if not host then return end
     if type(host.ClearTooltipItemName) == "function" then pcall(host.ClearTooltipItemName) end
     if type(host.HideItemPrice) == "function" then pcall(host.HideItemPrice) end
@@ -30380,7 +31337,10 @@ function Client.RenderQuestDialogueTurnIn(frame, turnIn)
             listIndex = listIndex + 1
         end
     end
-    local rowGrow = fontGrow / Client.QUEST_DIALOGUE_UNIT
+    -- Rows also open up by what the mobile minimum adds to a small label.
+    local floorGrow = Client.IsMobile() and math.max(0,
+        Client.GetQuestDialogueMinFont() - 10 * Client.QUEST_DIALOGUE_FONT_UNIT) or 0
+    local rowGrow = (fontGrow + floorGrow) / Client.QUEST_DIALOGUE_UNIT
     local labelPitch = layout.LABEL + rowGrow
     local linePitch = layout.LINE + rowGrow
     local function Heights(list, height)
@@ -30892,6 +31852,18 @@ function Client.LayoutQuestDialogue(frame)
         lift = below - (height / 2 - 20) - base
         if lift < 0 then lift = 0 end
     end
+    -- The mobile client centres the card together with what hangs under it,
+    -- in every theme (user request), so `screenFromTop` does not apply: up by
+    -- half the panel, never so far that the card's top leaves the screen.
+    if Client.IsMobile() then
+        local hanging = 0
+        if elements then
+            hanging = (card.ELEMENTS_GAP + frame.unrealQuestElementsHeight
+                + card.ELEMENTS_PAD) * Client.QUEST_DIALOGUE_UNIT
+        end
+        local highest = math.max(0, height / 2 - (Client.GetObjectHeight(frame) or 0) / 2)
+        base, lift = math.min(hanging / 2, highest), 0
+    end
     if parent and elements and frame.unrealQuestOptionsScroll then
         frame.unrealQuestRestY = base + lift
         Client.AnchorQuestDialogueCard(frame)
@@ -31208,14 +32180,14 @@ function Client.AcquireQuestDialogueLetter(frame)
         index = index + 1
     end
     if type(parent.CreateFontString) ~= "function" then return nil end
-    local ok, letter = pcall(parent.CreateFontString, parent, nil,
-        "OVERLAY", "GameFontNormalSmall")
-    if not ok or not letter then return nil end
+    local letter = Client.CreateQuestDialogueProse(parent)
+    if not letter then return nil end
     Client.JustifyQuestDialogueText(letter, "LEFT", "TOP")
     if type(letter.SetWordWrap) == "function" then
         pcall(letter.SetWordWrap, letter, false)
     end
     StripShadow(letter)
+    Client.SizeQuestDialogueMobileProse(letter)
     table.insert(pool, letter)
     return letter
 end
@@ -31286,12 +32258,11 @@ function Client.PrepareQuestDialogueLetters(frame, text, characters)
 
     local measure = frame.unrealQuestBodyMeasure
     if not measure and type(parent.CreateFontString) == "function" then
-        local made
-        made, measure = pcall(parent.CreateFontString, parent, nil,
-            "OVERLAY", "GameFontNormalSmall")
-        if made and measure then
+        measure = Client.CreateQuestDialogueProse(parent)
+        if measure then
             Client.JustifyQuestDialogueText(measure, "LEFT", "TOP")
             StripShadow(measure)
+            Client.SizeQuestDialogueMobileProse(measure)
             Client.HideObject(measure)
             frame.unrealQuestBodyMeasure = measure
         end
@@ -31824,8 +32795,13 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
     Client.FitQuestDialogueLabel(frame.unrealQuestCineTitle,
         (frame.unrealQuestTheme ~= "parchment" and frame.unrealQuestTitleBox) or cine.title)
     Client.FitQuestDialogueLabel(frame.unrealQuestCineRole, cine.role)
-    Client.FitQuestDialogueLabel(frame.unrealQuestCineKicker,
-        Client.GetQuestDialogueLayout(frame).kicker)
+    -- Twice the box on mobile, where a longer kicker draws larger and would
+    -- be cut; the label still hugs its text.
+    local kickerBox = Client.GetQuestDialogueLayout(frame).kicker
+    if kickerBox and Client.IsMobile() then
+        kickerBox = { kickerBox[1], kickerBox[2], kickerBox[3] * 2, kickerBox[4] }
+    end
+    Client.FitQuestDialogueLabel(frame.unrealQuestCineKicker, kickerBox)
     Client.SetQuestDialogueBody(frame, view.body, view.bodyRevealing,
         view.revealCharacters, view.revealCount)
     -- At the card's own body width (the conversation card may be narrower).
@@ -32179,7 +33155,7 @@ end
 -- U.NameplatesEnabled. Its setting takes effect at its next reload, so this
 -- can briefly disagree after a toggle; the module's grace period covers that.
 function Client.IsUnrealUINameplatesActive()
-    local addon = ResolveObject("UnrealUI")
+    local addon = Client.ResolveUnrealUIHost()
     if type(addon) ~= "table" or type(addon.NameplatesEnabled) ~= "function" then
         return false
     end

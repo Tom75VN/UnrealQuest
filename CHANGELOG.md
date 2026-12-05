@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.2
+
+### Added
+
+- World map: "Hide markers while dragging the map" option (off) for a smoother drag; markers return as it slows.
+- /uq perf: shows the frame rate and pauses features to find what slows the game.
+
+#### Desktop
+
+- World map: a Filters dropdown beside Zoom Out picks what the map shows, quest markers included.
+
+### Changed
+
+- Performance: faster, steadier frame rate with the world map open (no more hitch every second, nor at the end of each map drag); minimap pins and map markers do less background work.
+- World map: the player arrow always draws over the quest markers.
+- World map: quest number icons are slightly larger.
+
+#### Mobile
+
+- World map: quest objective dots grow when you zoom in, so they stay readable, and are slightly smaller.
+- Quest tracker: hides while the chat is open.
+- Navigation arrow: 35% larger, easier to read and no longer over the XP bar.
+- Quest log: cleaner gold window borders, now visible on every side.
+- Quest dialogue: immersive dialogue optimized for mobile.
+
+### Fixed
+
+- Quest log: the default window flashed before ours; it now opens ready at once.
+
+#### Mobile
+
+- Minimap: quest areas and markers now fill the square map, corners included.
+
 ## 0.7.1
 
 ### Fixed

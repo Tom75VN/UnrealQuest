@@ -721,6 +721,7 @@ UQ.RegisterLocale("ruRU", {
     ["SETTINGS_MAP_CLUSTER"] = "Описывать перекрывающиеся маркеры вместе",
     ["SETTINGS_MAP_CLUSTER_NOTE"] = "Маркеры с соприкасающимися значками нельзя навести по отдельности; это перечисляет их все.",
     ["SETTINGS_MAP_DOT_SIZE"] = "Размер точек на карте мира",
+    ["SETTINGS_MAP_HIDE_ON_MOVE"] = "Скрывать маркеры при перемещении карты",
     ["SETTINGS_MAP_OBJECTIVE_STYLE"] = "Показывать цели заданий как:",
     ["SETTINGS_MAP_SHOW_ALL_AREAS"] = "Показывать все области",
     ["SETTINGS_MAP_STYLE_AREAS"] = "Области",

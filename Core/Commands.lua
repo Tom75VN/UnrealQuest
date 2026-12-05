@@ -1928,6 +1928,136 @@ local function ShowGearAdvisor()
     end
 end
 
+-- Frame-rate bisection (Core/Driver.lua, "/uq perf"). A measurement dump, so
+-- untranslated like the other diagnostic rows:
+--   /uq perf              frame rate since the last /uq perf, then a new window
+--   /uq perf off <prefix> pause jobs by name prefix (map. nav. world. ... all)
+--   /uq perf on [prefix]  resume them (no prefix: everything)
+--   /uq perf jobs         list job names and intervals
+--   /uq perf idle|detach|movehide|hold on/off   session A/B switches (map)
+--   /uq perf strip        every map frame hidden and un-anchored (/reload)
+-- The report adds "of which moving": map-open frames while markers are hidden
+-- for a moving map, i.e. the drag's own frame rate.
+local function ShowPerf(target)
+    local driver = UQ:GetModule("Driver")
+    if not driver or not driver.TakeCensus then
+        Line(UQ.L("CMD_MODULE_MISSING_REQUIRED"))
+        return
+    end
+    local verb, prefix = "", ""
+    local foundVerb, foundPrefix
+    for foundVerb, foundPrefix in string.gfind(target or "", "(%S+)%s*(%S*)") do
+        verb, prefix = string.lower(foundVerb), foundPrefix
+    end
+    if verb == "off" or verb == "on" then
+        if prefix == "" then
+            if verb == "off" then
+                Line("perf: /uq perf off <prefix|all>")
+                return
+            end
+            prefix = "all"
+        end
+        local matched = driver:SetPaused(prefix, verb == "off")
+        Line("perf: " .. verb .. " " .. prefix .. " (" .. tostring(matched) .. " jobs)"
+            .. " -- wait 20s, then /uq perf twice")
+        return
+    end
+    if verb == "idle" then
+        -- Rollback for a still map re-placing nothing once settled
+        -- (WorldMapPins:RollReapply): "on" brings the old sweep back for the
+        -- session; a reload turns it off again.
+        local pins = UQ:GetModule("WorldMapPins")
+        if pins and (prefix == "off" or prefix == "on") then
+            pins.idleForcing = prefix == "on" or nil
+        end
+        Line("perf: still-map re-placing "
+            .. ((pins and pins.idleForcing) and "on" or "off")
+            .. " -- /uq perf idle on/off")
+        return
+    end
+    if verb == "strip" then
+        -- Measurement only: every map job paused and every world-map frame of
+        -- this addon hidden and un-anchored. /reload to get them back.
+        local matched = driver:SetPaused("map.", true)
+        local frames, regions, children = Client.StripWorldMapMarkerFrames()
+        Line("perf: strip -- " .. tostring(matched) .. " map jobs paused, "
+            .. tostring(frames) .. " frames un-anchored (" .. tostring(regions)
+            .. " regions), canvas children " .. tostring(children)
+            .. " -- /reload to restore")
+        return
+    end
+    if verb == "hold" then
+        -- A/B switch (session only): map jobs held while markers are hidden
+        -- for a moving map (Driver:SetMoveHold).
+        if prefix == "off" or prefix == "on" then
+            driver.moveHoldEnabled = prefix == "on"
+            if prefix == "off" then driver:SetMoveHold(false) end
+        end
+        Line("perf: hold " .. ((driver.moveHoldEnabled ~= false) and "on" or "off")
+            .. " -- /uq perf hold on/off")
+        return
+    end
+    if verb == "detach" or verb == "movehide" then
+        -- A/B switches for the drag cost (session only): off-view markers
+        -- detached from the canvas, and markers hidden while the map moves
+        -- (Client.GetWorldMapZoom).
+        local field = verb == "detach" and "worldMapDetachOffView"
+            or "worldMapMoveHide"
+        if prefix == "off" or prefix == "on" then
+            Client[field] = prefix == "on"
+        end
+        Line("perf: " .. verb .. " " .. (Client[field] and "on" or "off")
+            .. " -- /uq perf " .. verb .. " on/off")
+        return
+    end
+    if verb == "jobs" then
+        local report = driver:GetJobReport()
+        local index = 1
+        local total = table.getn(report)
+        local line = nil
+        while index <= total do
+            local job = report[index]
+            if job.active then
+                local entry = job.name .. "=" .. tostring(job.interval)
+                    .. (job.paused and "(off)" or "")
+                line = line and (line .. " " .. entry) or entry
+                if string.len(line) > 200 then
+                    Line(line)
+                    line = nil
+                end
+            end
+            index = index + 1
+        end
+        if line then
+            Line(line)
+        end
+        return
+    end
+    local taken = driver:TakeCensus()
+    local function Window(label, frames, sum, worst, slow)
+        if frames <= 0 or sum <= 0 then
+            return
+        end
+        Line(string.format("perf %s: %.1f fps over %.0fs, worst %.0fms, %d over 100ms",
+            label, frames / sum, sum, worst * 1000, slow))
+    end
+    Window("map closed", taken.shutFrames, taken.shutSum, taken.shutWorst, taken.shutSlow)
+    Window("map open", taken.openFrames, taken.openSum, taken.openWorst, taken.openSlow)
+    Window("of which moving", taken.movingFrames or 0, taken.movingSum or 0,
+        taken.movingWorst or 0, taken.movingSlow or 0)
+    local paused = nil
+    local name
+    for name in pairs(driver.pausedPrefixes or {}) do
+        paused = paused and (paused .. " " .. name) or name
+    end
+    local pins = UQ:GetModule("WorldMapPins")
+    Line("perf: paused=" .. tostring(paused or "none")
+        .. " idle=" .. ((pins and pins.idleForcing) and "on" or "off")
+        .. " detach=" .. (Client.worldMapDetachOffView and "on" or "off")
+        .. " movehide=" .. (Client.worldMapMoveHide and "on" or "off")
+        .. " -- new window started")
+end
+
 local function ShowQuestLogDump()
     local logFrame = Client.GetNamedObject("QuestLogFrame")
     if not logFrame or not Client.IsObjectShown(logFrame) then
@@ -2055,6 +2185,8 @@ local function Handler(message)
         ShowQuestLogDump()
     elseif command == "gear" then
         ShowGearAdvisor()
+    elseif command == "perf" then
+        ShowPerf(UQ.Trim(target) or "")
     elseif command == "debug" then
         UQ.debug = not UQ.debug
         if UQ.debug then

@@ -675,6 +675,7 @@ UQ.RegisterLocale("frFR", {
     ["SETTINGS_MAP_CLUSTER"] = "Decrire ensemble les marqueurs superposes",
     ["SETTINGS_MAP_CLUSTER_NOTE"] = "Les marqueurs dont les icones se touchent ne peuvent pas etre survoles separement ; ceci les liste tous.",
     ["SETTINGS_MAP_DOT_SIZE"] = "Taille des points sur la carte",
+    ["SETTINGS_MAP_HIDE_ON_MOVE"] = "Masquer les marqueurs en deplacant la carte",
     ["SETTINGS_MAP_OBJECTIVE_STYLE"] = "Afficher les objectifs de quete en :",
     ["SETTINGS_MAP_SHOW_ALL_AREAS"] = "Afficher toutes les zones",
     ["SETTINGS_MAP_STYLE_AREAS"] = "Zones",

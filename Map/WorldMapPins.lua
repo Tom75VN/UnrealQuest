@@ -627,14 +627,15 @@ end
 -- WorldMapButton both report shown while it is closed), so the forcing has to
 -- keep happening blind.
 --
--- What it does not have to do is happen at full rate forever. After anything
--- that could have changed what is on the canvas the sweep runs on every tick
--- for SETTLE_SECONDS -- covering exactly the slow first draw above -- and then
--- drops to IDLE_REAPPLY_INTERVAL, which is still shorter than that measured
--- settle time. With a thousand objective dots on screen this is the difference
--- between re-anchoring the whole layer four times a second forever and doing
--- it once a second, and it is what the "map is laggy with many dots" report
--- was about.
+-- Superseded 2026-12-02: the forcing only runs while the map settles. After
+-- anything that could have changed what is on the canvas (open, rebuild),
+-- one whole sweep takes IDLE_REAPPLY_INTERVAL for SETTLE_SECONDS, spread
+-- over every frame (WorldMapPins:RollReapply); then a still map
+-- re-places nothing. Tested on the mobile client (MuMu): with no forcing past
+-- the settle window, markers stayed exact through still waits, zoom, pan,
+-- reopen and zone changes; the owner chose to apply it to desktop as well.
+-- `/uq perf idle on` restores the old 1 s / 10 s sweep for the session, as a
+-- rollback if a still map ever loses markers.
 local SETTLE_SECONDS = 3
 local IDLE_REAPPLY_INTERVAL = 1
 -- The same sweep while the map is NOT on screen. It exists to put children
@@ -650,6 +651,9 @@ local IDLE_REAPPLY_INTERVAL = 1
 -- probe result. If that test is ever wrong, the layer still repairs itself
 -- within this interval instead of staying stale forever.
 local OFFSCREEN_REAPPLY_INTERVAL = 10
+-- Pool slots re-placed per frame when markers come back after a moving map
+-- (WorldMapPins:StepStagedRestore): about 0.1 s for a zoomed quest-heavy zone.
+local RESTORE_SLOTS_PER_TICK = 160
 
 -- The relevant-bag signature beside the view below exists because an item-use
 -- objective target is drawn only while its own item is carried. It deliberately
@@ -692,7 +696,8 @@ local function ObjectiveDotSize()
     elseif scale > MAX_DOT_SCALE then
         scale = MAX_DOT_SCALE
     end
-    return DEFAULT_DOT_SIZE * scale / 100
+    -- Mobile dots draw 15% smaller (user request 2026-12-02).
+    return DEFAULT_DOT_SIZE * scale / 100 * (Client.IsMobile() and 0.85 or 1)
 end
 
 -- Whether one hover describes every marker whose icon collides with it. Read
@@ -1788,6 +1793,8 @@ function WorldMapPins:GetDotBorder(index)
         Client.SetWorldMapPinColor(
             border, GOLD_BORDER_RED, GOLD_BORDER_GREEN, GOLD_BORDER_BLUE)
         Client.SetWorldMapPinMouseEnabled(border, false)
+        -- Grows with the dot it rims (Client.WorldMapPinZoom).
+        Client.SetWorldMapPinMobileZoomGrows(border, true)
     end
     return border
 end
@@ -1852,9 +1859,11 @@ function WorldMapPins:GetHoverTurnInRing(index)
 end
 
 -- Forces every visible production pool and the optional navigator debug pin
--- back through the map's draw path, at the cadence described at SETTLE_SECONDS above. A canvas that
--- changed size forces a pass on its own: the placement is a fraction of the
--- canvas, so a resize invalidates every point at once.
+-- back through the map's draw path. A canvas that changed size, a settled
+-- zoom, the end of a map move and the map opening force one whole pass here
+-- at once: those invalidate every point, or are the moment the forcing
+-- matters most. Every other forcing is the rolling sweep (RollReapply below),
+-- at the cadence this sets in rollCycle.
 -- Map open/closed below is Client.IsWorldMapOpen, not IsGameUIHidden: with
 -- unrealUI's minimized map the HUD stays shown while the map is open, and
 -- the hidden-HUD test parked every redraw as offscreen (user report
@@ -1876,42 +1885,54 @@ function WorldMapPins:ReapplyVisiblePools(restore)
         force = true
         resized = true
     elseif not now then
-        -- No clock: fall back to the unconditional every-tick sweep this
-        -- replaced rather than to no sweep at all.
-        force = true
-    elseif self.settleUntil and now < self.settleUntil then
-        force = true
-    elseif not self.lastReapply or now - self.lastReapply >= IDLE_REAPPLY_INTERVAL then
+        -- No clock, so no rolling sweep either: fall back to the
+        -- unconditional every-tick sweep rather than to no sweep at all.
         force = true
     end
     -- Opening the map is the moment the sweep matters most, so the transition
-    -- into it re-opens the full-rate window rather than waiting for whatever
-    -- the interval below happens to allow.
+    -- into it forces a whole pass now and re-opens the settle window.
     local hidden = Client.IsWorldMapOpen()
     if hidden and self.lastGameUIHidden == false then
         self:MarkSettling()
         force = true
     end
     self.lastGameUIHidden = hidden
-    -- unrealUI's map zoom settled (a zoom step, the end of a drag, a reset):
-    -- every marker is re-placed so icons keep their size. Drag frames in
-    -- between only change what is in view, which FollowZoomMove handles on
-    -- every frame without re-placing anything.
-    local zoomMove = Client.GetWorldMapZoom().version
+    -- How long one rolling sweep over every visible frame takes. Re-anchoring
+    -- ~1200 dots in one tick measured +0.04s (docs/CLIENT-COMPATIBILITY.md),
+    -- so a sweep is spread over every frame instead of one burst.
+    if hidden == false then
+        self.rollCycle = OFFSCREEN_REAPPLY_INTERVAL
+    elseif now and self.settleUntil and now < self.settleUntil then
+        self.rollCycle = IDLE_REAPPLY_INTERVAL
+    else
+        self.rollCycle = IDLE_REAPPLY_INTERVAL
+    end
+    -- unrealUI's map zoom settled with a new scale (a zoom step, a reset):
+    -- every marker is re-placed so icons keep their size. A pan (the end of a
+    -- drag at the same scale) leaves every offset and size as it was and only
+    -- changes what is in view, which FollowZoomMove already handled frame by
+    -- frame, so it re-places nothing: that whole-pool pass was the hitch at
+    -- the end of each drag (MuMu 2026-12-02).
+    local zoomState = Client.GetWorldMapZoom()
+    local zoomMove = zoomState.version
     local zoomMoved = zoomMove ~= self.lastZoomMove
+        and zoomState.zoom ~= self.lastZoomScale
     self.lastZoomMove = zoomMove
+    self.lastZoomScale = zoomState.zoom
+    if restore and not resized then
+        self:StartStagedRestore(zoomMoved)
+        return
+    end
     if zoomMoved or restore then
         force = true
         zoomMoved = true
     end
-    if force and not resized and not zoomMoved and hidden == false and now
-        and self.lastReapply and now - self.lastReapply < OFFSCREEN_REAPPLY_INTERVAL then
-        force = false
-    end
     if not force then
         return
     end
-    self.lastReapply = now
+    -- Everything was just forced: the rolling sweep starts over from here.
+    self.rollSource, self.rollIndex, self.rollBudget = 1, 1, 0
+    self.fullReapplies = (self.fullReapplies or 0) + 1
     Client.ReapplyWorldMapPins(self.pool, self.visibleCount)
     Client.ReapplyWorldMapPins(self.areaPool, self.areaVisibleCount)
     local contours = AreaContours()
@@ -1941,6 +1962,97 @@ function WorldMapPins:ReapplyVisiblePools(restore)
     end
 end
 
+-- The settle-window forcing, spread over frames (map.zoomfollow, every
+-- frame): each frame re-applies its share of every visible frame so that one
+-- whole sweep takes rollCycle seconds, and the few cheap whole-layer pieces
+-- (contours, the stamp layer, the debug pin) follow once per sweep. Pool
+-- order and counts are re-read each frame, so a rebuild in between only moves
+-- where the cursor lands.
+function WorldMapPins:RollReapply()
+    local cycle = self.rollCycle
+    local now = Client.Now()
+    local last = self.rollAt
+    self.rollAt = now
+    if not cycle or cycle <= 0 or not now or not last or now <= last
+        or Client.worldMapMarkersHidden or self.poolsHidden then
+        return
+    end
+    -- Past the settle window a still map re-places nothing (see the block
+    -- above SETTLE_SECONDS); idleForcing is the "/uq perf idle on" rollback.
+    -- The whole passes in ReapplyVisiblePools (open, zoom, move end, resize)
+    -- run either way.
+    if not self.idleForcing and not (self.settleUntil and now < self.settleUntil) then
+        return
+    end
+    local sources = self.rollSources
+    if not sources then
+        sources = {
+            { "pool", "visibleCount" }, { "areaPool", "areaVisibleCount" },
+            { "dotBorderPool", "dotBorderVisibleCount" },
+            { "giverPool", "giverVisibleCount" },
+            { "patrolPool", "patrolVisibleCount" },
+            { "turnInPool", "turnInVisibleCount" },
+            { "followedTurnInPool", "followedTurnInVisibleCount" },
+            { "hoverTurnInRingPool", "hoverTurnInRingVisibleCount" },
+        }
+        self.rollSources = sources
+    end
+    local sourceTotal = table.getn(sources)
+    local total = 0
+    local index = 1
+    while index <= sourceTotal do
+        total = total + (self[sources[index][2]] or 0)
+        index = index + 1
+    end
+    self.rollTotal = total
+    if total <= 0 then
+        return
+    end
+    -- Capped at one sweep, so a long frame (or the map reopening) never
+    -- turns into a burst bigger than the pass this replaced.
+    local budget = (self.rollBudget or 0) + total * (now - last) / cycle
+    if budget > total then
+        budget = total
+    end
+    local steps = math.floor(budget)
+    self.rollBudget = budget - steps
+    -- Diagnostics and the smoke test: frames re-applied by this sweep.
+    self.rollReapplied = (self.rollReapplied or 0) + steps
+    local source = self.rollSource or 1
+    index = self.rollIndex or 1
+    while steps > 0 do
+        if source > sourceTotal then
+            source = 1
+            self:ReapplyRollTail()
+        end
+        local count = self[sources[source][2]] or 0
+        if index > count then
+            source = source + 1
+            index = 1
+        else
+            local stop = index + steps - 1
+            if stop > count then
+                stop = count
+            end
+            Client.ReapplyWorldMapPins(self[sources[source][1]], stop, index)
+            steps = steps - (stop - index + 1)
+            index = stop + 1
+        end
+    end
+    self.rollSource, self.rollIndex = source, index
+end
+
+function WorldMapPins:ReapplyRollTail()
+    local contours = AreaContours()
+    if contours then contours:Reapply(false) end
+    if self.navigatorDebugVisible and self.navigatorDebugPin then
+        Client.ReapplyWorldMapPin(self.navigatorDebugPin)
+    end
+    if self.strokeVisibleCount > 0 or self.hoverStrokeVisibleCount > 0 then
+        Client.ReapplyWorldMapStrokeLayer()
+    end
+end
+
 -- Every frame: when unrealUI's zoomed map moved (each drag frame bumps its
 -- move counter), markers, area tiles and patrol stamps are shown or hidden
 -- against the new window and area contours are re-cropped, so nothing lingers
@@ -1950,15 +2062,46 @@ end
 -- edge crosses (or that crossed it) are re-cropped (AreaContours:FollowMove).
 -- A still map costs one cached read.
 function WorldMapPins:FollowZoomMove()
+    -- The "Hide markers while dragging the map" option, read by
+    -- Client.GetWorldMapZoom (which cannot reach Config itself).
+    local config = UQ:GetModule("Config")
+    Client.worldMapMoveHideWanted = config and config:Get("mapHideMarkersOnMove") == true
+    -- Every frame for the whole session, so a closed map costs one cheap
+    -- check instead of the zoom read below (several guarded calls into the
+    -- map hosts, and on the stock mobile map a canvas measure). Nothing moves
+    -- a closed map; the move version is compared again when it reopens. While
+    -- markers are hidden for a move, the read still runs so they come back.
+    if not Client.worldMapMarkersHidden and Client.IsWorldMapOpen() == false then
+        -- Closed mid-restore: the rest goes at once, nothing is on screen.
+        if self.restoring then
+            self:StepStagedRestore(true)
+        end
+        return
+    end
     -- unrealMap's "Hide map markers while moving the map": hidden in one pass
     -- when the map starts moving, nothing followed meanwhile, everything
-    -- re-placed in full when it stops.
+    -- re-placed over a few frames when it stops (StartStagedRestore).
     local markersHidden, markersChanged = Client.SyncWorldMapMarkersHidden()
+    if markersChanged and markersHidden then
+        -- A new move cancels a restore in progress; the hide pass above
+        -- already took back what it had shown.
+        self.restoring = nil
+        local driver = UQ:GetModule("Driver")
+        if driver and driver.SetMoveHold then
+            driver:SetMoveHold(driver.moveHoldEnabled ~= false)
+        end
+    end
     if markersHidden then
         return
     end
     if markersChanged then
         self:RestoreMarkersAfterMove()
+    end
+    -- The restore places against the current window itself; the follow
+    -- resumes with one whole walk once it is done (FinishMarkersAfterMove).
+    if self.restoring then
+        self:StepStagedRestore()
+        return
     end
     local zoomState = Client.GetWorldMapZoom()
     local move = zoomState.moveVersion
@@ -2007,12 +2150,127 @@ function WorldMapPins:FollowZoomMove()
     end
 end
 
--- The pools, contours and route stamps go back through the full re-apply; the
--- service and vendor layers redraw what they last drew. The follow below then
--- walks every point against the current window.
+-- Markers come back after a move (mobile hides them on every drag). The hide
+-- un-anchored them (Client.HideWorldMapMarkerFrames). Placing every pool again
+-- in one frame was a ~40 ms frame on MuMu, which the fps counter shows as a
+-- ~20 fps drop each time a drag stopped, while the same markers on a still
+-- map cost nothing measurable (59.7 fps, 2026-12-02). So the pools are placed
+-- a share per frame (StepStagedRestore, from map.zoomfollow). Every pool
+-- advances by the same fraction, so a dot and its border come back together.
+-- Contours, stamps and the service / vendor layers follow once the pools are
+-- done, and map jobs stay held until then. `zoomed`: the scale changed, so
+-- contours and stamp offsets are re-placed in full too.
+local RESTORE_SOURCES = {
+    { "pool", "visibleCount" }, { "areaPool", "areaVisibleCount" },
+    { "dotBorderPool", "dotBorderVisibleCount" },
+    { "giverPool", "giverVisibleCount" },
+    { "patrolPool", "patrolVisibleCount" },
+    { "turnInPool", "turnInVisibleCount" },
+    { "followedTurnInPool", "followedTurnInVisibleCount" },
+    { "hoverTurnInRingPool", "hoverTurnInRingVisibleCount" },
+}
+
+function WorldMapPins:StartStagedRestore(zoomed)
+    if zoomed then
+        self.rollSource, self.rollIndex, self.rollBudget = 1, 1, 0
+        self.fullReapplies = (self.fullReapplies or 0) + 1
+    else
+        self.lightRestores = (self.lightRestores or 0) + 1
+    end
+    local cursor = self.restoreCursor or {}
+    local index = 1
+    while index <= table.getn(RESTORE_SOURCES) do
+        cursor[index] = 1
+        index = index + 1
+    end
+    cursor.zoomed = zoomed and true or false
+    self.restoreCursor = cursor
+    self.restoreTicks = 0
+    self.restoring = true
+end
+
+-- One frame's share of the restore; `flush` places the rest at once. Counts
+-- are re-read each frame, so a pool that changed size in between only moves
+-- where its cursor ends.
+function WorldMapPins:StepStagedRestore(flush)
+    local cursor = self.restoreCursor
+    if not self.restoring or not cursor then
+        return
+    end
+    local sourceTotal = table.getn(RESTORE_SOURCES)
+    local remaining = 0
+    local index = 1
+    while index <= sourceTotal do
+        local left = (self[RESTORE_SOURCES[index][2]] or 0) - cursor[index] + 1
+        if left > 0 then
+            remaining = remaining + left
+        end
+        index = index + 1
+    end
+    if remaining > 0 then
+        self.restoreTicks = (self.restoreTicks or 0) + 1
+        local budget = self.restoreSlotsPerTick or RESTORE_SLOTS_PER_TICK
+        local fraction = 1
+        if not flush and budget < remaining then
+            fraction = budget / remaining
+        end
+        remaining = 0
+        index = 1
+        while index <= sourceTotal do
+            local source = RESTORE_SOURCES[index]
+            local first = cursor[index]
+            local left = (self[source[2]] or 0) - first + 1
+            if left > 0 then
+                local steps = math.ceil(left * fraction)
+                if steps > left then
+                    steps = left
+                end
+                Client.ReapplyWorldMapPins(self[source[1]], first + steps - 1, first)
+                cursor[index] = first + steps
+                remaining = remaining + left - steps
+            end
+            index = index + 1
+        end
+    end
+    if remaining <= 0 then
+        self:FinishStagedRestore()
+    end
+end
+
+function WorldMapPins:FinishStagedRestore()
+    local zoomed = self.restoreCursor and self.restoreCursor.zoomed
+    self.restoring = nil
+    local contours = AreaContours()
+    if contours then
+        if not zoomed then
+            contours:FollowMove()
+        end
+        contours:Reapply(zoomed and true or false)
+    end
+    if self.navigatorDebugVisible and self.navigatorDebugPin then
+        Client.ReapplyWorldMapPin(self.navigatorDebugPin)
+    end
+    if zoomed and (self.strokeVisibleCount > 0 or self.hoverStrokeVisibleCount > 0) then
+        self:ReapplyPatrolStrokes()
+        self:ReapplyHoverPatrolStrokes()
+    end
+    self:FinishMarkersAfterMove()
+end
+
+-- The pools, contours and route stamps go back through the restore above (or
+-- the whole pass, for a resized canvas); the service and vendor layers then
+-- redraw what they last drew, map jobs resume, and the follow walks every
+-- point against the current window.
 function WorldMapPins:RestoreMarkersAfterMove()
     self.lastFollowMove = nil
     self:ReapplyVisiblePools(true)
+    if not self.restoring then
+        self:FinishMarkersAfterMove()
+    end
+end
+
+function WorldMapPins:FinishMarkersAfterMove()
+    self.lastFollowMove = nil
     -- The stamp layer is always shown, even with no stamp on it yet.
     Client.ReapplyWorldMapStrokeLayer()
     local names = { "NpcPins", "QuestVendorPins" }
@@ -2024,6 +2282,10 @@ function WorldMapPins:RestoreMarkersAfterMove()
             pcall(layer.DrawWorldMap, layer)
         end
         index = index + 1
+    end
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.SetMoveHold then
+        driver:SetMoveHold(false)
     end
 end
 
@@ -4912,6 +5174,8 @@ local function ApplyObjectiveStyle(area, dots)
     if not area then return end
     local changed = area.unrealQuestDotStyle ~= dots
     area.unrealQuestDotStyle = dots
+    -- Dots grow under a zoomed mobile map; area tiles never carry the flag.
+    Client.SetWorldMapPinMobileZoomGrows(area, dots)
     if dots then
         if changed then
             Client.SetWorldMapPinTexture(area, Client.MINIMAP_OBJECTIVE_TEXTURE)
@@ -5095,7 +5359,28 @@ function WorldMapPins:Refresh()
         UQ:DeclareCapability("worldMapCanvas", "detected",
             "WorldMapButton resolved with geometry; Lua shown/visible flags do not reflect this client's fullscreen presentation")
     end
-    RecordSnapshot(UQ:GetModule("Config"))
+    -- The player arrow always draws over the markers (Client.KeepWorldMapPlayerArrowOnTop).
+    local arrow = Client.KeepWorldMapPlayerArrowOnTop()
+    if arrow and not self.arrowDeclared then
+        self.arrowDeclared = true
+        UQ:DeclareCapability("worldMapPlayerArrowOrder", "unverified",
+            "player arrow lifted to level " .. tostring(arrow.level) .. " over the pins:"
+            .. " unrealUI arrow " .. (arrow.unrealUI and "raised" or "absent")
+            .. ", native PlayerModel " .. (arrow.native and "raised"
+                or (arrow.nativeFound and "found, write refused" or "not found"))
+            .. "; whether the engine draws the arrow by frame level is unprobed")
+    end
+    -- Diagnostics only: about two dozen guarded widget reads plus a key string,
+    -- so sampled every few seconds instead of four times a second (map closed
+    -- included). RecordDiagnostic still takes a fresh one on every state
+    -- change. A field, not a file-scope local: this file is near its budget.
+    local snapshotNow = Client.Now()
+    if not self.snapshotSampledAt or not snapshotNow
+        or snapshotNow < self.snapshotSampledAt
+        or snapshotNow - self.snapshotSampledAt >= 5 then
+        self.snapshotSampledAt = snapshotNow
+        RecordSnapshot(UQ:GetModule("Config"))
+    end
 
     local database = Database()
     local mapContext = MapContext()
@@ -5709,9 +5994,16 @@ function WorldMapPins:Refresh()
             rebuildConfig:SetSectionEntry("mapDiagnostics", "dotsGridDistinct", censusGrid)
         end
     end
-    -- The layer was just rewritten, so every visible marker is re-forced on
-    -- every tick for the next few seconds before the sweep idles down.
+    -- The layer was just rewritten, so every visible marker is re-forced by
+    -- the settle sweep for the next few seconds.
     self:MarkSettling()
+    -- ...and the map-opened check in ReapplyVisiblePools must not run a second
+    -- whole pass over what was just placed (the rebuild an opening consumes);
+    -- nor the resize and zoom checks, since placement used the current ones.
+    self.lastGameUIHidden = Client.IsWorldMapOpen()
+    self.lastCanvasWidth, self.lastCanvasHeight = Client.GetWorldMapCanvasSize()
+    self.lastZoomMove = Client.GetWorldMapZoom().version
+    self.lastZoomScale = Client.GetWorldMapZoom().zoom
     -- "rendered" means the quest layer put something on the canvas. Dots do
     -- not use the numbered marker pool, so the objective frames remain part
     -- of the answer.
@@ -5886,12 +6178,28 @@ end
 -- Mobile map drawer (Quest/MapDrawer.lua) ----------------------------------
 
 -- The map's "Quest markers" layer: off hides this layer and the quest vendor
--- pins on the world map; the minimap keeps both. Only unrealMap's layout
--- has the switch, so anywhere else the markers always show.
+-- pins on the world map; the minimap keeps both. The switch lives in
+-- unrealMap's mobile Layers menu and the desktop map header's Filters menu
+-- (Map/MapFilterMenu.lua); a map with neither always shows the markers.
+-- What the service and vendor layers (Map/NpcPins.lua,
+-- Map/QuestVendorPins.lua) redraw on: zoom, pan, canvas size and the
+-- "Quest markers" layer. Unchanged, a still open map is not redrawn.
+function WorldMapPins:WorldLayerDrawKey()
+    local zoom = Client.GetWorldMapZoom()
+    local width, height = Client.GetWorldMapCanvasSize()
+    return tostring(zoom.version) .. ":" .. tostring(zoom.moveVersion) .. ":"
+        .. tostring(width) .. "x" .. tostring(height) .. ":"
+        .. tostring(self:QuestMarkersShown())
+end
+
 function WorldMapPins:QuestMarkersShown()
     local config = UQ:GetModule("Config")
     if not config or config:Get("mapQuestMarkers") ~= false then
         return true
+    end
+    local filters = UQ:GetModule("MapFilterMenu")
+    if filters and filters.IsActive and filters:IsActive() then
+        return false
     end
     local drawer = UQ:GetModule("MapDrawer")
     return not (drawer and drawer.HasLayers and drawer:HasLayers())
@@ -6126,6 +6434,7 @@ function WorldMapPins:OnEnable()
         end)
         driver:Schedule("map.zoomfollow", 0, function()
             WorldMapPins:FollowZoomMove()
+            WorldMapPins:RollReapply()
         end)
     end
     -- The initial scene is topology work too. If the map is closed, do not

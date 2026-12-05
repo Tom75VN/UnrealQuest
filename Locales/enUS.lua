@@ -696,6 +696,7 @@ UQ.RegisterLocale("enUS", {
     ["SETTINGS_MAP_CLUSTER"] = "Describe overlapping map markers together",
     ["SETTINGS_MAP_CLUSTER_NOTE"] = "Markers whose icons touch cannot be hovered apart; this lists them all.",
     ["SETTINGS_MAP_DOT_SIZE"] = "World map dot size",
+    ["SETTINGS_MAP_HIDE_ON_MOVE"] = "Hide markers while dragging the map",
     ["SETTINGS_MAP_OBJECTIVE_STYLE"] = "Show quest objectives as:",
     ["SETTINGS_MAP_SHOW_ALL_AREAS"] = "Show all areas",
     ["SETTINGS_MAP_STYLE_AREAS"] = "Areas",

@@ -217,6 +217,7 @@ end
 --   spec.insetX/Y    optional, overriding the row's own corner inset
 --   spec.width/height/gap  optional flag size and spacing, for an unframed row
 --   spec.framed      gives this row the Cinematic overlay rim
+--   spec.scale       optional multiplier for the flag size and spacing
 --
 -- The whole row is drawn only when there is a choice: an unambiguous quest ID
 -- and at least one bundled language beside the client's own. A lone flag that
@@ -280,6 +281,8 @@ function Flags:Refresh(spec)
     local flagWidth = framed and CINEMATIC_FLAG_WIDTH or spec.width or FLAG_WIDTH
     local flagHeight = framed and CINEMATIC_FLAG_HEIGHT or spec.height or FLAG_HEIGHT
     local flagGap = framed and CINEMATIC_FLAG_GAP or spec.gap or FLAG_GAP
+    local scale = spec.scale or 1
+    flagWidth, flagHeight, flagGap = flagWidth * scale, flagHeight * scale, flagGap * scale
     row.idleShade = framed and CINEMATIC_FLAG_SHADE_IDLE or FLAG_SHADE_IDLE
     local current = translation:GetQuestLanguage(quest)
     local count = table.getn(shown)

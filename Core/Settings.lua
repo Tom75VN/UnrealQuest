@@ -1203,9 +1203,14 @@ local function BuildWorldMapSection(page)
           advance = CHECKBOX_ADVANCE + SY(6) })
     -- Only means anything with areas drawn, so it is greyed out without them;
     -- page.Checkbox refreshes the page on every click, which re-runs this.
+    -- "Hide markers while dragging the map" shares this row's right column,
+    -- so the fixed box grows by nothing.
     local showAllAreas = page.Checkbox("mapShowAllAreas",
         UQ.L("SETTINGS_MAP_SHOW_ALL_AREAS"), nil,
-        { width = TEXT_WIDTH, advance = CHECKBOX_ADVANCE + ROW_GAP })
+        { width = PAIR_COLUMN_RIGHT - CHECKBOX_LABEL_GAP, advance = 0 })
+    page.Checkbox("mapHideMarkersOnMove", UQ.L("SETTINGS_MAP_HIDE_ON_MOVE"), nil,
+        { left = PAIR_COLUMN_RIGHT, width = TEXT_WIDTH - PAIR_COLUMN_RIGHT,
+          advance = CHECKBOX_ADVANCE + ROW_GAP })
     page.Sync(function()
         page.SetCheckboxEnabled(showAllAreas, Setting("mapObjectiveAreas") and true or false)
     end)

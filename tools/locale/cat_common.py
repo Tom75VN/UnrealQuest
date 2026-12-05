@@ -1148,6 +1148,12 @@ STRINGS.update({
 "SETTINGS_MAP_SHOW_ALL_AREAS": (
     "Show all areas", "Afficher toutes les zones",
     "Показывать все области", "显示所有区域"),
+"SETTINGS_MAP_HIDE_ON_MOVE": (
+    "Hide markers while dragging the map",
+    "Masquer les marqueurs en deplacant la carte",
+    "Скрывать маркеры при перемещении карты",
+    "拖动地图时隐藏标记",
+),
 "SETTINGS_MAP_DOT_SIZE": (
     "World map dot size", "Taille des points sur la carte",
     "Размер точек на карте мира", "世界地图圆点大小"),
