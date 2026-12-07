@@ -471,6 +471,13 @@ local defaults = {
     -- still sink below every quest still in progress. On by default.
     trackerRecentFirst = true,
 
+    -- Orders the quests that have a node in the current zone nearest first
+    -- (yards to the nearest still-needed objective, or to the turn-in once
+    -- complete), above the recent-first and current-zone lifts; complete
+    -- quests still sink below every quest in progress. Toggled by /uq tracker
+    -- nearest and the settings page. On by default.
+    trackerNearestFirst = true,
+
     -- On the Android client only: the compact panel under the player portrait
     -- (Quest/MobileTracker.lua) stands in for the HUD window. Toggled by /uq
     -- tracker mobile. Ignored on desktop.
@@ -479,6 +486,11 @@ local defaults = {
     -- title row's logo); a tap on the logo opens it again. Kept across
     -- sessions.
     trackerMobileMinimized = false,
+    -- The mobile panel's top-left corner where the player moved it (held,
+    -- then dragged), as shares of the screen from its bottom-left corner;
+    -- false keeps it under the player portrait. /uq tracker mobilereset.
+    trackerMobileX = false,
+    trackerMobileY = false,
     -- On the Android client only: the fullscreen quest journal
     -- (Quest/MobileJournal.lua) replaces the stock Quest Log. Toggled by /uq
     -- tracker journal. Ignored on desktop.

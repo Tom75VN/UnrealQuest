@@ -25,3 +25,8 @@ The three `UQ_Mobile_Arrow_*` files are pandaQuest's
 | `UQ_Mobile_Open_Journal` | 256x64 | 0..197 x 0..40 | Open Journal / Unpin button face |
 | `UQ_Mobile_Open_Journal_Divider_L/R` | 128x16 | 0..60 x 0..16 | ornaments beside the button |
 | `UQ_Mobile_Arrow_Down/Right/Up` | 32x32 | centred glyph | fold and quest-switch chevrons |
+| `UQ_Mobile_Move_Glow` | 256x256 | whole file, middle empty | glow around the panel while it is moved |
+
+`UQ_Mobile_Move_Glow` is unrealUI's controller focus glow
+(`unrealUI/media/Textures/Mobile/pad-glow.tga`, same author), copied
+byte-for-byte.

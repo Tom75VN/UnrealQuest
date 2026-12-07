@@ -2596,6 +2596,52 @@ function Database:GetQuestItemUseSourceLocations(questId, itemId, areaId, limit)
     return locations
 end
 
+-- The name-keyed form of the same sources, creatures only: unit name key ->
+-- { { itemId, itemName, dropRate }, ... }, for anything that has just a
+-- creature's name to go on (Data/ObjectiveMatch.lua). The best rate wins where
+-- several creature IDs share a name, as in GetQuestObjectiveUnitLinks.
+function Database:GetQuestItemUseUnitLinks(questId)
+    local itemIds = {}
+    local requirementId
+    for requirementId in pairs(self:GetQuestItemUseRequirementItems(questId)) do
+        table.insert(itemIds, requirementId)
+    end
+    table.sort(itemIds)
+
+    local links = {}
+    local index = 1
+    local total = table.getn(itemIds)
+    while index <= total do
+        local itemId = itemIds[index]
+        local item = self:GetItem(itemId)
+        local itemName = self:GetItemName(itemId)
+        if type(item) == "table" and type(item.U) == "table" and itemName then
+            local unitId, dropRate
+            for unitId, dropRate in pairs(item.U) do
+                local unitKey = UQ.NameKey(self:GetUnitName(unitId))
+                if unitKey then
+                    local sources = links[unitKey]
+                    if not sources then
+                        sources = {}
+                        links[unitKey] = sources
+                    end
+                    local source = sources[table.getn(sources)]
+                    if not source or source.itemId ~= itemId then
+                        source = { itemId = itemId, itemName = itemName }
+                        table.insert(sources, source)
+                    end
+                    if type(dropRate) == "number" and dropRate > 0
+                        and dropRate > (source.dropRate or 0) then
+                        source.dropRate = dropRate
+                    end
+                end
+            end
+        end
+        index = index + 1
+    end
+    return links
+end
+
 -- Bought objectives ---------------------------------------------------------
 -- A quest item is not always killed for or looted. Some are simply sold: the
 -- Refreshing Spring Water of "Give Gerard a Drink", the Coarse Thread of

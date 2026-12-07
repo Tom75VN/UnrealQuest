@@ -1,12 +1,14 @@
 --[[
 UnrealQuest / World/NameplateQuestIcon.lua
 
-The quest's numbered badge to the right of a creature's nameplate, while an
-unfinished objective of that quest still wants the creature. The number is the
-same one the tracker row and the world-map area carry -- the quest's position
-in QuestState's unfiltered log order -- so the three always agree. A creature
-several quests want gets one badge per quest, lowest number first, up to
-MAX_BADGES.
+A badge to the left of a creature's nameplate, while an unfinished objective of
+a quest still wants the creature: a sword when the objective names the
+creature (kill it), a bag when it wants an item the creature drops (loot it).
+A creature several quests want gets one badge per quest, ordered by the quest
+number the tracker row and the world-map area carry (QuestState's unfiltered
+log order), up to MAX_BADGES. Under each badge is the counter of the first
+unfinished objective of that quest that wants the creature, when the objective
+has one.
 
 Where the plates come from: world.nameplates_are_not_lua_widgets, superseded
 2026-10-19 -- with the client's plates switched on they are WorldFrame
@@ -155,8 +157,11 @@ function NameplateQuestIcon:Numbers(matcher)
     return numbers
 end
 
--- { { number = n, titleKey = key }, ... } for the unfinished quests that want
--- this creature, lowest number first, or nil.
+-- { { number = n, titleKey = key, kind = "kill" or "loot", progress = "2/3"
+-- or nil }, ... } for the unfinished quests that want this creature, lowest
+-- number first, or nil. A world-data match (the line names an item this
+-- creature supplies, or an item the quest has used) is "loot"; a line naming
+-- the creature itself is "kill".
 function NameplateQuestIcon:QuestsFor(unitKey, matcher, numbers)
     local results = unitKey and matcher and matcher:FindForUnit(unitKey)
     if not results then
@@ -172,7 +177,34 @@ function NameplateQuestIcon:QuestsFor(unitKey, matcher, numbers)
         local number = key and numbers[key]
         if not result.finished and number and not seen[key] then
             seen[key] = true
-            table.insert(wanted, { number = number, titleKey = key })
+            local objectives = result.quest.objectives
+            local objective = objectives and result.objectiveIndex
+                and objectives[result.objectiveIndex]
+            local progress = nil
+            if objective and objective.have and objective.need then
+                progress = tostring(objective.have) .. "/" .. tostring(objective.need)
+            elseif not result.objectiveIndex and objectives then
+                -- An item-use match (ObjectiveMatch:FindItemUseSource) has no
+                -- log line of its own: "The Angry Scytheclaws" wants the raptor
+                -- for a feather used on three nests. Show the quest's counters
+                -- summed instead (0/3 nests).
+                local have, need = 0, 0
+                local objectiveIndex = 1
+                local objectiveTotal = table.getn(objectives)
+                while objectiveIndex <= objectiveTotal do
+                    local line = objectives[objectiveIndex]
+                    if line and type(line.have) == "number" and type(line.need) == "number" then
+                        have = have + line.have
+                        need = need + line.need
+                    end
+                    objectiveIndex = objectiveIndex + 1
+                end
+                if need > 0 then
+                    progress = tostring(have) .. "/" .. tostring(need)
+                end
+            end
+            table.insert(wanted, { number = number, titleKey = key,
+                kind = result.fromDatabase and "loot" or "kill", progress = progress })
         end
         index = index + 1
     end
@@ -208,7 +240,7 @@ function NameplateQuestIcon:Badge(plate, slot)
     return badge
 end
 
-function NameplateQuestIcon:RefreshPlate(plate, matcher, numbers, mainQuest, uiScale, claimed)
+function NameplateQuestIcon:RefreshPlate(plate, matcher, numbers, uiScale, claimed)
     if not Client.IsNameplateShown(plate.frame) then
         self:HideBadges(plate)
         return
@@ -297,13 +329,12 @@ function NameplateQuestIcon:RefreshPlate(plate, matcher, numbers, mainQuest, uiS
     local slot = 1
     while slot <= total do
         local entry = wanted[slot]
-        local followed = mainQuest and mainQuest:IsMain(entry.titleKey) and true or false
         if Client.WasNameplateQuestBadgeHidden(plate.badges[slot]) then
             self.externalHides = self.externalHides + 1
         end
         local badge = self:Badge(plate, slot)
         if Client.ShowNameplateQuestBadge(badge, host, anchor, slot,
-                entry.number, followed, scale, size) then
+                entry.kind, scale, size, entry.progress) then
             self.shown = self.shown + 1
             if table.getn(self.shownNow) < 4 then
                 table.insert(self.shownNow, tostring(plate.source) .. ":"
@@ -348,11 +379,10 @@ function NameplateQuestIcon:Refresh()
     if total > 0 then
         local matcher = UQ:GetModule("ObjectiveMatch")
         local numbers = self:Numbers(matcher)
-        local mainQuest = UQ:GetModule("MainQuest")
         local uiScale = Client.GetUIParentScale()
         local claimed = {}
         while index <= total do
-            self:RefreshPlate(plates[index], matcher, numbers, mainQuest, uiScale, claimed)
+            self:RefreshPlate(plates[index], matcher, numbers, uiScale, claimed)
             index = index + 1
         end
     end

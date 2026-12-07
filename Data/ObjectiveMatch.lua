@@ -221,6 +221,41 @@ function ObjectiveMatch:GetQuestLinks(questId)
     return links
 end
 
+-- An item the quest has the player USE (obj.IR) need not have a log line of its
+-- own: "The Angry Scytheclaws" lists three nests and never the Sunscale Feather
+-- placed on them, so the line walk cannot tell that a raptor is wanted. Returns
+-- the first such item this creature drops that is not already carried. Bags
+-- that cannot be read count as not carried, as on the map
+-- (Data/QuestTarget.lua, AppendItemUseLocations).
+ObjectiveMatch.useLinkCache = {}
+
+function ObjectiveMatch:FindItemUseSource(questId, unitKey)
+    if type(questId) ~= "number" then
+        return nil
+    end
+    local links = self.useLinkCache[questId]
+    if not links then
+        local database = UQ:GetModule("Database")
+        if not database then
+            return nil
+        end
+        links = database:GetQuestItemUseUnitLinks(questId)
+        self.useLinkCache[questId] = links
+    end
+    local sources = links[unitKey]
+    local bags = UQ:GetModule("BagItems")
+    local index = 1
+    local total = sources and table.getn(sources) or 0
+    while index <= total do
+        local source = sources[index]
+        if not (bags and bags:Carries(source.itemId)) then
+            return source
+        end
+        index = index + 1
+    end
+    return nil
+end
+
 -- Returns whether the objective line names something this creature supplies,
 -- and the drop rate the world data records for it when there is one (a
 -- percentage; see Database:GetQuestObjectiveUnitLinks). Several keys can match
@@ -331,7 +366,8 @@ end
 -- Bumped on every quest model notification, which includes a counter moving:
 -- QuestState only reports QUEST_OBJECTIVES_CHANGED when an objective's text or
 -- finished flag actually differs. That is what makes caching a parsed
--- have/need safe -- a change to either invalidates the whole cache.
+-- have/need safe -- a change to either invalidates the whole cache. A change of
+-- carried items bumps it too, for FindItemUseSource.
 ObjectiveMatch.questStamp = 0
 ObjectiveMatch.cache = {}
 ObjectiveMatch.cacheStamp = nil
@@ -343,7 +379,9 @@ ObjectiveMatch.cacheCount = 0
 --     dropRate }
 -- plus the counts of matches found by each of the two paths. `dropRate` is
 -- present only on a world-data item match that has a recorded rate, and is a
--- percentage rather than a fraction.
+-- percentage rather than a fraction. An item-use source (FindItemUseSource) has
+-- no log line, so it carries no objectiveIndex or counters and its `text` is
+-- the item's name.
 function ObjectiveMatch:Resolve(unitKey)
     local state = UQ:GetModule("QuestState")
     if not state or not unitKey then
@@ -363,6 +401,7 @@ function ObjectiveMatch:Resolve(unitKey)
             local links = self:GetQuestLinks(quest.questId)
             local objectiveKeys = links and links[unitKey]
             local objectives = quest.objectives or {}
+            local lineMatched = false
 
             local objectiveIndex = 1
             local objectiveTotal = table.getn(objectives)
@@ -417,6 +456,7 @@ function ObjectiveMatch:Resolve(unitKey)
                     end
 
                     if matched then
+                        lineMatched = true
                         table.insert(results, {
                             quest = quest,
                             objectiveIndex = objectiveIndex,
@@ -436,6 +476,20 @@ function ObjectiveMatch:Resolve(unitKey)
                     end
                 end
                 objectiveIndex = objectiveIndex + 1
+            end
+
+            -- A line that named this creature or its drop is the better answer.
+            local source = not lineMatched
+                and self:FindItemUseSource(quest.questId, unitKey)
+            if source then
+                table.insert(results, {
+                    quest = quest,
+                    text = source.itemName,
+                    finished = false,
+                    fromDatabase = true,
+                    dropRate = source.dropRate,
+                })
+                viaDatabase = viaDatabase + 1
             end
         end
         questIndex = questIndex + 1
@@ -497,6 +551,12 @@ function ObjectiveMatch:OnEnable()
     local state = UQ:GetModule("QuestState")
     if state then
         state:AddListener(function()
+            ObjectiveMatch.questStamp = ObjectiveMatch.questStamp + 1
+        end)
+    end
+    local bags = UQ:GetModule("BagItems")
+    if bags then
+        bags:AddListener(function()
             ObjectiveMatch.questStamp = ObjectiveMatch.questStamp + 1
         end)
     end

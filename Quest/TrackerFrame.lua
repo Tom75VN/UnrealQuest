@@ -1093,13 +1093,148 @@ local function FloatCurrentZoneFirst(quests, zoneKey)
     return lifted
 end
 
+-- Nearest first ----------------------------------------------------------------
+--
+-- With `trackerNearestFirst` on, every quest that has a node in the current
+-- zone moves to the top of the half it is in, nearest first, so the row under
+-- the header is the quest closest to the player. Distances come from
+-- Navigator:MeasureQuestDistances: yards to the quest's nearest still-needed
+-- objective node, or to its turn-in once complete -- the same nodes the arrow
+-- chooses from, so in automatic following the arrow and the top row agree.
+-- Quests with no node in the zone keep the order the earlier passes gave them,
+-- below the measured ones.
+--
+-- Two things keep the rows from shuffling under a walking player:
+--
+--   * the measure itself is throttled to once a second (the navigator caches
+--     it), while the tracker rebuilds every 0.4s;
+--   * NEAREST_MARGIN_YARDS of hysteresis: the measured quests start from the
+--     order they had on the previous build, and a quest only climbs above
+--     another once it is that much closer. Two camps at similar range do not
+--     trade places every step. A quest new to the order enters in the order
+--     the earlier passes gave it (recent first, then log order) before it is
+--     placed by distance.
+--
+-- Insertion with a margin is not a total order, which is why this is a hand
+-- loop rather than table.sort (whose comparator must be one).
+local NEAREST_MARGIN_YARDS = 10
+
+-- titleKey -> position on the previous build's measured order. In memory only:
+-- the player has moved by the next session anyway.
+local nearestRanks = {}
+
+local function FloatNearestFirst(quests, distances, ranks)
+    if not distances then
+        return quests
+    end
+    local measured = {}
+    local rest = {}
+    local index = 1
+    local total = table.getn(quests)
+    while index <= total do
+        local quest = quests[index]
+        if quest.titleKey and distances[quest.titleKey] then
+            table.insert(measured, quest)
+        else
+            table.insert(rest, quest)
+        end
+        index = index + 1
+    end
+    local measuredCount = table.getn(measured)
+    if measuredCount == 0 then
+        return quests
+    end
+
+    -- Starting order: the previous build's rank, quests without one after
+    -- them in their incoming order. Incoming position breaks rank ties so the
+    -- sort below stays deterministic.
+    local incoming = {}
+    index = 1
+    while index <= measuredCount do
+        incoming[measured[index].titleKey] = index
+        index = index + 1
+    end
+    table.sort(measured, function(a, b)
+        local rankA = ranks[a.titleKey]
+        local rankB = ranks[b.titleKey]
+        if rankA and rankB then
+            if rankA ~= rankB then
+                return rankA < rankB
+            end
+        elseif rankA then
+            return true
+        elseif rankB then
+            return false
+        end
+        return incoming[a.titleKey] < incoming[b.titleKey]
+    end)
+
+    -- Insertion by distance: a quest climbs past the one above it only when
+    -- it is closer by more than the margin.
+    local ordered = {}
+    index = 1
+    while index <= measuredCount do
+        local quest = measured[index]
+        local yards = distances[quest.titleKey]
+        local slot = table.getn(ordered) + 1
+        while slot > 1
+            and yards < distances[ordered[slot - 1].titleKey] - NEAREST_MARGIN_YARDS do
+            slot = slot - 1
+        end
+        table.insert(ordered, slot, quest)
+        index = index + 1
+    end
+
+    index = 1
+    while index <= measuredCount do
+        ranks[ordered[index].titleKey] = index
+        index = index + 1
+    end
+    index = 1
+    total = table.getn(rest)
+    while index <= total do
+        table.insert(ordered, rest[index])
+        index = index + 1
+    end
+    return ordered
+end
+
+-- The distances for this build, or nil when the order is off or nothing can be
+-- measured (no navigator module, player not on a resolvable zone view, an
+-- instance with no map). nil leaves every earlier pass's order untouched.
+-- Ranks of quests that are not measured this build are dropped, so a quest
+-- that leaves the zone and comes back is placed afresh.
+local function NearestDistances(enabled)
+    if not enabled then
+        nearestRanks = {}
+        return nil
+    end
+    local navigator = UQ:GetModule("Navigator")
+    local distances = navigator and navigator.MeasureQuestDistances
+        and navigator:MeasureQuestDistances() or nil
+    if not distances then
+        nearestRanks = {}
+        return nil
+    end
+    local kept = {}
+    for key, rank in pairs(nearestRanks) do
+        if distances[key] then
+            kept[key] = rank
+        end
+    end
+    nearestRanks = kept
+    return distances
+end
+
 -- Stable partition that moves complete quests after work still in progress.
 -- Without zone grouping that is one global tail. With grouping, every zone is
 -- emitted once and its complete quests form the bottom of that zone's block.
 --
 -- `topZoneKey`, when given, floats that zone to the head of each half; see
--- FloatCurrentZoneFirst above.
-local function OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZoneKey)
+-- FloatCurrentZoneFirst above. `distances`, when given, then floats the quests
+-- with a node in the zone above both, nearest first; see FloatNearestFirst.
+local function OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZoneKey,
+    distances)
     local total = table.getn(quests)
     local ordered = {}
     local complete = {}
@@ -1122,6 +1257,10 @@ local function OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZone
     end
     ordered = FloatCurrentZoneFirst(ordered, topZoneKey)
     complete = FloatCurrentZoneFirst(complete, topZoneKey)
+    -- One rank table for both halves: each pass compares and rewrites only
+    -- the ranks of its own quests.
+    ordered = FloatNearestFirst(ordered, distances, nearestRanks)
+    complete = FloatNearestFirst(complete, distances, nearestRanks)
 
     local completeCount = table.getn(complete)
     if not groupByZone then
@@ -1232,7 +1371,9 @@ function TrackerFrame:BuildLines()
     if not currentZoneKey then
         topZoneKey = ResolveZone()
     end
-    quests = OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZoneKey)
+    local distances = NearestDistances(Setting("trackerNearestFirst") and true or false)
+    quests = OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZoneKey,
+        distances)
     local total = table.getn(quests)
 
     -- The zone filter is decided in full before a single row is written, so
@@ -1452,6 +1593,62 @@ local function MeasuredTrackerRowHeight(kind, row, text)
 end
 
 -- Quest-item button -----------------------------------------------------------
+-- Alt+click opens the Quest Log. The maximized map hides it (UIParent hidden
+-- or at alpha 0), so the map is closed first and the log opened only once the
+-- map has stopped drawing: opened in the same frame as the close, the log
+-- showed and vanished again (user report 2026-12-07). A map that never reads
+-- closed releases the wait after OPEN_LOG_TIMEOUT seconds.
+local OPEN_LOG_JOB = "tracker.openquestlog"
+local OPEN_LOG_TIMEOUT = 1
+
+local function RunPendingQuestLog()
+    local now = Client.Now()
+    local untilAt = TrackerFrame.pendingLogUntil
+    if Client.IsWorldMapOpen() and now and untilAt and now < untilAt then
+        return
+    end
+    local driver = UQ:GetModule("Driver")
+    if driver then
+        driver:Unschedule(OPEN_LOG_JOB)
+    end
+    local index = TrackerFrame.pendingLogIndex
+    TrackerFrame.pendingLogIndex = nil
+    TrackerFrame.pendingLogUntil = nil
+    Client.OpenQuestLogEntry(index)
+end
+
+local function OpenQuestLogFor(quest)
+    local driver = UQ:GetModule("Driver")
+    if not Client.IsWorldMapMaximized() or not driver then
+        Client.OpenQuestLogEntry(quest.index)
+        return
+    end
+    Client.CloseMobileWorldMap()
+    TrackerFrame.pendingLogIndex = quest.index
+    TrackerFrame.pendingLogUntil = (Client.Now() or 0) + OPEN_LOG_TIMEOUT
+    driver:Schedule(OPEN_LOG_JOB, 0, RunPendingQuestLog)
+end
+
+-- Row tooltips. Over the maximized world map GameTooltip kept its text but
+-- lost its skin's background (user report 2026-12-07; the skin is on a
+-- hidden or alpha-0 UIParent, Client.IsWorldMapMaximized), so the map's own
+-- tooltip is used instead -- the one
+-- Client.ShowMapTooltip already dresses for the fullscreen map. UnrealUI's
+-- minimized map keeps UIParent shown and keeps GameTooltip.
+local function ShowRowTooltip(owner, lines)
+    if Client.IsWorldMapMaximized() and Client.ShowMapTooltip(owner, lines, "ANCHOR_RIGHT") then
+        return true
+    end
+    return Client.ShowGameTooltip(owner, lines, "ANCHOR_RIGHT")
+end
+
+-- Both are asked: the map may have been maximized or restored mid-hover, and
+-- each Hide only acts on a tooltip this owner still holds.
+local function HideRowTooltip(owner)
+    Client.HideMapTooltip(owner)
+    Client.HideGameTooltip(owner)
+end
+
 -- The icon at the right end of a quest row (Quest/QuestItems.lua picks the
 -- item). Its handlers are fields read by the script Client.SetTrackerRowItem
 -- installs once, so they are assigned here and never re-scripted.
@@ -1481,11 +1678,11 @@ local function OnItemEnter(button)
         table.insert(lines, { text = ItemCooldownText(remaining), r = 1, g = 0.3, b = 0.3 })
     end
     table.insert(lines, { text = UQ.L("TRACKER_ITEM_HINT"), r = 0.6, g = 0.6, b = 0.6 })
-    Client.ShowGameTooltip(button, lines, "ANCHOR_RIGHT")
+    ShowRowTooltip(button, lines)
 end
 
 local function OnItemLeave(button)
-    Client.HideGameTooltip(button)
+    HideRowTooltip(button)
 end
 
 local function OnItemClick(button)
@@ -1750,8 +1947,7 @@ local function OnQuestRowClick(row, first)
         if journal and journal:Open(quest, "trackerWindow") then
             return
         end
-        Client.SelectQuestLogEntry(quest.index)
-        Client.OpenQuestLog()
+        OpenQuestLogFor(quest)
         return
     end
     -- Plain left-click owns following. Keeping Quest Log opening on Alt
@@ -1787,7 +1983,7 @@ local function OnQuestRowEnter(row)
     if worldMapPins then
         worldMapPins:SetExternalQuestHover(quest)
     end
-    Client.ShowGameTooltip(row, BuildQuestTooltipLines(quest), "ANCHOR_RIGHT")
+    ShowRowTooltip(row, BuildQuestTooltipLines(quest))
 end
 
 local function OnQuestRowLeave(row)
@@ -1799,7 +1995,7 @@ local function OnQuestRowLeave(row)
     if worldMapPins then
         worldMapPins:SetExternalQuestHover(nil)
     end
-    Client.HideGameTooltip(row)
+    HideRowTooltip(row)
 end
 
 local function OnZoneRowClick(row)
@@ -2991,6 +3187,7 @@ function TrackerFrame:GetReport()
         groupByZone = Setting("trackerGroupByZone") and true or false,
         currentZoneOnly = Setting("trackerCurrentZoneOnly") and true or false,
         recentFirst = Setting("trackerRecentFirst") and true or false,
+        nearestFirst = Setting("trackerNearestFirst") and true or false,
         itemButtons = Setting("trackerItemButtons") and true or false,
         currentZoneArea = self.currentZoneArea,
         currentZoneName = self.currentZoneName,

@@ -1688,6 +1688,58 @@ function Client.GetMapZoneNames(continent)
     return list
 end
 
+-- The landmarks (POIs) of the map layer currently shown, as a list of
+-- { name = <localized>, x = <UV>, y = <UV> }. Evidence: the client's API
+-- reference only (documentation.json, global:Mapping:GetNumMapLandmarks and
+-- GetMapLandmarkInfo: "name, description, textureIndex, x, y ... map UV");
+-- no runtime probe has read them. Map/ContinentPins.lua uses the continent
+-- layer's city landmarks to place a capital, which has no zone rectangle, so
+-- an empty or nil answer only costs the capitals their markers.
+function Client.GetMapLandmarks()
+    local count = Resolve("GetNumMapLandmarks")
+    local info = Resolve("GetMapLandmarkInfo")
+    if not count or not info then
+        return nil
+    end
+    local ok, total = pcall(count)
+    if not ok or type(total) ~= "number" then
+        return nil
+    end
+    local list = {}
+    local index = 1
+    while index <= total and index <= 64 do
+        local okInfo, name, _, _, x, y = pcall(info, index)
+        if okInfo and type(name) == "string" and name ~= ""
+            and type(x) == "number" and type(y) == "number"
+            and x > 0 and x < 1 and y > 0 and y < 1 then
+            table.insert(list, { name = name, x = x, y = y })
+        end
+        index = index + 1
+    end
+    return list
+end
+
+-- A world coordinate on the cosmic (whole world) map, as UV, or nil.
+-- Evidence: present at runtime (behavior.json facing.symbol_inventory.v1,
+-- kind function); semantics from the client's API reference only
+-- (documentation.json global:Mapping:GetWorldLocMapPosition: "(continent, x,
+-- y) ... map id (0 or 1) ... cosmic-map UV, or 0, 0"). Which world axis each
+-- of x and y is has not been measured, so Map/ContinentPins.lua decides the
+-- order from the answers themselves before trusting either.
+function Client.GetWorldLocMapPosition(mapId, a, b)
+    local project = Resolve("GetWorldLocMapPosition")
+    if not project or type(mapId) ~= "number" or type(a) ~= "number"
+        or type(b) ~= "number" then
+        return nil
+    end
+    local ok, u, v = pcall(project, mapId, a, b)
+    if not ok or type(u) ~= "number" or type(v) ~= "number"
+        or (u == 0 and v == 0) then
+        return nil
+    end
+    return u, v
+end
+
 function Client.GetMapZoneName(continent, zoneIndex)
     if type(zoneIndex) ~= "number" or zoneIndex < 1 then
         return nil
@@ -2478,6 +2530,14 @@ function Client.WorldMapPinZoom(frame, x, y)
         end
         scale = 1 / multiplier
     end
+    -- A continent or world map's quest numbers draw smaller while the map is
+    -- not zoomed, and at their normal size once it is
+    -- (Client.SetWorldMapPinUnzoomedScale; user request 2026-12-07).
+    local unzoomed = frame.unrealQuestUnzoomedScale
+    if zoom.zoom <= 1 and not area and type(unzoomed) == "number" and unzoomed > 0 then
+        scale = unzoomed
+        multiplier = 1 / unzoomed
+    end
     if frame.unrealQuestZoomScale ~= scale and type(frame.SetScale) == "function" then
         pcall(frame.SetScale, frame, scale)
         frame.unrealQuestZoomScale = scale
@@ -3106,6 +3166,23 @@ Client.STOCK_MAP_ICON_GROWTH = 2
 function Client.SetWorldMapPinZoomGrows(frame)
     if frame then
         frame.unrealQuestZoomGrows = true
+    end
+end
+
+-- The scale a marker and its linked layers take while the map is not zoomed
+-- (nil: its normal size). Zoomed, it keeps the normal size like every icon.
+-- Applied on the next placement, through Client.WorldMapPinZoom.
+function Client.SetWorldMapPinUnzoomedScale(frame, scale)
+    if not frame then
+        return
+    end
+    frame.unrealQuestUnzoomedScale = scale
+    local layers = frame.unrealQuestLinkedLayers
+    local index = 1
+    local total = type(layers) == "table" and table.getn(layers) or 0
+    while index <= total do
+        layers[index].unrealQuestUnzoomedScale = scale
+        index = index + 1
     end
 end
 
@@ -7184,6 +7261,57 @@ function Client.FitQuestLogRowsToList()
     frame.unrealQuestFittedRows = fitting
     Client.RefreshQuestLog()
     return fitting
+end
+
+-- Gives the quest list's scroll bar back the range the native update meant.
+--
+-- FOCUSED_RUNTIME_PROBE, knowledge record
+-- skills.fauxscroll_first_open_empty_slider_range: on this client a
+-- FauxScrollFrame whose pane is taller than its scroll child ends up with its
+-- Slider at min/max 0/0, because the client re-derives the max from the
+-- child's overflow. Nothing scrolls until a header collapse re-runs the native
+-- update -- the exact quest log symptom (user report, desktop). Both layouts
+-- here make the pane taller than the rows: the standalone page sets the pane
+-- to its own height, and the modern host's taller rows are trimmed by
+-- FitQuestLogRowsToList. UpdateScrollChildRect is no repair (same record).
+--
+-- The fix is the record's: when the bar is shown and short of the range,
+-- SetMinMaxValues(0, (entries - QUESTS_DISPLAYED) * QUESTLOG_QUEST_HEIGHT),
+-- the value FauxScrollFrame_Update sets after a collapse. Only ever raises a
+-- short max, so it is inert while the native range is right.
+function Client.RepairQuestLogScrollRange()
+    local frame = ResolveObject("QuestLogFrame")
+    local bar = ResolveObject("QuestLogListScrollFrameScrollBar")
+    if not frame or not bar or not Client.IsObjectShown(frame)
+        or not Client.IsObjectShown(bar)
+        or type(bar.GetMinMaxValues) ~= "function"
+        or type(bar.SetMinMaxValues) ~= "function" then
+        return nil
+    end
+    local okShown, shown = pcall(getglobal, "QUESTS_DISPLAYED")
+    if not okShown or type(shown) ~= "number" or shown < 1 then
+        return nil
+    end
+    local okStep, step = pcall(getglobal, "QUESTLOG_QUEST_HEIGHT")
+    if not okStep or type(step) ~= "number" or step <= 0 then
+        step = 16
+    end
+    local entries = Client.GetQuestLogCount()
+    if entries <= shown then
+        return nil
+    end
+    local ok, minimum, maximum = pcall(bar.GetMinMaxValues, bar)
+    if not ok or type(maximum) ~= "number" then
+        return nil
+    end
+    local wanted = (entries - shown) * step
+    if maximum >= wanted - 0.5 then
+        return false
+    end
+    if type(minimum) ~= "number" then
+        minimum = 0
+    end
+    return pcall(bar.SetMinMaxValues, bar, minimum, wanted) and true or false
 end
 
 -- Which quest log entry a native row is currently showing: the scrolled index
@@ -15825,9 +15953,15 @@ function Client.CreateMobileTracker(name)
     if not ok or not frame then
         return nil
     end
-    -- HUD furniture, as the desktop window: every panel the player opens wins.
+    -- MEDIUM at level 0: above the nameplate overlays (UnrealUI draws them at
+    -- BACKGROUND, the target's at LOW), still below unit frames and every panel
+    -- the player opens, which sit at level 1 or more in MEDIUM or higher.
+    -- Strata order is documented (Frame:SetFrameStrata), not runtime-verified.
     if type(frame.SetFrameStrata) == "function" then
-        pcall(frame.SetFrameStrata, frame, "BACKGROUND")
+        pcall(frame.SetFrameStrata, frame, "MEDIUM")
+    end
+    if type(frame.SetFrameLevel) == "function" then
+        pcall(frame.SetFrameLevel, frame, 0)
     end
     if type(frame.EnableMouse) == "function" then
         pcall(frame.EnableMouse, frame, false)
@@ -16256,6 +16390,247 @@ function Client.GetMobileTrackerWidth()
     return width
 end
 
+-- Moving the mobile tracker (MobileTracker:WatchMove) ----------------------------
+-- As unrealUI moves its quick-action HUD icons (unrealUI mobile/quickmove.lua):
+-- a still hold on the panel starts, the drag is read from the cursor (a moving
+-- touch fires no frame script, mobile.touch_drag_no_mouse_events), a tap on
+-- the fullscreen mover ends. The glow is unrealUI's controller focus glow
+-- (media/Textures/Mobile/pad-glow, copied as UQ_Mobile_Move_Glow): 256
+-- square, its line GLOW_LINE texels in, corners cut at GLOW_CUT, drawn at
+-- GLOW_SCALE UIParent units per texel; the middle is empty and not drawn.
+-- Tinted through the vertex colour: Texture:SetAlpha darkens on this client
+-- (unrealUI mobile/padglow.lua).
+Client.MOBILE_TRACKER_MOVE = {
+    GLOW = "Move_Glow",
+    GLOW_SIZE = 256,
+    GLOW_LINE = 48,
+    GLOW_CUT = 104,
+    GLOW_SCALE = 0.3,
+    GLOW_COLOR = { 1, 0.78, 0.34 },
+    -- The hint bar under the screen's top edge.
+    HINT_TOP = 100,
+    HINT_HEIGHT = 38,
+    HINT_PAD = 48,
+    HINT_COLOR = { 1, 0.82, 0 },
+    -- Name, anchor and texture coordinates of the eight drawn slices; a
+    -- share `c` of the file is the cut.
+    SLICES = { "TL", "T", "TR", "L", "R", "BL", "B", "BR" },
+}
+
+-- The fullscreen mover: a Button over everything whose click is `onTap`, the
+-- glow hung on `target` (the panel; anchors follow it as it moves) and the
+-- hint bar. Hidden; Client.ShowMobileTrackerMover shows it.
+function Client.CreateMobileTrackerMover(name, target, onTap)
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent or not target or type(name) ~= "string" then
+        return nil
+    end
+    local ok, mover = pcall(create, "Button", name, parent)
+    if not ok or not mover then
+        return nil
+    end
+    local spec = Client.MOBILE_TRACKER_MOVE
+    if type(mover.SetFrameStrata) == "function" then
+        pcall(mover.SetFrameStrata, mover, "FULLSCREEN")
+    end
+    if type(mover.SetAllPoints) == "function" then
+        pcall(mover.SetAllPoints, mover, parent)
+    end
+    if type(mover.EnableMouse) == "function" then
+        pcall(mover.EnableMouse, mover, true)
+    end
+    if type(mover.RegisterForClicks) == "function" then
+        pcall(mover.RegisterForClicks, mover, "LeftButtonUp")
+    end
+    if type(onTap) == "function" and type(mover.SetScript) == "function" then
+        pcall(mover.SetScript, mover, "OnClick", function() onTap() end)
+    end
+    local c = spec.GLOW_CUT / spec.GLOW_SIZE
+    local corner = spec.GLOW_CUT * spec.GLOW_SCALE
+    local out = spec.GLOW_LINE * spec.GLOW_SCALE
+    local coords = {
+        TL = { 0, c, 0, c }, T = { c, 1 - c, 0, c }, TR = { 1 - c, 1, 0, c },
+        L = { 0, c, c, 1 - c }, R = { 1 - c, 1, c, 1 - c },
+        BL = { 0, c, 1 - c, 1 }, B = { c, 1 - c, 1 - c, 1 }, BR = { 1 - c, 1, 1 - c, 1 },
+    }
+    local slices = {}
+    local index = 1
+    while spec.SLICES[index] do
+        local key = spec.SLICES[index]
+        slices[key] = Client.CreateMobileTrackerArt(mover, "ARTWORK", spec.GLOW, coords[key])
+        index = index + 1
+    end
+    mover.unrealQuestGlow = slices
+    local function Point(key, point, relative, relativePoint, x, y)
+        if slices[key] and relative then
+            pcall(slices[key].SetPoint, slices[key], point, relative, relativePoint, x or 0, y or 0)
+        end
+    end
+    -- Corners reach `out` past the panel's edge, so the glow's line sits on it.
+    Point("TL", "TOPLEFT", target, "TOPLEFT", -out, out)
+    Point("TR", "TOPRIGHT", target, "TOPRIGHT", out, out)
+    Point("BL", "BOTTOMLEFT", target, "BOTTOMLEFT", -out, -out)
+    Point("BR", "BOTTOMRIGHT", target, "BOTTOMRIGHT", out, -out)
+    local key
+    for key in pairs({ TL = true, TR = true, BL = true, BR = true }) do
+        Client.SetObjectSize(slices[key], corner, corner)
+    end
+    Point("T", "TOPLEFT", slices.TL, "TOPRIGHT")
+    Point("T", "BOTTOMRIGHT", slices.TR, "BOTTOMLEFT")
+    Point("B", "TOPLEFT", slices.BL, "TOPRIGHT")
+    Point("B", "BOTTOMRIGHT", slices.BR, "BOTTOMLEFT")
+    Point("L", "TOPLEFT", slices.TL, "BOTTOMLEFT")
+    Point("L", "BOTTOMRIGHT", slices.BL, "TOPRIGHT")
+    Point("R", "TOPLEFT", slices.TR, "BOTTOMLEFT")
+    Point("R", "BOTTOMRIGHT", slices.BR, "TOPRIGHT")
+    local bar = CreateSolid(mover, "BORDER", 0, 0, 0, 0.7)
+    if bar then
+        pcall(bar.SetPoint, bar, "TOP", parent, "TOP", 0, -spec.HINT_TOP)
+        Client.SetObjectSize(bar, 300, spec.HINT_HEIGHT)
+    end
+    mover.unrealQuestBar = bar
+    if type(mover.CreateFontString) == "function" then
+        local labelOk, label = pcall(mover.CreateFontString, mover, nil, "OVERLAY", "GameFontNormal")
+        if labelOk and label then
+            if bar then
+                pcall(label.SetPoint, label, "CENTER", bar, "CENTER", 0, 0)
+            end
+            local color = spec.HINT_COLOR
+            pcall(label.SetTextColor, label, color[1], color[2], color[3])
+            mover.unrealQuestLabel = label
+        end
+    end
+    pcall(mover.Hide, mover)
+    return mover
+end
+
+function Client.ShowMobileTrackerMover(mover, hint)
+    if not mover then
+        return false
+    end
+    local label, bar = mover.unrealQuestLabel, mover.unrealQuestBar
+    if label and type(hint) == "string" then
+        pcall(label.SetText, label, hint)
+        local width = ReadObjectMethod(label, "GetStringWidth")
+        if bar and type(width) == "number" then
+            Client.SetObjectSize(bar, width + Client.MOBILE_TRACKER_MOVE.HINT_PAD,
+                Client.MOBILE_TRACKER_MOVE.HINT_HEIGHT)
+        end
+    end
+    Client.SetMobileTrackerMoverPulse(mover, 1)
+    Client.ShowObject(mover)
+    return true
+end
+
+-- The glow's vertex alpha, the pulse.
+function Client.SetMobileTrackerMoverPulse(mover, alpha)
+    local slices = mover and mover.unrealQuestGlow
+    if not slices then
+        return
+    end
+    local color = Client.MOBILE_TRACKER_MOVE.GLOW_COLOR
+    local key, texture
+    for key, texture in pairs(slices) do
+        pcall(texture.SetVertexColor, texture, color[1], color[2], color[3], alpha)
+    end
+end
+
+-- Units of `frame` per UIParent unit: every frame's offsets and edges are in
+-- its own units, screen / its effective scale
+-- (frames.ui_scale_frame_anchor_space_ratio). 1 when unread; the panel is
+-- scaled by unrealUI's edit-mode Scale (%) when it is one of its anchors.
+function Client.GetMobileTrackerRatio(frame)
+    local parent = ReadObjectMethod(ResolveObject("UIParent"), "GetEffectiveScale")
+    local own = ReadObjectMethod(frame, "GetEffectiveScale")
+    if type(parent) ~= "number" or type(own) ~= "number" or parent <= 0 or own <= 0 then
+        return 1
+    end
+    return parent / own
+end
+
+-- The screen's size in `frame`'s units (UIParent's when nil): UIParent's
+-- edges, else its GetWidth and GetHeight (the same documented space); nil
+-- when unread.
+function Client.GetMobileTrackerScreen(frame)
+    local ratio = frame and Client.GetMobileTrackerRatio(frame) or 1
+    local width, height = Client.GetMobileTrackerParentSize()
+    if not width then
+        return nil
+    end
+    return width * ratio, height * ratio
+end
+
+function Client.GetMobileTrackerParentSize()
+    local parent = ResolveObject("UIParent")
+    local left = ReadObjectMethod(parent, "GetLeft")
+    local right = ReadObjectMethod(parent, "GetRight")
+    local top = ReadObjectMethod(parent, "GetTop")
+    local bottom = ReadObjectMethod(parent, "GetBottom")
+    if type(left) == "number" and type(right) == "number" and type(top) == "number"
+        and type(bottom) == "number" and right > left and top > bottom then
+        return right - left, top - bottom
+    end
+    local width = ReadObjectMethod(parent, "GetWidth")
+    local height = ReadObjectMethod(parent, "GetHeight")
+    if type(width) ~= "number" or type(height) ~= "number" or width <= 0 or height <= 0 then
+        return nil
+    end
+    return width, height
+end
+
+-- The panel's top-left corner from UIParent's bottom-left, and its size, all
+-- in the panel's own units (the units its SetPoint offsets are in).
+function Client.GetMobileTrackerCorner(frame)
+    local parent = ResolveObject("UIParent")
+    local left = ReadObjectMethod(frame, "GetLeft")
+    local top = ReadObjectMethod(frame, "GetTop")
+    local parentLeft = ReadObjectMethod(parent, "GetLeft")
+    local parentBottom = ReadObjectMethod(parent, "GetBottom")
+    if type(left) ~= "number" or type(top) ~= "number" then
+        return nil
+    end
+    local ratio = Client.GetMobileTrackerRatio(frame)
+    local width = ReadObjectMethod(frame, "GetWidth")
+    local height = ReadObjectMethod(frame, "GetHeight")
+    return left - (tonumber(parentLeft) or 0) * ratio, top - (tonumber(parentBottom) or 0) * ratio,
+        tonumber(width) or 0, tonumber(height) or 0
+end
+
+-- Puts the panel's top-left corner at (x, y) from UIParent's bottom-left.
+function Client.PlaceMobileTrackerAt(frame, x, y)
+    local parent = ResolveObject("UIParent")
+    if not frame or not parent or type(frame.SetPoint) ~= "function"
+        or type(x) ~= "number" or type(y) ~= "number" then
+        return false
+    end
+    if type(frame.ClearAllPoints) == "function" then
+        pcall(frame.ClearAllPoints, frame)
+    end
+    local ok = pcall(frame.SetPoint, frame, "TOPLEFT", parent, "BOTTOMLEFT", x, y)
+    return ok and true or false
+end
+
+-- Whether the cursor is over `frame`, `slop` of its units to spare: its own
+-- edges and GetCursorPosition over its effective scale share one space
+-- (api.getcursorposition_usable_for_hit_testing).
+function Client.IsCursorNearMobileTracker(frame, slop)
+    if not frame or Client.IsObjectVisible(frame) ~= true then
+        return false
+    end
+    local x, y = Client.GetCursorInObjectUnits(frame)
+    local left = ReadObjectMethod(frame, "GetLeft")
+    local right = ReadObjectMethod(frame, "GetRight")
+    local top = ReadObjectMethod(frame, "GetTop")
+    local bottom = ReadObjectMethod(frame, "GetBottom")
+    if type(x) ~= "number" or type(left) ~= "number" or type(right) ~= "number"
+        or type(top) ~= "number" or type(bottom) ~= "number" then
+        return false
+    end
+    slop = slop or 0
+    return x >= left - slop and x <= right + slop and y >= bottom - slop and y <= top + slop
+end
+
 -- Mobile world-map quest drawer (Quest/MapDrawer.lua) ---------------------------
 -- Drawn on unrealMap's mobile world map layout, which is the host: its
 -- W.MobileHost root is the parent, its 941-high design scale sizes
@@ -16300,18 +16675,16 @@ Client.MAP_DRAWER = {
     TEXT_PAD = 10,
     FOOTER_HEIGHT = 66,
     BOTTOM_GAP = 20,
-    -- Rows as the mobile tracker's quest cards: title, then objectives
-    -- behind a ring/check bullet.
-    -- The quest's map point (TITLE_DOT_X, its centre) comes before the
-    -- title, which then lines up with the objective text (user request
-    -- 2026-11-29). Pulled close to the card's left rim so the title gets the
-    -- width (user request 2026-11-29).
-    TITLE_DOT_X = 19,
-    -- The title's map point (user request 2026-11-29).
-    TITLE_DOT = 21,
-    TITLE_X = 36,
+    -- Rows as the mobile tracker's quest cards: title, then objectives.
+    -- The quest's map number badge (QUEST_NUMBER_X, its centre) comes before
+    -- the title, close to the card's left rim so the title gets the width;
+    -- it replaced the coloured map point (user requests 2026-11-29,
+    -- 2026-12-07).
+    QUEST_NUMBER_X = 22,
+    QUEST_NUMBER = 34,
+    TITLE_X = 46,
     -- Objective lines carry no bullet and start on the left, under the
-    -- title's map point, clear of the followed card's gold bar: the
+    -- title's map number, clear of the followed card's gold bar: the
     -- widest line the card allows (user request 2026-11-29).
     OBJECTIVE_X = 16,
     -- Row cards cut in nine (MapDrawer Sliced): file under the tracker's
@@ -16792,6 +17165,61 @@ function Client.AddMapDrawerTexture(frame, layer, path, color)
     pcall(texture.SetTexture, texture, path or WORLD_MAP_PIN_TEXTURE)
     Client.SetMapDrawerColor(texture, color)
     return texture
+end
+
+-- The quest-area marker's numbered badge on `frame`, `size` pixels square:
+-- the POI circle, the glyph over it, and a label for numbers past the glyph
+-- atlas (26 and up). Hidden until Client.SetMapDrawerQuestNumber draws it.
+-- Returns a table of its pieces, or nil.
+function Client.AddMapDrawerQuestNumber(frame, size)
+    local circle = Client.AddMapDrawerTexture(frame, "ARTWORK", Client.WORLD_MAP_QUEST_POI_CIRCLE_TEXTURE)
+    local glyph = Client.AddMapDrawerTexture(frame, "OVERLAY", Client.WORLD_MAP_QUEST_POI_NUMBER_TEXTURE)
+    if not circle or not glyph then
+        return nil
+    end
+    local badge = { circle = circle, glyph = glyph,
+        text = Client.AddMapDrawerText(frame, "GameFontNormalSmall", "CENTER") }
+    Client.SetObjectSize(circle, size, size)
+    Client.SetObjectSize(glyph, size, size)
+    pcall(glyph.SetPoint, glyph, "CENTER", circle, "CENTER", 0, 0)
+    if badge.text then
+        pcall(badge.text.SetPoint, badge.text, "CENTER", circle, "CENTER", 0, 0)
+    end
+    Client.SetMapDrawerQuestNumber(badge, nil)
+    return badge
+end
+
+-- Draws `number` as the map marker does (QuestPOI, the desktop tracker's
+-- SetTrackerRowQuestNumber states): the emerald circle for a complete quest,
+-- the active one for the followed unfinished quest, the main one otherwise.
+-- nil hides the badge. True when drawn.
+function Client.SetMapDrawerQuestNumber(badge, number, active, complete)
+    if not badge then
+        return false
+    end
+    local drawn = false
+    if type(number) == "number" then
+        active = active and not complete
+        if QuestPOI.SetCircle(badge.circle,
+            complete and QuestPOI.COMPLETE or active and QuestPOI.ACTIVE or QuestPOI.MAIN) then
+            if number > 25 then
+                drawn = QuestPOI.SetNumberText(badge.glyph, badge.text, number, active)
+            else
+                drawn = QuestPOI.SetGlyph(badge.glyph, number, active,
+                    Client.WORLD_MAP_QUEST_POI_GLYPH_REGION)
+                Client.HideObject(badge.text)
+            end
+        end
+    end
+    if drawn then
+        Client.ShowObject(badge.circle)
+        Client.ShowObject(badge.glyph)
+        return true
+    end
+    Client.HideObject(badge.circle)
+    Client.HideObject(badge.glyph)
+    Client.HideObject(badge.text)
+    return false
 end
 
 function Client.SetMapDrawerColor(object, color)
@@ -18120,6 +18548,47 @@ function Client.OpenQuestLog()
         return Client.ShowObject(frame)
     end
     return false
+end
+
+-- Whether the full-size world map covers the game UI. The client hides
+-- UIParent for it (Client.IsGameUIHidden), but unrealUI and unrealMap
+-- (2026-11-27, MapWindow.lua SetHudVeil) show UIParent again under the
+-- full-size map at alpha 0, so IsGameUIHidden then reads false and anything
+-- on UIParent -- the Quest Log, GameTooltip's skin -- is drawn invisible
+-- (user report 2026-12-07). Their minimized map keeps UIParent at full alpha
+-- and is not maximized. Host integration, read from UIParent's own alpha.
+function Client.IsWorldMapMaximized()
+    if Client.IsGameUIHidden() == true then
+        return true
+    end
+    if not Client.IsWorldMapOpen() then
+        return false
+    end
+    local parent = ResolveObject("UIParent")
+    if not parent or type(parent.GetAlpha) ~= "function" then
+        return false
+    end
+    local ok, alpha = pcall(parent.GetAlpha, parent)
+    return ok and type(alpha) == "number" and alpha <= 0.01 or false
+end
+
+-- Opens the native Quest Log on one quest log index. SelectQuestLogEntry
+-- does not repaint an already open log, so the list and the detail pane are
+-- refreshed after it (knowledge record
+-- questlog.questlog_update_does_not_repaint_detail_pane). Over the
+-- maximized map the caller closes the map and waits for it to be gone first
+-- (Quest/TrackerFrame.lua): opened in the same frame, the log showed and
+-- vanished again (user report 2026-12-07).
+function Client.OpenQuestLogEntry(index)
+    if type(index) == "number" then
+        Client.SelectQuestLogEntry(index)
+    end
+    local opened = Client.OpenQuestLog()
+    if type(index) == "number" then
+        Client.RefreshQuestLog()
+        Client.RefreshQuestLogDetails()
+    end
+    return opened
 end
 
 -- Opens the native fullscreen map WITHOUT toggling it. ToggleWorldMap exists
@@ -24497,6 +24966,86 @@ do
         return ok and applied and true or false
     end
 
+    -- The mobile client's unrealUI (U.mobile): its edit mode (mobile/editmode.lua)
+    -- draws only its own chrome; anchors, drags, the Scale (%) slider and the
+    -- saved positions are the same core/mover.lua. Only the mobile quest
+    -- tracker uses it, so nothing desktop-only registers there.
+    local function MobileMoverHost()
+        local host = ResolveObject("UnrealUI")
+        if type(host) ~= "table" or not host.mobile or type(host.RegisterMover) ~= "function"
+            or type(host.GetPosition) ~= "function" or type(host.SavePosition) ~= "function"
+            or type(host.db) ~= "table" then
+            return nil
+        end
+        return host
+    end
+
+    function Client.HasUnrealUIMobileMovers()
+        return MobileMoverHost() ~= nil
+    end
+
+    -- A scalable anchor (edit mode's Scale (%) slider); `onScale(factor)` is
+    -- told each scale unrealUI applies to `frame` (it calls SetScale itself).
+    function Client.RegisterUnrealUIMobileMover(id, frame, label, default, visible, onScale)
+        local host = MobileMoverHost()
+        if not host or type(id) ~= "string" or not frame then
+            return false
+        end
+        local ok, entry = pcall(host.RegisterMover, id, frame,
+            { label = label, default = default, visible = visible, scalable = true,
+              onScale = onScale })
+        return ok and entry ~= nil
+    end
+
+    -- The stored { point, relativePoint, x, y } of `id`, or nil.
+    function Client.GetUnrealUIMobileMoverPosition(id)
+        local host = MobileMoverHost()
+        if not host then
+            return nil
+        end
+        local ok, position = pcall(host.GetPosition, id)
+        if ok and type(position) == "table" then
+            return position
+        end
+        return nil
+    end
+
+    -- Stores a position for `id` and re-places its frame from it.
+    function Client.SaveUnrealUIMobileMoverPosition(id, frame, point, relativePoint, x, y)
+        local host = MobileMoverHost()
+        if not host or type(point) ~= "string" or type(x) ~= "number" or type(y) ~= "number" then
+            return false
+        end
+        local ok, saved = pcall(host.SavePosition, id, point, relativePoint or point, x, y)
+        if not ok or not saved then
+            return false
+        end
+        if frame and type(host.ReapplyMoverPosition) == "function" then
+            pcall(host.ReapplyMoverPosition, frame)
+        end
+        return true
+    end
+
+    function Client.IsUnrealUIMobileEditMode()
+        local host = MobileMoverHost()
+        if not host or type(host.IsUnlocked) ~= "function" then
+            return false
+        end
+        local ok, unlocked = pcall(host.IsUnlocked)
+        return ok and unlocked and true or false
+    end
+
+    -- The mobile unrealUI's "Lock HUD buttons" setting (its mobile/quickmove.lua):
+    -- no HUD element moves on a hold. False without unrealUI or the setting.
+    function Client.IsUnrealUIMobileHudLocked()
+        local host = ResolveObject("UnrealUI")
+        if type(host) ~= "table" or type(host.IsMobileHudLocked) ~= "function" then
+            return false
+        end
+        local ok, locked = pcall(host.IsMobileHudLocked)
+        return ok and locked and true or false
+    end
+
     -- unrealUI's edit mode is open (its anchors are shown).
     function Client.IsUnrealUIEditMode()
         local host = MoverHost()
@@ -26543,6 +27092,10 @@ Client.QUEST_DIALOGUE_LAYOUTS.minimal = Client.CopyQuestDialogueLayout(
             -- Clear of the page label and arrow in the bottom right corner.
             body = { 12, 76, 590, 60 },
             text = { columns = 74, lines = 3 },
+            -- The card grows to the lines its talk wraps to, `bottom` units
+            -- under the last (the design 150 less the body box's 76 + 60), so
+            -- no line runs out of it (Client.FitQuestDialogueBodyHeight).
+            bodyFit = { bottom = 14 },
             -- A quest giver's gossip page shows its options instead of the
             -- NPC's talk (user request, 2026-10-12): one per line inside the
             -- card, under the header divider, each on the Accept / Decline
@@ -30372,6 +30925,67 @@ function Client.GetQuestDialogueOptionsHeight(box, count)
     return box.y + count * box.height + (count - 1) * box.gap + box.bottom
 end
 
+-- The card height, in design units, that holds the shown card's body text
+-- on a layout with `bodyFit` (Minimal's conversation card): the body's top,
+-- the lines Client.PrepareQuestDialogueLetters wrapped the page to in the
+-- drawn font at their measured height, then bodyFit.bottom. Never under the
+-- card's design HEIGHT; nil without bodyFit or a line count. The page budget
+-- (`text`) counts columns for the desktop font: the mobile client's larger
+-- prose wraps the same page to more lines, which ran out of the card (user
+-- report, 2026-12-06).
+function Client.GetQuestDialogueBodyFitHeight(frame)
+    if not frame then return nil end
+    local layout = Client.GetQuestDialogueLayout(frame)
+    local fit = layout.bodyFit
+    local lines = frame.unrealQuestBodyLineCount
+    local lineHeight = frame.unrealQuestBodyLineHeight
+    if not fit or not layout.card or type(lines) ~= "number" or lines < 1
+        or type(lineHeight) ~= "number" then
+        return nil
+    end
+    local height = math.ceil(layout.body[2]
+        + lines * lineHeight / Client.QUEST_DIALOGUE_UNIT + fit.bottom)
+    if height < layout.card.HEIGHT then height = layout.card.HEIGHT end
+    return height
+end
+
+-- Grows a `bodyFit` card to its body text (Client.GetQuestDialogueBodyFitHeight),
+-- after Client.SetQuestDialogueBody has wrapped it: the body's boxes and the
+-- page arrow follow the card's bottom, and the card is re-laid only when its
+-- height changes. A card showing option buttons keeps their height.
+function Client.FitQuestDialogueBodyHeight(frame, hasOptions)
+    if not frame then return end
+    local layout = Client.GetQuestDialogueLayout(frame)
+    if not layout.bodyFit or not layout.card then
+        frame.unrealQuestBodyGrow = 0
+        frame.unrealQuestBodyFitHeight = nil
+        return
+    end
+    local height = not hasOptions and Client.GetQuestDialogueBodyFitHeight(frame) or nil
+    frame.unrealQuestBodyFitHeight = height
+    local grow = height and height - layout.card.HEIGHT or 0
+    frame.unrealQuestBodyGrow = grow
+    local box = layout.body
+    local width = frame.unrealQuestBodyWidth or box[3]
+    if frame.unrealQuestBodyScroll then
+        Client.SizeQuestDialogue(frame.unrealQuestBodyScroll, width, box[4] + grow)
+    end
+    if frame.unrealQuestBodyAnimation then
+        Client.SizeQuestDialogue(frame.unrealQuestBodyAnimation, width, box[4] + grow)
+    end
+    if frame.unrealQuestBodyChild then
+        Client.SizeQuestDialogue(frame.unrealQuestBodyChild, width, box[4] + grow)
+    end
+    if layout.indicator and not layout.indicatorGap and frame.unrealQuestContinueIndicator then
+        Client.AnchorQuestDialogue(frame.unrealQuestContinueIndicator, "TOPRIGHT", frame,
+            "TOPRIGHT", layout.indicator[1], layout.indicator[2] - grow)
+    end
+    if hasOptions or frame.unrealQuestConversationHeight == height then return end
+    frame.unrealQuestConversationHeight = height
+    Client.ShowQuestDialogueCardArt(frame)
+    Client.LayoutQuestDialogue(frame)
+end
+
 -- One option button (Client.RenderQuestDialogueOptionButtons): a Button
 -- with the silver face, an icon and a label. Its states are painted by hand
 -- as the action button's are (Client.PaintQuestDialogueActionButton); a click
@@ -32277,6 +32891,9 @@ function Client.PrepareQuestDialogueLetters(frame, text, characters)
 
     local lineText = ""
     local line = 0
+    -- The line of the last glyph laid, for the card that grows to its text
+    -- (Client.GetQuestDialogueBodyFitHeight); trailing breaks add none.
+    local lastLine = nil
     local count = table.getn(characters)
     local index = 1
     while index <= count do
@@ -32327,10 +32944,13 @@ function Client.PrepareQuestDialogueLetters(frame, text, characters)
             frame.unrealQuestBodyRevealPositions[index] = {
                 finalX, -line * lineHeight,
             }
+            lastLine = line
         end
         frame.unrealQuestBodyRevealSegments[index] = segment
         index = index + 1
     end
+    frame.unrealQuestBodyLineCount = lastLine and lastLine + 1 or 0
+    frame.unrealQuestBodyLineHeight = lineHeight
     while poolIndex <= table.getn(pool) do
         Client.HideObject(pool[poolIndex])
         poolIndex = poolIndex + 1
@@ -32482,6 +33102,7 @@ function Client.SetQuestDialogueBody(frame, value, revealing, characters, reveal
         "TOPLEFT", 0, 0)
     local prepared, rebuilt = Client.PrepareQuestDialogueLetters(frame, text, characters)
     if not prepared then
+        frame.unrealQuestBodyLineCount = nil
         Client.HideObject(frame.unrealQuestBodyAnimation)
         Client.ShowObject(body)
         pcall(body.SetText, body, text)
@@ -32615,7 +33236,8 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
     local optionRows = optionBox and Client.QuestDialogueHasOptionButtons(frame, card)
         and type(view.rows) == "table" and table.getn(view.rows) > 0 and view.rows or nil
     frame.unrealQuestConversationHeight = optionRows
-        and Client.GetQuestDialogueOptionsHeight(optionBox, table.getn(optionRows)) or nil
+        and Client.GetQuestDialogueOptionsHeight(optionBox, table.getn(optionRows))
+        or frame.unrealQuestBodyFitHeight
     -- Its width follows the buttons once they are sized
     -- (Client.SizeQuestDialogueOptionButtons); without them, the full card.
     if not optionRows then frame.unrealQuestConversationWidth = nil end
@@ -32804,6 +33426,8 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
     Client.FitQuestDialogueLabel(frame.unrealQuestCineKicker, kickerBox)
     Client.SetQuestDialogueBody(frame, view.body, view.bodyRevealing,
         view.revealCharacters, view.revealCount)
+    -- Then a card with `bodyFit` grows to the lines it was wrapped to.
+    Client.FitQuestDialogueBodyHeight(frame, optionRows ~= nil)
     -- At the card's own body width (the conversation card may be narrower).
     local bodyBox = Client.GetQuestDialogueLayout(frame).body
     Client.LockQuestDialogueWrappedLeft(frame.unrealQuestBody,
@@ -32825,7 +33449,8 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
     if frame.unrealQuestBody and frame.unrealQuestBodyChild then
         local bodyBox = Client.GetQuestDialogueLayout(frame).body
         Client.SizeQuestDialogue(frame.unrealQuestBodyChild,
-            frame.unrealQuestBodyWidth or bodyBox[3], bodyBox[4])
+            frame.unrealQuestBodyWidth or bodyBox[3],
+            bodyBox[4] + (frame.unrealQuestBodyGrow or 0))
         if frame.unrealQuestContinueIndicator then
             if view.hasNextPage then
                 pcall(frame.unrealQuestContinueIndicator.Show,
@@ -33141,7 +33766,7 @@ end
 -- The host. unrealUI hides every direct child of a plate it has adopted
 -- except its own overlay (a child named UnrealUINamePlateN), on every refresh,
 -- so a badge hung on such a plate would be hidden under it. Where that overlay
--- exists the badge hangs on it instead, right of its health bar, and fades and
+-- exists the badge hangs on it instead, left of its health bar, and fades and
 -- hides with it. Without unrealUI it hangs on the plate itself.
 --
 -- USER_CONFIRMED_INGAME 2026-10-19: the first build hung the badge on the
@@ -33154,7 +33779,19 @@ end
 -- Whether unrealUI's nameplate overlay is switched on, read through its own
 -- U.NameplatesEnabled. Its setting takes effect at its next reload, so this
 -- can briefly disagree after a toggle; the module's grace period covers that.
+--
+-- The mobile client has its own module (unrealUI/mobile/nameplates.lua), which
+-- ResolveUnrealUIHost treats as absent. Its overlays are named differently,
+-- carry the same .plate / .health, and it hides every other child of its plate
+-- too: with the badge left on the plate it was hidden 1146 times in one session
+-- (persisted diagnostics, MuMu 2026-12-07). It answers no enabled flag, so its
+-- first overlay existing is the test.
+Client.UNREALUI_PLATE_PREFIXES = { "UnrealUINamePlate", "UnrealUIMobilePlate" }
+
 function Client.IsUnrealUINameplatesActive()
+    if ResolveObject("UnrealUIMobilePlate1") then
+        return true
+    end
     local addon = Client.ResolveUnrealUIHost()
     if type(addon) ~= "table" or type(addon.NameplatesEnabled) ~= "function" then
         return false
@@ -33164,10 +33801,25 @@ function Client.IsUnrealUINameplatesActive()
 end
 
 Client.NAMEPLATE_QUEST_NUMBER_SIZE = 16
--- Texels of the 32px glyph cell shown, as on the tracker's 16px badge.
-Client.NAMEPLATE_QUEST_NUMBER_GLYPH = 20
+-- What the objective wants of the creature, drawn in place of the quest
+-- number (user request, 2026-12-07): its death, or an item it drops. 64x64
+-- RLE TGAs from tools/make_nameplate_objective_icons.py.
+Client.NAMEPLATE_QUEST_ICONS = {
+    kill = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Nameplate\\UQ_Plate_Kill",
+    loot = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Nameplate\\UQ_Plate_Loot",
+}
 Client.NAMEPLATE_QUEST_NUMBER_GAP = 2
 Client.NAMEPLATE_QUEST_NUMBER_LIFT = 5
+-- Room per badge when a creature has several, so the "2/3" written under each
+-- does not run into its neighbour's. Grows with the mobile client's fonts.
+Client.NAMEPLATE_QUEST_PROGRESS_COLUMN = 28
+-- The icon's side as a multiple of the bar-based size below: at 1x the bag
+-- read smaller than the health bar in game (user, 2026-12-07).
+Client.NAMEPLATE_QUEST_ICON_SCALE = 1.75
+-- Height the counter line is reckoned to take under the icon
+-- (GameFontHighlightSmall), times the mobile font inflation; only used to
+-- centre icon and counter together, so an estimate is enough.
+Client.NAMEPLATE_QUEST_PROGRESS_HEIGHT = 10
 -- On unrealUI's overlay the badge takes the health bar's height so its top
 -- and bottom meet the bar's (user request, 2026-10-19). Measured from an
 -- in-game screenshot: the modern-wow bar art draws about half a unit past
@@ -33334,30 +33986,35 @@ function Client.FindNameplateOverlay(plate)
     return nil
 end
 
--- unrealUI names its overlays UnrealUINamePlate1..N globally, in creation
--- order, and stores the adopted plate on each (overlay.plate). Reading them
+-- unrealUI names its overlays <prefix>1..N globally (UNREALUI_PLATE_PREFIXES),
+-- in creation order, and stores the adopted plate on each (overlay.plate). Reading them
 -- by name and keying by that field does not depend on the native plate's
 -- GetChildren listing them. 2026-10-19, USER_CONFIRMED_INGAME + persisted
 -- diagnostics: the plate-children walk found no overlay on a wanted plate
 -- while unrealUI's plates were on, so the badge never showed. `map` is
--- plate -> overlay, filled from `map.unrealQuestNext` on; returns the
--- overlays new since the last call (a list, or nil).
+-- plate -> overlay, with the next unread number of each prefix kept in it;
+-- returns the overlays new since the last call (a list, or nil).
 function Client.CollectUnrealUINameplateOverlays(map)
-    local index = map.unrealQuestNext or 1
     local fresh = nil
-    while true do
-        local overlay = ResolveObject("UnrealUINamePlate" .. tostring(index))
-        if type(overlay) ~= "table" then
-            break
+    local slot = 1
+    while slot <= table.getn(Client.UNREALUI_PLATE_PREFIXES) do
+        local prefix = Client.UNREALUI_PLATE_PREFIXES[slot]
+        local index = map[prefix] or 1
+        while true do
+            local overlay = ResolveObject(prefix .. tostring(index))
+            if type(overlay) ~= "table" then
+                break
+            end
+            if overlay.plate ~= nil then
+                map[overlay.plate] = overlay
+                fresh = fresh or {}
+                table.insert(fresh, overlay)
+            end
+            index = index + 1
         end
-        if overlay.plate ~= nil then
-            map[overlay.plate] = overlay
-            fresh = fresh or {}
-            table.insert(fresh, overlay)
-        end
-        index = index + 1
+        map[prefix] = index
+        slot = slot + 1
     end
-    map.unrealQuestNext = index
     return fresh
 end
 
@@ -33445,42 +34102,96 @@ function Client.CreateNameplateQuestBadge(index)
     local size = Client.NAMEPLATE_QUEST_NUMBER_SIZE
     pcall(badge.SetWidth, badge, size)
     pcall(badge.SetHeight, badge, size)
-    local circleOk, circle = pcall(badge.CreateTexture, badge, nil, "ARTWORK")
-    local glyphOk, glyph = pcall(badge.CreateTexture, badge, nil, "OVERLAY")
-    if not circleOk or not circle or not glyphOk or not glyph then
+    local iconOk, icon = pcall(badge.CreateTexture, badge, nil, "ARTWORK")
+    if not iconOk or not icon then
         return nil
     end
-    pcall(circle.SetAllPoints, circle, badge)
-    pcall(glyph.SetAllPoints, glyph, badge)
-    badge.unrealQuestCircle = circle
-    badge.unrealQuestGlyph = glyph
-    -- Past the glyph atlas (25) the number is written as text, as on the
-    -- tracker; created up front so a long quest log costs no extra pass.
-    local labelOk, label = pcall(badge.CreateFontString, badge, nil, "OVERLAY", "GameFontNormalSmall")
-    if labelOk and label then
-        pcall(label.SetPoint, label, "CENTER", badge, "CENTER", 0, 0)
-        pcall(label.Hide, label)
-        badge.unrealQuestLabel = label
+    pcall(icon.SetAllPoints, icon, badge)
+    badge.unrealQuestIcon = icon
+    -- The objective's counter, under the icon. A child of the badge, so it
+    -- hides, fades and scales with it.
+    local progressOk, progress = pcall(badge.CreateFontString, badge, nil, "OVERLAY",
+        "GameFontHighlightSmall")
+    if progressOk and progress then
+        -- Placed by its measured width when its text is set (PlaceNameplateQuestProgress).
+        pcall(progress.Hide, progress)
+        badge.unrealQuestProgress = progress
     end
     pcall(badge.Hide, badge)
     return badge
 end
 
--- Hangs the badge on `host`, `slot` badges to the right of `anchor`, and draws
--- quest `number`; the followed quest gets the active circle, as on the
--- tracker and the map. Re-parented, re-anchored and re-drawn only when one of
--- those changes, since this runs on every pass for every badge on screen.
-function Client.ShowNameplateQuestBadge(badge, host, anchor, slot, number, followed, hostScale, size)
-    if not badge or not host or not anchor or type(number) ~= "number" then
+-- Centres the counter under the icon by its own measured width. Neither a
+-- single TOP anchor nor a box with SetJustifyH("CENTER") held in game: both
+-- drew it left of the icon's axis (2026-12-07), as a font object's own
+-- justification can win (compat fonts.named_font_justification_wins). An
+-- unconstrained FontString measures right in the frame its text is set
+-- (widgets.fontstring_stringwidth_clamped_by_setwidth), and with its left edge
+-- placed half that width left of centre, justification no longer matters.
+function Client.PlaceNameplateQuestProgress(badge, counter, text)
+    pcall(counter.SetText, counter, text)
+    local width = 0
+    if type(counter.GetStringWidth) == "function" then
+        local ok, value = pcall(counter.GetStringWidth, counter)
+        if ok and type(value) == "number" then
+            width = value
+        end
+    end
+    pcall(counter.ClearAllPoints, counter)
+    pcall(counter.SetPoint, counter, "TOPLEFT", badge, "BOTTOM", -width / 2, -1)
+    -- Nothing measured (not yet laid out): placed again on the next pass.
+    badge.unrealQuestProgressPlaced = width > 0
+    badge.unrealQuestProgressWidth = width
+end
+
+-- Hangs the badge on `host`, `slot` badges to the left of `anchor` (the right
+-- side holds the plate's level), and draws the `kind` icon ("kill": a sword,
+-- "loot": a bag; NAMEPLATE_QUEST_ICONS) with the `progress` text ("2/3", or
+-- nil) under it. The icon is NAMEPLATE_QUEST_ICON_SCALE times `size` (the
+-- health bar's, or the default), and icon plus counter are centred on the
+-- plate: beside unrealUI's health bar (anchor ~= host) that block includes the
+-- creature's name above the bar, reckoned as tall as the bar. Re-parented,
+-- re-anchored and re-drawn only when one of those changes, since this runs on
+-- every pass for every badge on screen.
+function Client.ShowNameplateQuestBadge(badge, host, anchor, slot, kind, hostScale, size, progress)
+    local texture = Client.NAMEPLATE_QUEST_ICONS[kind]
+    if not badge or not host or not anchor or not texture then
         return false
     end
     if type(size) ~= "number" or size <= 0 then
         size = Client.NAMEPLATE_QUEST_NUMBER_SIZE
     end
+    local hasProgress = progress ~= nil
+    -- The counter first: its measured width decides how far the badge stands
+    -- off the bar below.
+    local counter = badge.unrealQuestProgress
+    if counter and badge.unrealQuestProgressText ~= progress then
+        if progress then
+            Client.PlaceNameplateQuestProgress(badge, counter, progress)
+            Client.ShowObject(counter)
+        else
+            badge.unrealQuestProgressWidth = 0
+            Client.HideObject(counter)
+        end
+        badge.unrealQuestProgressText = progress
+    elseif counter and progress and not badge.unrealQuestProgressPlaced then
+        Client.PlaceNameplateQuestProgress(badge, counter, progress)
+    end
+    local iconSize = math.floor(size * Client.NAMEPLATE_QUEST_ICON_SCALE + 0.5)
+    -- A counter wider than the icon reaches past its right edge by half the
+    -- difference; on mobile's larger font "0/3" ran into the bar (in game,
+    -- 2026-12-07). The badge stands that much further off.
+    local overhang = 0
+    if hasProgress and (badge.unrealQuestProgressWidth or 0) > iconSize then
+        overhang = math.ceil((badge.unrealQuestProgressWidth - iconSize) / 2)
+    end
     if badge.unrealQuestHost ~= host or badge.unrealQuestAnchor ~= anchor
-        or badge.unrealQuestSlot ~= slot or badge.unrealQuestSize ~= size then
-        pcall(badge.SetWidth, badge, size)
-        pcall(badge.SetHeight, badge, size)
+        or badge.unrealQuestSlot ~= slot or badge.unrealQuestSize ~= size
+        or badge.unrealQuestHasProgress ~= hasProgress
+        or badge.unrealQuestOverhang ~= overhang then
+        local inflation = Client.GetQuestDialogueTemplateInflation()
+        pcall(badge.SetWidth, badge, iconSize)
+        pcall(badge.SetHeight, badge, iconSize)
         pcall(badge.SetParent, badge, host)
         if type(host.GetFrameStrata) == "function" then
             local strataOk, strata = pcall(host.GetFrameStrata, host)
@@ -33496,31 +34207,36 @@ function Client.ShowNameplateQuestBadge(badge, host, anchor, slot, number, follo
             pcall(badge.SetScale, badge, hostScale)
         end
         pcall(badge.ClearAllPoints, badge)
-        pcall(badge.SetPoint, badge, "LEFT", anchor, "RIGHT",
-            Client.NAMEPLATE_QUEST_NUMBER_GAP + (slot - 1) * (size + 1), 0)
+        local column = math.max(iconSize + 4, overhang * 2 + iconSize + 4,
+            Client.NAMEPLATE_QUEST_PROGRESS_COLUMN * inflation)
+        -- Up by half the name line, then by half the counter line, so the
+        -- pair's middle meets the middle of name and bar together.
+        local lift = 0
+        if anchor ~= host then
+            lift = size / 2
+        end
+        if hasProgress then
+            lift = lift + (Client.NAMEPLATE_QUEST_PROGRESS_HEIGHT * inflation + 1) / 2
+        end
+        pcall(badge.SetPoint, badge, "RIGHT", anchor, "LEFT",
+            -(Client.NAMEPLATE_QUEST_NUMBER_GAP + overhang + (slot - 1) * column), lift)
         badge.unrealQuestHost = host
         badge.unrealQuestAnchor = anchor
         badge.unrealQuestSlot = slot
         badge.unrealQuestSize = size
+        badge.unrealQuestHasProgress = hasProgress
+        badge.unrealQuestOverhang = overhang
     end
-    if badge.unrealQuestNumber ~= number or badge.unrealQuestFollowed ~= followed then
-        local drawn = QuestPOI.SetCircle(badge.unrealQuestCircle,
-            followed and QuestPOI.ACTIVE or QuestPOI.MAIN)
-        if drawn and number > 25 then
-            drawn = QuestPOI.SetNumberText(badge.unrealQuestGlyph, badge.unrealQuestLabel,
-                number, followed)
-        elseif drawn then
-            drawn = QuestPOI.SetGlyph(badge.unrealQuestGlyph, number, followed,
-                Client.NAMEPLATE_QUEST_NUMBER_GLYPH)
-            Client.HideObject(badge.unrealQuestLabel)
-        end
+    if badge.unrealQuestKind ~= kind then
+        local icon = badge.unrealQuestIcon
+        local drawn = icon and type(icon.SetTexture) == "function"
+            and pcall(icon.SetTexture, icon, texture)
         if not drawn then
-            badge.unrealQuestNumber = nil
+            badge.unrealQuestKind = nil
             Client.HideNameplateQuestBadge(badge)
             return false
         end
-        badge.unrealQuestNumber = number
-        badge.unrealQuestFollowed = followed
+        badge.unrealQuestKind = kind
     end
     -- unrealUI's plate mute zeroes alpha as well as hiding; Show restores
     -- only the latter.

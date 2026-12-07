@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.3
+
+### Added
+
+- World map: continent and whole-world views show quest numbers and a yellow "?" where to turn in.
+- Nameplates: your objective progress, such as 2/3, shows under the icon.
+
+#### Desktop
+
+- Quest tracker: "Nearest quests first" (on) puts the closest quest at the top.
+
+#### Mobile
+
+- Quest tracker: hold it to move it, drag, then tap to finish; `/uq tracker mobilereset` puts it back.
+- Quest tracker: with unrealUI, "Lock HUD buttons" stops a hold from moving it.
+- Quest tracker: with unrealUI, it can be moved and scaled in its edit mode.
+- World map quest list: each quest shows its map number instead of a colored dot.
+- Show on Map: opens the world map quest list with that quest followed and highlighted.
+
+### Changed
+
+- Nameplates: a sword (kill) or a bag (loot) replaces the quest number, on the left.
+
+### Fixed
+
+- Nameplates: creatures dropping an item a quest has you use, like Sunscale raptors, were not marked.
+- Quest dialogue: the Minimal conversation card grows to fit long NPC text instead of letting it spill out.
+
+#### Desktop
+
+- Quest log: the quest list sometimes stopped scrolling until a header was collapsed.
+- Quest tracker: Alt+click on a quest over the maximized world map opened nothing.
+- Quest tracker: tooltips had no background over the maximized world map.
+
+#### Mobile
+
+- Nameplates: with unrealUI, the icon blinked or did not show.
+- Quest tracker: always draws above nameplates.
+
 ## 0.7.2
 
 ### Added

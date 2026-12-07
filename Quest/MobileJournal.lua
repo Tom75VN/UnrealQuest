@@ -375,6 +375,11 @@ function MobileJournal:RunQuestAction(action, quest, now)
         local clicks = UQ:GetModule("QuestClicks")
         self:Close()
         if clicks then
+            -- The map drawer opens with this quest followed and lit.
+            local drawer = UQ:GetModule("MapDrawer")
+            if drawer then
+                drawer:ExpandOnShow(quest)
+            end
             clicks:RevealOnMap(quest)
         end
     elseif action == "follow" then

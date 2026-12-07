@@ -132,6 +132,12 @@ STRINGS = {
     "/uq tracker recent            поднимать задание с новым прогрессом, или нет",
     "/uq tracker recent            是否将刚有进展的任务置顶",
 ),
+"CMD_HELP_TRACKER_NEAREST": (
+    "/uq tracker nearest           list the nearest quests first, or do not",
+    "/uq tracker nearest           afficher les quetes les plus proches en premier, ou non",
+    "/uq tracker nearest           показывать ближайшие задания первыми, или нет",
+    "/uq tracker nearest           是否将最近的任务排在最前",
+),
 "CMD_HELP_TRACKER_ITEMS": (
     "/uq tracker items             show quest item buttons, or do not",
     "/uq tracker items             afficher les boutons d'objet de quête, ou non",
@@ -143,6 +149,12 @@ STRINGS = {
     "/uq tracker mobile            suivi compact mobile, ou la fenêtre complète",
     "/uq tracker mobile            компактный мобильный трекер или полное окно",
     "/uq tracker mobile            紧凑的移动端追踪器，或完整窗口",
+),
+"CMD_HELP_TRACKER_MOBILERESET": (
+    "/uq tracker mobilereset       put the mobile tracker back under the portrait",
+    "/uq tracker mobilereset       remettre le suivi mobile sous le portrait",
+    "/uq tracker mobilereset       вернуть мобильный трекер под портрет",
+    "/uq tracker mobilereset       将移动端追踪器放回头像下方",
 ),
 "CMD_HELP_TRACKER_JOURNAL": (
     "/uq tracker journal           fullscreen mobile quest journal, or the standard quest log",

@@ -34,6 +34,21 @@ chevron and the quest title fold and unfold; an objective row shows the quest
 on the world map (QuestClicks:RevealOnMap, which unrealMap draws when it is
 installed). The combat row
 ignores taps, so a fight never opens the map.
+
+Moving (user request 2026-12-07), as unrealUI moves its HUD icons: holding the
+panel still for HOLD seconds lights it with unrealUI's controller glow and
+puts up a fullscreen mover; a drag moves the panel, a tap ends and saves its
+top-left corner as shares of the screen (trackerMobileX/Y, false = under the
+portrait). Touches are read from the cursor on the shared driver (MOVE_JOB):
+a moving touch fires no frame script, and a held one gets no click.
+
+With unrealUI on the mobile client the panel is one of its edit-mode anchors
+("Quest Tracker", MOVER_ID, user request 2026-12-07) with its Scale (%)
+setting: unrealUI keeps the position and the scale, and a hold-move or
+/uq tracker mobilereset saves into its store instead of trackerMobileX/Y.
+The stored point is kept TOPLEFT so the panel grows downward.
+unrealUI's "Lock HUD buttons" setting turns the hold-move off; its edit mode
+still moves the panel.
 ]]
 
 local UQ = UnrealQuest
@@ -43,6 +58,26 @@ local MobileTracker = UQ:NewModule("MobileTracker")
 local FRAME_NAME = "UnrealQuestMobileTracker"
 local JOB = "mobiletracker.frame"
 local CHAT_JOB = "mobiletracker.chat"
+local MOVE_JOB = "mobiletracker.move"
+local MOVER_NAME = "UnrealQuestMobileTrackerMover"
+-- unrealUI's SavedVariables key for the panel's anchor: never rename.
+local MOVER_ID = "unrealQuest.mobileTracker"
+-- Moving the panel: unrealUI quickmove.lua's values. A press starts when the
+-- cursor lands on the panel after TOUCH_GAP still (a camera drag slides onto
+-- it, and the cursor rests where a finger lifts: neither is a press), is
+-- dropped when the cursor leaves it by HOLD_SLOP or a tap's click arrives, and
+-- starts a move after HOLD. While moving, a cursor step after TOUCH_GAP still
+-- or longer than MAX_JUMP is a new touch; a tap within TAP_GRACE of the start
+-- or of a drag step is the drag's own release.
+local HOLD = 0.5
+local HOLD_SLOP = 12
+local TOUCH_GAP = 0.2
+local MAX_JUMP = 120
+local TAP_GRACE = 0.35
+-- The glow's pulse (unrealUI padglow.lua): vertex alpha between PULSE_LOW
+-- and 1 over PULSE_PERIOD seconds.
+local PULSE_PERIOD = 1.6
+local PULSE_LOW = 0.6
 -- Combat is polled on this job; the quest model and the followed quest wake
 -- it early.
 local INTERVAL = 0.25
@@ -84,6 +119,14 @@ MobileTracker.hasQuest = false
 MobileTracker.flash = nil
 MobileTracker.snapshotKey = nil
 MobileTracker.snapshot = nil
+-- Moving: the time a press on the panel started, the move under way (a
+-- table, MobileTracker:BeginMove) and the fullscreen mover.
+MobileTracker.press = nil
+MobileTracker.move = nil
+MobileTracker.mover = nil
+-- Registered as an unrealUI edit-mode anchor (tried once).
+MobileTracker.hostMover = false
+MobileTracker.hostMoverTried = false
 
 local function Setting(key)
     local config = UQ:GetModule("Config")
@@ -368,6 +411,13 @@ end
 local function OnRowTap(row)
     local action = row and row.unrealQuestAction
     local quest = row and row.unrealQuestSubject
+    if MobileTracker.move then
+        -- The release of the hold that started the move.
+        MobileTracker.move.held = nil
+        return
+    end
+    -- A tap's click: the press was no hold.
+    MobileTracker.press = nil
     if not action then
         return
     end
@@ -393,7 +443,7 @@ local function OnRowTap(row)
         if clicks and quest then
             local drawer = UQ:GetModule("MapDrawer")
             if drawer then
-                drawer:ExpandOnShow()
+                drawer:ExpandOnShow(quest)
             end
             clicks:RevealOnMap(quest)
         end
@@ -404,10 +454,7 @@ local function OnRowTap(row)
         if journal and journal:Open(quest, "mobileTracker") then
             MobileTracker.expanded = false
         else
-            if quest then
-                Client.SelectQuestLogEntry(quest.index)
-            end
-            Client.OpenQuestLog()
+            Client.OpenQuestLogEntry(quest and quest.index)
         end
     end
     MobileTracker.signature = nil
@@ -416,9 +463,30 @@ end
 
 -- Drawing ------------------------------------------------------------------------
 
--- Re-anchored only when the portrait frame shown changes (or goes); the
--- anchor itself follows that frame wherever it is moved.
+-- Where the player moved it, else under the portrait. Re-anchored only when
+-- that place, or the portrait frame shown, changes; the anchor itself follows
+-- the portrait wherever it is moved. Left alone while being moved.
 function MobileTracker:Place()
+    if self.move then
+        return
+    end
+    if self.hostMover then
+        self:KeepHostPointTopLeft()
+        return
+    end
+    local x, y = Setting("trackerMobileX"), Setting("trackerMobileY")
+    if type(x) == "number" and type(y) == "number" then
+        local width, height = Client.GetMobileTrackerScreen(self.frame)
+        if width then
+            x, y = x * width, y * height
+            local target = "moved:" .. math.floor(x + 0.5) .. ":" .. math.floor(y + 0.5)
+            if target ~= self.anchorTarget and Client.PlaceMobileTrackerAt(self.frame, x, y) then
+                self.anchorTarget = target
+                self.anchorKey = "moved"
+            end
+            return
+        end
+    end
     local portrait, name = Client.GetPlayerPortraitFrame()
     local target = portrait or false
     if target ~= self.anchorTarget then
@@ -496,6 +564,231 @@ function MobileTracker:Redraw(lines, width)
     Client.SetObjectSize(frame, width, top - spec.GAP + spec.PADDING)
 end
 
+-- unrealUI's edit mode ----------------------------------------------------------
+
+-- Tried once the panel is placed, from Refresh: unrealUI loads after this
+-- addon and registers nothing before its profile exists. Where the panel
+-- stands now is the anchor's default, so it opens where it was.
+function MobileTracker:RegisterHostMover()
+    -- After the login wait: the portrait it stands under is laid out by then.
+    if self.hostMoverTried or self:IsWaitingForFollowed() or not Client.HasUnrealUIMobileMovers() then
+        return self.hostMover
+    end
+    local frame = self.frame
+    local x, y = Client.GetMobileTrackerCorner(frame)
+    local _, height = Client.GetMobileTrackerScreen(frame)
+    if not x or not height then
+        return false
+    end
+    self.hostMoverTried = true
+    self.hostMover = Client.RegisterUnrealUIMobileMover(MOVER_ID, frame,
+        UQ.L("MOVER_LABEL_MOBILE_TRACKER"),
+        { point = "TOPLEFT", relativePoint = "TOPLEFT", x = x, y = y - height },
+        function()
+            return MobileTracker:IsActive() and Setting("trackerEnabled") and true or false
+        end,
+        function()
+            MobileTracker.signature = nil
+        end)
+    self.anchorTarget = nil
+    self.anchorKey = self.hostMover and "unrealUI" or self.anchorKey
+    return self.hostMover
+end
+
+-- Saves the panel's top-left corner (its own units) as unrealUI's position.
+function MobileTracker:SaveHostCorner(x, y)
+    local _, height = Client.GetMobileTrackerScreen(self.frame)
+    if not x or not height then
+        return false
+    end
+    return Client.SaveUnrealUIMobileMoverPosition(MOVER_ID, self.frame, "TOPLEFT", "TOPLEFT",
+        x, y - height)
+end
+
+-- An edit-mode drop stores the point the client collapsed the drag onto,
+-- which may be CENTER or a bottom one: the panel would then grow upward or
+-- both ways as it opens. Converted back from where it stands, outside edit
+-- mode.
+function MobileTracker:KeepHostPointTopLeft()
+    if Client.IsUnrealUIMobileEditMode() then
+        return
+    end
+    local position = Client.GetUnrealUIMobileMoverPosition(MOVER_ID)
+    if not position or (position.point == "TOPLEFT" and position.relativePoint == "TOPLEFT") then
+        return
+    end
+    self:SaveHostCorner(Client.GetMobileTrackerCorner(self.frame))
+end
+
+-- Moving -------------------------------------------------------------------------
+
+-- Not in a fight, nor under the map, the journal or the chat, nor while
+-- unrealUI's HUD lock is on.
+function MobileTracker:CanMove()
+    if not self.frame or self.inCombat or self.mode == "combat" or self.chatOpen
+            or Client.IsObjectVisible(self.frame) ~= true
+            or Client.IsUnrealUIMobileHudLocked() then
+        return false
+    end
+    if Client.IsWorldMapOpen() == true or Client.IsUnrealUIMobileEditMode() then
+        return false
+    end
+    local journal = UQ:GetModule("MobileJournal")
+    return not (journal and journal.shown)
+end
+
+-- Every driver tick: the move under way, else a press on the panel.
+function MobileTracker:WatchMove()
+    local now = Client.Now()
+    local frame = self.frame
+    if not now or not frame then
+        return
+    end
+    if self.move then
+        self:StepMove(now)
+        return
+    end
+    local x, y = Client.GetCursorInObjectUnits(frame)
+    if x and (x ~= self.cursorX or y ~= self.cursorY) then
+        local fresh = not self.cursorAt or now - self.cursorAt >= TOUCH_GAP
+        self.cursorX, self.cursorY, self.cursorAt = x, y, now
+        if self.press then
+            if not Client.IsCursorNearMobileTracker(frame, HOLD_SLOP) then
+                self.press = nil
+            end
+        elseif fresh and Client.IsCursorNearMobileTracker(frame, 0) and self:CanMove() then
+            self.press = now
+        end
+    end
+    if not self.press then
+        return
+    end
+    if not self:CanMove() then
+        self.press = nil
+    elseif now - self.press >= HOLD then
+        self.press = nil
+        self:BeginMove(now)
+    end
+end
+
+function MobileTracker:BeginMove(now)
+    local frame = self.frame
+    local x, y = Client.GetMobileTrackerCorner(frame)
+    if not x then
+        return false
+    end
+    if not self.mover then
+        self.mover = Client.CreateMobileTrackerMover(MOVER_NAME, frame,
+            function() MobileTracker:OnMoverTap() end)
+        if not self.mover then
+            return false
+        end
+    end
+    local cursorX, cursorY = Client.GetCursorInObjectUnits(frame)
+    -- `held`: the hold's own release has not arrived yet, so the mover's next
+    -- click is that release, not a tap (unrealUI quickmove.lua mv.held).
+    self.move = {
+        x = x, y = y, startedAt = now, held = true,
+        cursorX = cursorX, cursorY = cursorY, cursorAt = now,
+        fromX = cursorX, fromY = cursorY, baseX = x, baseY = y,
+    }
+    Client.PlaceMobileTrackerAt(frame, x, y)
+    self.anchorTarget = nil
+    self.lastTouch = now
+    Client.ShowMobileTrackerMover(self.mover, UQ.L("MOBILE_TRACKER_MOVE_HINT"))
+    return true
+end
+
+function MobileTracker:StepMove(now)
+    local move, frame = self.move, self.frame
+    if self.inCombat or Client.IsObjectVisible(frame) ~= true then
+        self:FinishMove()
+        return
+    end
+    local wave = 0.5 + 0.5 * math.sin(now * 6.2832 / PULSE_PERIOD)
+    Client.SetMobileTrackerMoverPulse(self.mover, PULSE_LOW + (1 - PULSE_LOW) * wave)
+    -- The open panel does not close under the finger.
+    self.lastTouch = now
+    local x, y = Client.GetCursorInObjectUnits(frame)
+    if not x or (x == move.cursorX and y == move.cursorY) then
+        return
+    end
+    local dx = x - (move.cursorX or x)
+    local dy = y - (move.cursorY or y)
+    local fresh = now - move.cursorAt >= TOUCH_GAP or dx * dx + dy * dy > MAX_JUMP * MAX_JUMP
+    move.cursorX, move.cursorY, move.cursorAt = x, y, now
+    if fresh or not move.fromX then
+        move.fromX, move.fromY, move.baseX, move.baseY = x, y, move.x, move.y
+        return
+    end
+    local newX = move.baseX + x - move.fromX
+    local newY = move.baseY + y - move.fromY
+    local width, height = Client.GetMobileTrackerScreen(frame)
+    local _, _, panelWidth, panelHeight = Client.GetMobileTrackerCorner(frame)
+    if width and panelWidth then
+        newX = math.max(0, math.min(width - panelWidth, newX))
+        newY = math.max(panelHeight, math.min(height, newY))
+    end
+    move.x, move.y = newX, newY
+    move.movedAt = now
+    move.held = nil
+    Client.PlaceMobileTrackerAt(frame, newX, newY)
+end
+
+function MobileTracker:OnMoverTap()
+    local move = self.move
+    if not move then
+        Client.HideObject(self.mover)
+        return
+    end
+    if move.held then
+        move.held = nil
+        return
+    end
+    local now = Client.Now() or 0
+    if now - move.startedAt < TAP_GRACE or (move.movedAt and now - move.movedAt < TAP_GRACE) then
+        return
+    end
+    self:FinishMove()
+end
+
+-- Saves the place when the panel moved: in unrealUI's store when it is one of
+-- its anchors, else as shares of the screen.
+function MobileTracker:FinishMove()
+    local move = self.move
+    self.move = nil
+    Client.HideObject(self.mover)
+    if move and move.movedAt and self.hostMover then
+        self:SaveHostCorner(move.x, move.y)
+    elseif move and move.movedAt then
+        local width, height = Client.GetMobileTrackerScreen(self.frame)
+        if width then
+            SetSetting("trackerMobileX", move.x / width)
+            SetSetting("trackerMobileY", move.y / height)
+        end
+    end
+    self.anchorTarget = nil
+    self.lastTouch = Client.Now()
+    self:Refresh()
+end
+
+-- Back under the portrait (/uq tracker mobilereset).
+function MobileTracker:ResetPosition()
+    if self.move then
+        self.move.movedAt = nil
+        self:FinishMove()
+    end
+    SetSetting("trackerMobileX", false)
+    SetSetting("trackerMobileY", false)
+    self.anchorTarget = nil
+    if self.hostMover and self.frame then
+        local portrait = Client.GetPlayerPortraitFrame()
+        Client.AnchorMobileTracker(self.frame, portrait)
+        self:SaveHostCorner(Client.GetMobileTrackerCorner(self.frame))
+    end
+    self:Refresh()
+end
+
 function MobileTracker:IsActive()
     return self.active and Setting("trackerMobileCompact") ~= false
 end
@@ -538,6 +831,7 @@ function MobileTracker:Refresh()
     self.inCombat = inCombat
     self:CheckAutoClose(Client.Now())
     self:Place()
+    self:RegisterHostMover()
     local lines, mode = self:BuildLines()
     local spec = Client.MOBILE_TRACKER
     local width = Client.GetMobileTrackerWidth()
@@ -613,6 +907,10 @@ function MobileTracker:Activate()
         "panel hides while ChatFrameEditBox is visible; no Android record that the client's chat opens through it")
     UQ:DeclareCapability("mobileTrackerObjectiveWrap", "documented",
         "objective labels wrap at spaces and size their row from Region:GetHeight; no Android runtime record")
+    UQ:DeclareCapability("mobileTrackerHoldMove", "unverified",
+        "hold read from the cursor and a FULLSCREEN mover Button, as unrealUI quickmove.lua; not run on this panel on Android")
+    UQ:DeclareCapability("mobileTrackerUnrealUIAnchor", "unverified",
+        "registered with the mobile unrealUI's U.RegisterMover (scalable); not run in its edit mode on Android")
 
     local driver = UQ:GetModule("Driver")
     if driver then
@@ -628,6 +926,7 @@ function MobileTracker:Activate()
                 MobileTracker:Refresh()
             end
         end)
+        driver:Schedule(MOVE_JOB, 0, function() MobileTracker:WatchMove() end)
     end
     if not self.listening then
         self.listening = true
@@ -669,6 +968,9 @@ function MobileTracker:GetReport()
         taps = self.taps,
         flashing = self.flash and self.flash.index or nil,
         waitingForFollowed = self:IsWaitingForFollowed(),
+        moved = type(Setting("trackerMobileX")) == "number",
+        moving = self.move and true or false,
+        unrealUIAnchor = self.hostMover and true or false,
     }
 end
 

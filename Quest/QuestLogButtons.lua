@@ -227,6 +227,12 @@ local function EnsureButtons()
         end
         local clicks = QuestClicks()
         if clicks then
+            -- Mobile: the map drawer opens with this quest followed and lit
+            -- (no-op on desktop).
+            local drawer = UQ:GetModule("MapDrawer")
+            if drawer then
+                drawer:ExpandOnShow(quest)
+            end
             clicks:RevealOnMap(quest)
         end
     end)
@@ -507,6 +513,11 @@ function QuestLogButtons:Refresh()
     -- the live rows, so it is inert on a layout that already fits.
     if not skip.fitRows then
         Client.FitQuestLogRowsToList()
+    end
+    -- The client can leave the list slider at 0/0 while entries overflow the
+    -- page; only a header collapse used to bring the wheel back.
+    if not skip.scrollRange then
+        Client.RepairQuestLogScrollRange()
     end
 
     local logFrame = Client.GetNamedObject(PARENT_NAME)

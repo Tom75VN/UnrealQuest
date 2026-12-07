@@ -1137,6 +1137,8 @@ local function BuildGeneralSection(page)
     page.y = row2Top
     page.Checkbox("trackerProgressBar", UQ.L("SETTINGS_TRACKER_PROGRESS_BAR"),
         nil, { left = column, width = TEXT_WIDTH - column, advance = CHECKBOX_ADVANCE })
+    page.Checkbox("trackerNearestFirst", UQ.L("SETTINGS_TRACKER_NEAREST_FIRST"),
+        nil, { width = SX(230), advance = CHECKBOX_ADVANCE })
 
     -- The addon's language (user request, 2026-11-29: a dropdown here instead
     -- of the header flags), only in the standalone window: with unrealUI the

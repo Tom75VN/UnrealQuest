@@ -2379,7 +2379,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.2'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.3'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -3935,9 +3935,28 @@ check("each card resolves its own layout; a card's key never reaches the other",
         and C.ResolveQuestDialogueLayout(layouts.minimal, 'quest').hideTitle == nil
         and C.ResolveQuestDialogueLayout(layouts.minimal, 'quest').rewardRowCollapse == 32
         and C.ResolveQuestDialogueLayout(layouts.minimal, 'conversation').rewardRowCollapse == nil
+        and C.ResolveQuestDialogueLayout(layouts.minimal, 'conversation').bodyFit.bottom == 14
+        and C.ResolveQuestDialogueLayout(layouts.minimal, 'quest').bodyFit == nil
         and C.GetQuestDialogueCardKind({ card = 'quest' }) == 'quest'
         and C.GetQuestDialogueCardKind({}) == 'conversation'
         and UnrealQuestDialogueFrame.unrealQuestCard ~= nil
+end)()
+"""))
+check("Minimal's conversation card grows to the lines its talk wraps to", rt.eval("""
+(function()
+    local C = UnrealQuest.Client
+    local frame = { unrealQuestTheme = 'minimal', unrealQuestCard = 'conversation' }
+    local layout = C.GetQuestDialogueLayout(frame)
+    frame.unrealQuestBodyLineHeight = 10
+    frame.unrealQuestBodyLineCount = 2
+    local short = C.GetQuestDialogueBodyFitHeight(frame)
+    frame.unrealQuestBodyLineCount = 7
+    local tall = C.GetQuestDialogueBodyFitHeight(frame)
+    local expected = math.ceil(layout.body[2] + 7 * 10 / C.QUEST_DIALOGUE_UNIT + 14)
+    frame.unrealQuestCard = 'quest'
+    local quest = C.GetQuestDialogueBodyFitHeight(frame)
+    return short == layout.card.HEIGHT and tall == expected and tall > short
+        and quest == nil
 end)()
 """))
 check("Minimal's quest card drops an unused objective line and an empty icon row", rt.eval("""
@@ -9477,18 +9496,31 @@ rt.execute("""
 check("a WorldFrame child shaped like a plate is tracked; a measured false positive is not",
       rt.eval("UQ_TEST_PLATE_RECORD ~= nil and UQ_TEST_DECOY_RECORD == nil"),
       "GroupLootFrame1..4 match the structure and are denied by name")
-check("a wanted creature's plate shows the tracker's quest number at its right",
+check("a creature a kill line names shows the sword at its plate's left",
       rt.eval("""(function()
     local badge = UQ_TEST_PLATE_RECORD and UQ_TEST_PLATE_RECORD.badges[1]
     if not badge or not badge:IsShown() or not UQ_TEST_KOBOLD_NUMBER then return false end
     local point = badge.point
-    return badge.unrealQuestNumber == UQ_TEST_KOBOLD_NUMBER
+    return badge.unrealQuestKind == "kill"
         and badge.parent == UQ_TEST_PLATE
-        and point[1] == "LEFT" and point[2] == UQ_TEST_PLATE and point[3] == "RIGHT"
+        and point[1] == "RIGHT" and point[2] == UQ_TEST_PLATE and point[3] == "LEFT"
         and badge.frameLevel == 7
-        and string.find(badge.unrealQuestCircle.path, "questpoi", 1, true) ~= nil
-        and string.find(badge.unrealQuestGlyph.path, "QuestPOINumbers", 1, true) ~= nil
+        and string.find(badge.unrealQuestIcon.path, "UQ_Plate_Kill", 1, true) ~= nil
 end)()"""), "the level FontString is skipped for the name")
+check("and the objective's progress under the number", rt.eval("""(function()
+    local counter = UQ_TEST_PLATE_RECORD.badges[1].unrealQuestProgress
+    local quest = UnrealQuest:GetModule('QuestState'):GetOrderedQuests()[UQ_TEST_KOBOLD_NUMBER]
+    local expected, index
+    for index = 1, table.getn(quest.objectives) do
+        local o = quest.objectives[index]
+        if string.find(o.text or '', 'Kobold Vermin', 1, true) then
+            expected = o.have .. "/" .. o.need
+        end
+    end
+    return counter:IsShown() and expected ~= nil and counter:GetText() == expected
+        and counter.point[1] == "TOPLEFT" and counter.point[3] == "BOTTOM"
+        and counter.point[4] == -counter:GetStringWidth() / 2
+end)()"""))
 
 rt.execute("""
     UQ_TEST_OVERLAY = CreateFrame("Frame", "UnrealUINamePlate1", UQ_TEST_PLATE)
@@ -9501,7 +9533,7 @@ check("with unrealUI's overlay on the plate the badge moves onto it, beside its 
     local badge = UQ_TEST_PLATE_RECORD.badges[1]
     local point = badge.point
     return badge:IsShown() and badge.parent == UQ_TEST_OVERLAY
-        and point[2] == UQ_TEST_OVERLAY.health and point[3] == "RIGHT"
+        and point[2] == UQ_TEST_OVERLAY.health and point[3] == "LEFT"
         and badge.frameLevel == 8 and badge.scale == 1
 end)()"""))
 
@@ -9649,14 +9681,63 @@ rt.execute("""
     UQ_TEST_OVERLAY4.health:SetHeight(14)
     UQ_TEST_TICK(0.25, 2)
 """)
-check("on unrealUI's overlay the badge is as tall as the health bar, centred on it",
+check("on unrealUI's overlay the icon is 1.75x the bar, lifted to centre on name and bar",
       rt.eval("""(function()
+    local Client = UnrealQuest.Client
     local badge = UnrealQuest:GetModule('NameplateQuestIcon').tracked[UQ_TEST_PLATE4_OTHER].badges[1]
     local point = badge.point
-    return badge:IsShown() and badge:GetHeight() == 15 and badge:GetWidth() == 15
-        and point[1] == "LEFT" and point[2] == UQ_TEST_OVERLAY4.health
-        and point[3] == "RIGHT" and point[5] == 0
-end)()"""), "the bar's art draws half a unit past its frame on each side")
+    local lift = 15 / 2
+    if badge.unrealQuestHasProgress then
+        lift = lift + (Client.NAMEPLATE_QUEST_PROGRESS_HEIGHT
+            * Client.GetQuestDialogueTemplateInflation() + 1) / 2
+    end
+    return badge:IsShown() and badge:GetHeight() == 26 and badge:GetWidth() == 26
+        and point[1] == "RIGHT" and point[2] == UQ_TEST_OVERLAY4.health
+        and point[3] == "LEFT" and point[5] == lift
+end)()"""), "bar 14 + 1 art outset = 15, times 1.75 = 26")
+check("a counter wider than the icon pushes the badge off the bar by the overhang",
+      rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local badge = UnrealQuest:GetModule('NameplateQuestIcon').tracked[UQ_TEST_PLATE4_OTHER].badges[1]
+    local host, anchor = badge.unrealQuestHost, badge.unrealQuestAnchor
+    Client.ShowNameplateQuestBadge(badge, host, anchor, 1, "kill", 1, 15, "1234567/1234567")
+    local width = badge.unrealQuestProgress:GetStringWidth()
+    local overhang = math.ceil((width - 26) / 2)
+    local wide = badge.point[4]
+    Client.ShowNameplateQuestBadge(badge, host, anchor, 1, "kill", 1, 15, "1/3")
+    local narrowWidth = badge.unrealQuestProgress:GetStringWidth()
+    local narrow = badge.point[4]
+    return width > 26 and narrowWidth <= 26
+        and wide == -(Client.NAMEPLATE_QUEST_NUMBER_GAP + overhang)
+        and narrow == -Client.NAMEPLATE_QUEST_NUMBER_GAP
+end)()"""))
+
+# The mobile client runs unrealUI's other plate module: different overlay
+# names, no enabled flag, and it too hides the plate's other children.
+rt.execute("""
+    UQ_TEST_NP_DESKTOP = UnrealUI.NameplatesEnabled
+    UnrealUI.NameplatesEnabled = nil
+    UQ_TEST_PLATE5 = CreateFrame("Frame", nil, WorldFrame)
+    UQ_TEST_PLATE5:CreateFontString(nil, "ARTWORK"):SetText("Kobold Vermin")
+    UQ_TEST_PLATE5:CreateFontString(nil, "ARTWORK"):SetText("7")
+    UnrealUIMobilePlate1 = CreateFrame("Frame", "UnrealUIMobilePlate1", UQ_TEST_PLATE5)
+    UnrealUIMobilePlate1.plate = UQ_TEST_PLATE5
+    UnrealUIMobilePlate1.health = CreateFrame("Frame", nil, UnrealUIMobilePlate1)
+    UQ_TEST_TICK(0.25, 4)
+""")
+check("on unrealUI's mobile plates the badge hangs on the overlay, not the plate",
+      rt.eval("""(function()
+    local record = UnrealQuest:GetModule('NameplateQuestIcon').tracked[UQ_TEST_PLATE5]
+    local badge = record and record.badges[1]
+    return badge ~= nil and badge:IsShown() and badge.parent == UnrealUIMobilePlate1
+        and badge.point[2] == UnrealUIMobilePlate1.health and badge.point[3] == "LEFT"
+end)()"""))
+rt.execute("""
+    UQ_TEST_PLATE5:Hide()
+    UnrealUIMobilePlate1 = nil
+    UnrealUI.NameplatesEnabled = UQ_TEST_NP_DESKTOP
+    UQ_TEST_TICK(0.25, 2)
+""")
 
 check("the plate counters survive the reload for a post-mortem", rt.eval("""(function()
     local saved = UnrealQuestDB.nameplateQuestIconDiagnostics
@@ -16047,6 +16128,46 @@ rt.execute("""
     UQ_TEST_TICK(1.0, 10)
 """)
 
+print("item-use sources are wanted creatures")
+# The Angry Scytheclaws lists only the nests, never the feather placed on them.
+rt.execute("""
+    UQ_TEST_RESTORE_LOG = UQ_TEST_LOG
+    UQ_TEST_LOG = {
+        { "The Barrens", 0, nil, 1, nil, nil },
+        { "The Angry Scytheclaws", 17, nil, nil, nil, nil,
+          { { "Visit Blue Raptor Nest: 0/1", "object", nil },
+            { "Visit Yellow Raptor Nest: 0/1", "object", nil },
+            { "Visit Red Raptor Nest: 0/1", "object", nil } } },
+    }
+    UQ_TEST_BAGS = { [0] = {} }
+    UnrealQuest:GetModule('BagItems'):Invalidate()
+    UnrealQuest:GetModule('QuestState'):Scan()
+    UQ_TEST_TICK(1.0, 10)
+""")
+check("a raptor that drops the feather gets the quest number", rt.eval("""(function()
+    local matcher = UnrealQuest:GetModule('ObjectiveMatch')
+    local plates = UnrealQuest:GetModule('NameplateQuestIcon')
+    local wanted = plates:QuestsFor(UnrealQuest.NameKey('Sunscale Lashtail'),
+        matcher, plates:Numbers(matcher))
+    return wanted ~= nil and wanted[1].number == 1 and wanted[1].progress == "0/3"
+        and wanted[1].kind == "loot"
+end)()"""))
+rt.execute("""
+    UQ_TEST_BAGS[0][1] = 5165
+    UnrealQuest:GetModule('BagItems'):Invalidate()
+    UQ_TEST_TICK(1.0, 10)
+""")
+check("carrying the feather takes the number off the raptor", rt.eval("""
+    UnrealQuest:GetModule('ObjectiveMatch'):FindForUnit(
+        UnrealQuest.NameKey('Sunscale Lashtail')) == nil"""))
+rt.execute("""
+    UQ_TEST_LOG = UQ_TEST_RESTORE_LOG
+    UQ_TEST_BAGS = { [0] = {} }
+    UnrealQuest:GetModule('BagItems'):Invalidate()
+    UnrealQuest:GetModule('QuestState'):Scan()
+    UQ_TEST_TICK(1.0, 10)
+""")
+
 print("tracking")
 rt.execute("""
     local state = UnrealQuest:GetModule('QuestState')
@@ -19932,8 +20053,11 @@ check("a quest that leaves the log takes its lift with it, and comes back where 
 """))
 
 # Standing in Westfall, its quest moves above Elwynn Forest although the log
-# files Elwynn first.
+# files Elwynn first. Nearest-first is off for this check: the mock only renames
+# the zone, the player's map position still sits by the Elwynn quest's nodes,
+# and the measured order would rightly outrank the current-zone lift.
 rt.execute("""
+    UnrealQuestDB.trackerNearestFirst = false
     UQ_TEST_ZONE_NAME = 'Westfall'
     local tracker = UnrealQuest:GetModule('TrackerFrame')
     tracker.dirty = true
@@ -19945,11 +20069,81 @@ check("with the zone filter off, the current zone's category moves to the top",
         and UnrealQuestTrackerRowzone2.fontString.text == 'Elwynn Forest'
         and UnrealQuestTrackerRowquest2.unrealQuestSubject.titleKey == 'koboldcampcleanup'"""))
 rt.execute("""
+    UnrealQuestDB.trackerNearestFirst = true
     UQ_TEST_ZONE_NAME = 'Elwynn Forest'
     local tracker = UnrealQuest:GetModule('TrackerFrame')
     tracker.dirty = true
     tracker:Refresh()
 """)
+
+# Nearest first: the quests with a node in the player's zone head their half,
+# nearest first. The navigator's measure is stubbed so these checks pin the
+# ordering rules (margin, fallback, complete-last), not the mock's coordinates.
+rt.execute("""
+    local nav = UnrealQuest:GetModule('Navigator')
+    UQ_TEST_REAL_MEASURE = nav.MeasureQuestDistances
+    UQ_TEST_YARDS = nil
+    nav.MeasureQuestDistances = function()
+        if not UQ_TEST_YARDS then
+            return nil, 'stubbed'
+        end
+        local out = {}
+        for title, yards in pairs(UQ_TEST_YARDS) do
+            out[UnrealQuest.NameKey(title)] = yards
+        end
+        return out
+    end
+    function UQ_TEST_REDRAW_WITH(yards)
+        UQ_TEST_YARDS = yards
+        local tracker = UnrealQuest:GetModule('TrackerFrame')
+        tracker.dirty = true
+        tracker:Refresh()
+    end
+    UQ_TEST_REDRAW_WITH({ ['Kobold Camp Cleanup'] = 300, ['Poor Old Blanchy'] = 50 })
+""")
+check("nearest first: the closest quest heads the window, above the zone the "
+      "player stands in, and brings its zone header with it", rt.eval("""
+    UnrealQuestTrackerRowzone1.fontString.text == 'Westfall'
+        and string.find(UnrealQuestTrackerRowquest1.fontString.text, 'Blanchy', 1, true) ~= nil
+        and UnrealQuestTrackerRowzone2.fontString.text == 'Elwynn Forest'
+        and UnrealQuestTrackerRowquest2.unrealQuestSubject.titleKey == 'koboldcampcleanup'"""))
+rt.execute("UQ_TEST_REDRAW_WITH({ ['Kobold Camp Cleanup'] = 45, ['Poor Old Blanchy'] = 50 })")
+check("nearest first: a quest only a few yards closer does not swap places "
+      "(10-yard hysteresis)", rt.eval("""
+    string.find(UnrealQuestTrackerRowquest1.fontString.text, 'Blanchy', 1, true) ~= nil"""))
+rt.execute("UQ_TEST_REDRAW_WITH({ ['Kobold Camp Cleanup'] = 20, ['Poor Old Blanchy'] = 50 })")
+check("nearest first: once clearly closer it climbs to the top, and the "
+      "complete quest stays at the bottom of its zone", rt.eval("""
+    UnrealQuestTrackerRowzone1.fontString.text == 'Elwynn Forest'
+        and UnrealQuestTrackerRowquest1.unrealQuestSubject.titleKey == 'koboldcampcleanup'
+        and string.find(UnrealQuestTrackerRowquest2.fontString.text, 'Sharptalon', 1, true) ~= nil
+        and string.find(UnrealQuestTrackerRowquest3.fontString.text, 'Blanchy', 1, true) ~= nil"""))
+rt.execute("UQ_TEST_REDRAW_WITH({ ['Kobold Camp Cleanup'] = 20, ['Poor Old Blanchy'] = 50 })")
+rt.execute("SlashCmdList.UNREALQUEST('tracker nearest')")
+rt.execute("UQ_TEST_REDRAW_WITH({ ['Kobold Camp Cleanup'] = 300, ['Poor Old Blanchy'] = 50 })")
+check("/uq tracker nearest turns it off and the current-zone order comes back",
+      rt.eval("""UnrealQuestDB.trackerNearestFirst == false
+        and UnrealQuestTrackerRowzone1.fontString.text == 'Elwynn Forest'
+        and UnrealQuestTrackerRowquest1.unrealQuestSubject.titleKey == 'koboldcampcleanup'"""))
+rt.execute("SlashCmdList.UNREALQUEST('tracker nearest')")
+rt.execute("UQ_TEST_REDRAW_WITH(nil)")
+check("nearest first with nothing measurable leaves the current-zone order alone",
+      rt.eval("""UnrealQuestDB.trackerNearestFirst == true
+        and UnrealQuestTrackerRowzone1.fontString.text == 'Elwynn Forest'
+        and UnrealQuestTrackerRowquest1.unrealQuestSubject.titleKey == 'koboldcampcleanup'"""))
+rt.execute("""
+    UnrealQuest:GetModule('Navigator').MeasureQuestDistances = UQ_TEST_REAL_MEASURE
+    local tracker = UnrealQuest:GetModule('TrackerFrame')
+    tracker.dirty = true
+    tracker:Refresh()
+""")
+check("the navigator measures per-quest distances from its cached scene "
+      "without error", rt.eval("""(function()
+    local ok = pcall(function()
+        UnrealQuest:GetModule('Navigator'):ComputeQuestDistances()
+    end)
+    return ok
+end)()"""))
 
 check("the native watch panel is hidden while the tracker is up",
       rt.eval("QuestWatchFrame:IsShown() == false"))
@@ -22037,6 +22231,61 @@ check("the presence test says no for an area the quest has nothing in",
     return presence:HasPoints(quest, 12) == false and presence:HasPoints(quest, 40) == true
 end)()"""))
 
+# Continent views (Map/ContinentPins.lua): zone percentages land on the right
+# continent through the WorldMapArea rectangles, and a quest gets one number
+# per zone it has objectives in.
+check("continent projection places Goldshire on the Eastern Kingdoms only",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('ContinentPins')
+    local u, v = pins:Project(12, 2, 42, 65)
+    local wrong = pins:Project(12, 1, 42, 65)
+    return u and math.abs(u - 0.4522) < 0.002 and math.abs(v - 0.7206) < 0.002
+        and wrong == nil and pins:Project(99999, 2, 50, 50) == nil
+end)()"""))
+check("a continent scene numbers a quest once per zone with objectives",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('ContinentPins')
+    local wmp = UnrealQuest:GetModule('WorldMapPins')
+    local quest = { questId = 22, matchConfidence = 'unique', objectives = {}, titleKey = 'smoke22' }
+    local numbers, turnIns = pins:BuildScene(wmp,
+        { continent = 2, areaIds = { 12, 44, 40 } }, { quest }, nil)
+    -- The mocked quest has objective points in all three zones.
+    if table.getn(numbers) ~= 3 or table.getn(turnIns) ~= 0 then return false end
+    return numbers[1].number == 1 and numbers[3].number == 1
+        and numbers[1].quest == quest and numbers[1].x > 0 and numbers[1].x < 1
+end)()"""))
+check("the cosmic map picks the axis order that draws both continents north-up",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('ContinentPins')
+    local saved = GetWorldLocMapPosition
+    -- A fake client that wants (world Y, world X): Kalimdor left, EK right.
+    GetWorldLocMapPosition = function(mapId, a, b)
+        if mapId == 1 then
+            return 0.05 + (17066.6 - a) / 36799.81 * 0.4, 0.1 + (12799.9 - b) / 24533.2 * 0.8
+        end
+        return 0.55 + (16000 - a) / 35199.9 * 0.4, 0.1 + (7466.6 - b) / 23466.6 * 0.8
+    end
+    local forget = UnrealQuest.Client.ForgetSymbol
+    forget('GetWorldLocMapPosition')
+    pins.cosmicOrder = nil
+    local order = pins:CosmicOrder()
+    local u, v = pins:Project(12, 0, 42, 65)
+    GetWorldLocMapPosition = function() return 0, 0 end
+    forget('GetWorldLocMapPosition')
+    pins.cosmicOrder = nil
+    local refused = pins:CosmicOrder() == nil and pins:Project(12, 0, 42, 65) == nil
+    GetWorldLocMapPosition = saved
+    forget('GetWorldLocMapPosition')
+    pins.cosmicOrder = nil
+    return order == true and u and u > 0.55 and v > 0.5 and refused
+end)()"""))
+check("a continent quest number is smaller unzoomed and full size zoomed",
+      rt.eval("""(function()
+    local frame = { unrealQuestUnzoomedScale = 0.75 }
+    function frame:SetScale(value) self.scale = value end
+    local multiplier = UnrealQuest.Client.WorldMapPinZoom(frame, 0.5, 0.5)
+    return frame.scale == 0.75 and math.abs(multiplier - 1 / 0.75) < 0.0001
+end)()"""))
 # The world map may optionally draw a future "?" at the finisher of an active
 # quest. That display preference must not make the current-zone tracker call
 # the future turn-in actionable before the objective is complete.
@@ -23050,6 +23299,132 @@ check("tapping the icon opens the closed panel again", rt.eval("""
         and not UnrealQuestMobileTrackerRowicon1:IsShown()
 """))
 
+# Moving: a hold starts the mover and its glow, a drag moves the panel, a tap
+# saves the place; mobilereset puts it back under the portrait.
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.press = UQ_TEST_CLOCK
+    UnrealQuestMobileTrackerRowtitle1:GetScript('OnClick')()
+    UQ_TEST_MOBILE_PRESS_AFTER_TAP = mobile.press
+    UnrealQuestMobileTrackerRowtitle1:GetScript('OnClick')()
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 100, 600
+    mobile:BeginMove(UQ_TEST_CLOCK)
+""")
+check("a hold on the mobile tracker shows the mover, its glow and hint", rt.eval("""
+    UQ_TEST_MOBILE_PRESS_AFTER_TAP == nil
+        and UnrealQuest:GetModule('MobileTracker').move ~= nil
+        and UnrealQuestMobileTrackerMover:IsShown()
+        and UnrealQuestMobileTrackerMover:GetFrameStrata() == 'FULLSCREEN'
+        and string.find(UnrealQuestMobileTrackerMover.unrealQuestGlow.TL:GetTexture() or '',
+            'UQ_Mobile_Move_Glow', 1, true) ~= nil
+        and UnrealQuestMobileTrackerMover.unrealQuestGlow.C == nil
+        and UnrealQuestMobileTrackerMover.unrealQuestLabel.text == 'Drag to move the tracker, tap to finish'
+"""))
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    local mode = mobile.mode
+    UnrealQuestMobileTrackerRowtitle1:GetScript('OnClick')()
+    UQ_TEST_MOBILE_MODE_KEPT = mobile.mode == mode and mobile.move.held == nil
+    mobile.move.held = true
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.05
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 102, 601
+    mobile:WatchMove()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.05
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 142, 571
+    mobile:WatchMove()
+    UQ_TEST_MOBILE_MOVED_POINT = UnrealQuestMobileTracker.point
+    UnrealQuestMobileTrackerMover:GetScript('OnClick')()
+    UQ_TEST_MOBILE_TAP_TOO_SOON = mobile.move ~= nil
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMobileTrackerMover:GetScript('OnClick')()
+""")
+check("dragging moves the panel and a later tap saves its place", rt.eval("""
+    UQ_TEST_MOBILE_MODE_KEPT
+        and UQ_TEST_MOBILE_MOVED_POINT[1] == 'TOPLEFT'
+        and UQ_TEST_MOBILE_MOVED_POINT[3] == 'BOTTOMLEFT'
+        and UQ_TEST_MOBILE_TAP_TOO_SOON
+        and UnrealQuest:GetModule('MobileTracker').move == nil
+        and not UnrealQuestMobileTrackerMover:IsShown()
+        and type(UnrealQuestDB.trackerMobileX) == 'number'
+        and type(UnrealQuestDB.trackerMobileY) == 'number'
+        and UnrealQuest:GetModule('MobileTracker'):GetReport().anchor == 'moved'
+        and UnrealQuest:GetModule('MobileTracker'):GetReport().moved == true
+"""))
+rt.execute("SlashCmdList.UNREALQUEST('tracker mobilereset')")
+check("/uq tracker mobilereset puts the panel back under the portrait", rt.eval("""
+    UnrealQuestDB.trackerMobileX == false
+        and UnrealQuestDB.trackerMobileY == false
+        and UnrealQuest:GetModule('MobileTracker'):GetReport().anchor ~= 'moved'
+"""))
+
+# With the mobile unrealUI the panel is a scalable edit-mode anchor; its
+# position lives in unrealUI's store, kept TOPLEFT.
+rt.execute("""
+    UQ_TEST_UUI_MOVERS, UQ_TEST_UUI_POS, UQ_TEST_UUI_UNLOCKED = {}, {}, false
+    UnrealUI = {
+        mobile = true, db = {},
+        RegisterMover = function(id, frame, options)
+            UQ_TEST_UUI_MOVERS[id] = { frame = frame, options = options }
+            return UQ_TEST_UUI_MOVERS[id]
+        end,
+        GetPosition = function(id) return UQ_TEST_UUI_POS[id] end,
+        SavePosition = function(id, point, relativePoint, x, y)
+            UQ_TEST_UUI_POS[id] = { point = point, relativePoint = relativePoint, x = x, y = y }
+            return true
+        end,
+        ReapplyMoverPosition = function(frame) return true end,
+        IsUnlocked = function() return UQ_TEST_UUI_UNLOCKED end,
+    }
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.followWaitUntil = nil
+    mobile.signature = nil
+    mobile:Refresh()
+""")
+check("with the mobile unrealUI the tracker is a scalable edit-mode anchor", rt.eval("""
+    UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'] ~= nil
+        and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].frame == UnrealQuestMobileTracker
+        and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.scalable == true
+        and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.label == 'Quest Tracker'
+        and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.default.point == 'TOPLEFT'
+        and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.visible() == true
+        and UnrealQuest:GetModule('MobileTracker'):GetReport().unrealUIAnchor == true
+"""))
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    UQ_TEST_UUI_UNLOCKED = true
+    UQ_TEST_UUI_CAN_MOVE_IN_EDIT = mobile:CanMove()
+    UQ_TEST_UUI_POS['unrealQuest.mobileTracker'] = { point = 'CENTER', relativePoint = 'CENTER', x = 0, y = 0 }
+    mobile:Refresh()
+    UQ_TEST_UUI_KEPT_IN_EDIT = UQ_TEST_UUI_POS['unrealQuest.mobileTracker'].point == 'CENTER'
+    UQ_TEST_UUI_UNLOCKED = false
+    mobile:Refresh()
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 100, 600
+    mobile:BeginMove(UQ_TEST_CLOCK)
+    mobile.move.held = nil
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.05
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 102, 601
+    mobile:WatchMove()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.05
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 130, 580
+    mobile:WatchMove()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMobileTrackerMover:GetScript('OnClick')()
+""")
+check("edit mode owns the anchor; outside it the point stays TOPLEFT and a hold-move saves there", rt.eval("""
+    UQ_TEST_UUI_CAN_MOVE_IN_EDIT == false
+        and UQ_TEST_UUI_KEPT_IN_EDIT
+        and UQ_TEST_UUI_POS['unrealQuest.mobileTracker'].point == 'TOPLEFT'
+        and UQ_TEST_UUI_POS['unrealQuest.mobileTracker'].relativePoint == 'TOPLEFT'
+        and UnrealQuestDB.trackerMobileX == false
+        and UnrealQuest:GetModule('MobileTracker').move == nil
+"""))
+rt.execute("""
+    UnrealUI = nil
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.hostMover, mobile.hostMoverTried, mobile.anchorTarget = false, false, nil
+    mobile:Refresh()
+""")
+
 # Objectives: a single-item counter is dropped, "+N" counts the other open
 # ones, a change is highlighted for 3 s and long text wraps.
 rt.execute("""
@@ -23699,20 +24074,20 @@ rt.execute("""
     drawer:Select(UnrealQuest:GetModule('QuestState'):GetQuestByTitle('Wolves Across the Border'), 'card')
     drawer:Refresh()
 """)
-check("a selected quest opens in its frame: chevron down, its map point before the title, no bullet on its objectives", rt.eval("""(function()
+check("a selected quest opens in its frame: chevron down, its map number before the title, no bullet on its objectives", rt.eval("""(function()
     local row = UnrealQuestMapDrawerRow2
     local line = row.unrealQuestObjectives[1]
-    local dot = row.unrealQuestDot
-    local red, green, blue = UnrealQuest.GetQuestColor('wolvesacrosstheborder')
-    local point = dot.points and dot.points[1]
+    local badge = row.unrealQuestNumber
+    local circle = badge and badge.circle
+    local point = circle and circle.points and circle.points[1]
     return string.find(row.unrealQuestChevron.path, 'Arrow_Down', 1, true) ~= nil
         and not row.unrealQuestGlow.C:IsShown() and row.unrealQuestSlices.C:IsShown()
         and math.abs(row.unrealQuestTitle.color[1] - 0.95) < 0.01
-        and dot:IsShown() and dot.unrealQuestArtPiece == 'dot'
-        and math.abs(dot:GetWidth() - UnrealQuest.Client.MAP_DRAWER.TITLE_DOT
+        and row.unrealQuestDot == nil
+        and circle:IsShown() and badge.glyph:IsShown()
+        and math.abs(circle:GetWidth() - UnrealQuest.Client.MAP_DRAWER.QUEST_NUMBER
             * UnrealQuest:GetModule('MapDrawer').s) < 0.01
-        and string.find(dot.path or '', 'QuestDot', 1, true) ~= nil
-        and dot.vertex[1] == red and dot.vertex[2] == green and dot.vertex[3] == blue
+        and string.find(badge.glyph.path or '', 'QuestPOINumbers', 1, true) ~= nil
         and point ~= nil and point[2] == row.unrealQuestTitle and point[4] < 0
         and line.text:IsShown() and line.bullet == nil and line.barBack == nil
 end)()"""))
@@ -24809,7 +25184,9 @@ check("the World map title has a 7px top margin", rt.eval("""(function()
             break
         end
     end
-    local previous = UnrealQuestSettingsTrackerHideUnstartedQuests
+    -- The last tracker row is the nearest-first checkbox, under the
+    -- unstarted-quest one.
+    local previous = UnrealQuestSettingsTrackerNearestFirst
     return heading ~= nil and heading.point ~= nil
         and previous ~= nil and previous.point ~= nil
         and heading.point[5] == previous.point[5] - 25

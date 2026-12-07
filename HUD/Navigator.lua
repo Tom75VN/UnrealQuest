@@ -587,6 +587,140 @@ function Navigator:FindNearestTarget(areaId, playerU, playerV,
     return best
 end
 
+-- Candidate collection is the expensive half. Rebuild only when one of its
+-- exact inputs changes; choosing the nearest cached coordinate still runs at
+-- the full 0.25s context cadence. Shared by the arrow and by the tracker's
+-- nearest-first order, so both read the same nodes.
+function Navigator:EnsureScene(areaId, config)
+    local dependenciesChanged = self.scene and self.scene.areaId == areaId
+        and self:SceneDependenciesChanged(WorldMapPins(), config)
+    if self.sceneDirty or not self.scene or self.scene.areaId ~= areaId
+        or dependenciesChanged then
+        return self:BuildTargetScene(areaId)
+    end
+    return true
+end
+
+-- Quest distances for the tracker ---------------------------------------------
+--
+-- The tracker's nearest-first order (Quest/TrackerFrame.lua) asks how far each
+-- quest is from the player: the distance in yards to its nearest node in the
+-- current zone, measured exactly as FindNearestTarget measures it -- still-
+-- needed objective nodes for a quest in progress, its turn-in for a complete
+-- one. So in automatic following the quest the arrow points at is the quest at
+-- the top of the tracker.
+--
+-- Independent of the arrow itself: the navigator may be switched off or this
+-- client may refuse the rotation, and the order still works. A quest with no
+-- node in the current zone is simply absent from the answer.
+--
+-- Throttled to one measure per DISTANCE_INTERVAL: the tracker refreshes every
+-- 0.4s and a row order that reshuffles faster than the player can read it is
+-- worse than one a second late. A rebuilt scene drops the cache at once.
+local DISTANCE_INTERVAL = 1
+
+Navigator.distances = nil
+Navigator.distancesAt = nil
+Navigator.distancesBuild = nil
+Navigator.distancesWhy = nil
+
+function Navigator:MeasureQuestDistances()
+    local now = Client.Now()
+    if self.distancesAt and now and now - self.distancesAt < DISTANCE_INTERVAL
+        and self.distancesBuild == self.sceneBuilds and not self.sceneDirty then
+        return self.distances, self.distancesWhy
+    end
+    local distances, why = self:ComputeQuestDistances()
+    self.distances = distances
+    self.distancesWhy = why
+    self.distancesAt = now
+    self.distancesBuild = self.sceneBuilds
+    return distances, why
+end
+
+function Navigator:ComputeQuestDistances()
+    local mapContext = MapContext()
+    local questTarget = QuestTarget()
+    if not mapContext or not questTarget then
+        return nil, "noMapContext"
+    end
+    local areaId, _, why = mapContext:GetCurrentZoneView()
+    if not areaId then
+        return nil, why or "noZoneView"
+    end
+    local eastPerPercent, southPerPercent = questTarget:ToYards(areaId, 1, 1)
+    if not eastPerPercent or not southPerPercent then
+        return nil, "noZoneDimensions"
+    end
+    local built, sceneWhy = self:EnsureScene(areaId, Config())
+    if not built then
+        return nil, sceneWhy or "questSceneUnavailable"
+    end
+    local playerU, playerV = Client.GetPlayerMapPosition("player")
+    if type(playerU) ~= "number" or type(playerV) ~= "number" then
+        return nil, "playerNotOnView"
+    end
+    local playerX = playerU * 100
+    local playerY = playerV * 100
+
+    -- Squared yards per quest key while measuring; square-rooted once at the
+    -- end so the caller compares plain yards against its margin.
+    local nearest = {}
+    local function Consider(quest, point)
+        local key = quest and quest.titleKey
+        if not key or type(point) ~= "table" or type(point.x) ~= "number"
+            or type(point.y) ~= "number" then
+            return
+        end
+        local east = (point.x - playerX) * eastPerPercent
+        local south = (point.y - playerY) * southPerPercent
+        local distanceSquared = east * east + south * south
+        local best = nearest[key]
+        if not best or distanceSquared < best then
+            nearest[key] = distanceSquared
+        end
+    end
+
+    local scene = self.scene
+    local groupIndex = 1
+    local groupTotal = table.getn(scene.groups)
+    while groupIndex <= groupTotal do
+        local group = scene.groups[groupIndex]
+        local locations = group.locations
+        local locationIndex = 1
+        local locationTotal = table.getn(locations)
+        while locationIndex <= locationTotal do
+            Consider(group.quest, locations[locationIndex])
+            locationIndex = locationIndex + 1
+        end
+        groupIndex = groupIndex + 1
+    end
+    -- A turn-in counts only for a quest that is complete, the same rule
+    -- FindNearestTarget applies: a future ender is not where the work is.
+    local turnInIndex = 1
+    local turnInTotal = table.getn(scene.turnIns)
+    while turnInIndex <= turnInTotal do
+        local point = scene.turnIns[turnInIndex]
+        local pointQuests = point and point.quests or {}
+        local pointQuestIndex = 1
+        local pointQuestTotal = table.getn(pointQuests)
+        while pointQuestIndex <= pointQuestTotal do
+            local candidate = pointQuests[pointQuestIndex]
+            if candidate and candidate.isComplete == 1 then
+                Consider(candidate, point)
+            end
+            pointQuestIndex = pointQuestIndex + 1
+        end
+        turnInIndex = turnInIndex + 1
+    end
+
+    local yards = {}
+    for key, distanceSquared in pairs(nearest) do
+        yards[key] = math.sqrt(distanceSquared)
+    end
+    return yards
+end
+
 function Navigator:RefreshContext()
     self.context = nil
     self:RegisterHostMover()
@@ -627,18 +761,10 @@ function Navigator:RefreshContext()
         return
     end
 
-    -- Candidate collection is the expensive half. Rebuild only when one of its
-    -- exact inputs changes; choosing the nearest cached coordinate still runs
-    -- at the full 0.25s context cadence.
-    local dependenciesChanged = self.scene and self.scene.areaId == areaId
-        and self:SceneDependenciesChanged(WorldMapPins(), config)
-    if self.sceneDirty or not self.scene or self.scene.areaId ~= areaId
-        or dependenciesChanged then
-        local built, sceneWhy = self:BuildTargetScene(areaId)
-        if not built then
-            self.contextReason = sceneWhy or "questSceneUnavailable"
-            return
-        end
+    local built, sceneWhy = self:EnsureScene(areaId, config)
+    if not built then
+        self.contextReason = sceneWhy or "questSceneUnavailable"
+        return
     end
 
     -- The target order depends on the player's position, unlike the old
@@ -1131,6 +1257,31 @@ function Navigator:OnInit()
 end
 
 function Navigator:OnEnable()
+    -- Quest additions, removals, completion and target-changing objective
+    -- updates can change the nearest node. Registered ahead of the feature
+    -- gate below: the tracker's nearest-first order reads the same cached
+    -- scene (MeasureQuestDistances) even when the arrow is compiled out, and
+    -- would otherwise keep measuring a scene that no longer matches the log.
+    -- Wake immediately when the arrow's jobs exist; dependency polling remains
+    -- the correctness mechanism for bag and visibility changes that have no
+    -- reliable event.
+    local questState = QuestState()
+    if questState then
+        questState:AddListener(function(event, quest, targetsChanged)
+            -- Progress counters are rendered by the tracker and tooltips, but
+            -- do not move the static scene the navigator searches. Rebuild
+            -- only when the target identity or completion state changed.
+            if event ~= "QUEST_OBJECTIVES_CHANGED" or targetsChanged then
+                Navigator.sceneDirty = true
+                local driver = Navigator.jobsScheduled and UQ:GetModule("Driver")
+                if driver then
+                    driver:Wake("nav.context")
+                    driver:Wake("nav.arrow")
+                end
+            end
+        end)
+    end
+
     if not UQ:IsFeatureEnabled("mainQuestWaypoint") then
         -- The expensive half of the disable: without this the driver would run
         -- nav.arrow at 20Hz forever for a widget that is never shown. Nothing
@@ -1177,25 +1328,7 @@ function Navigator:OnEnable()
     driver:Schedule("nav.diagnostics", 5, function()
         Navigator:RecordDiagnostics()
     end)
-
-    -- Quest additions, removals, completion and target-changing objective
-    -- updates can change the nearest node. Wake immediately when the model
-    -- notices one; dependency polling remains the correctness mechanism for
-    -- bag and visibility changes that have no reliable event.
-    local questState = QuestState()
-    if questState then
-        questState:AddListener(function(event, quest, targetsChanged)
-            -- Progress counters are rendered by the tracker and tooltips, but
-            -- do not move the static scene the navigator searches. Rebuild
-            -- only when the target identity or completion state changed.
-            if event ~= "QUEST_OBJECTIVES_CHANGED" or targetsChanged then
-                Navigator.sceneDirty = true
-                driver:Wake("nav.context")
-                driver:Wake("nav.arrow")
-            end
-        end)
-    end
-
+    Navigator.jobsScheduled = true
 
     -- Following changes alter the eligible target even when the quest scene
     -- itself did not change. Wake both halves immediately so the tracker and

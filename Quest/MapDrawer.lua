@@ -12,7 +12,8 @@ While it is active it stands in for that map copy (TrackerFrame:ShowMapCopy).
              each time the map opens)
   expanded   the drawer: the quests of the zone the map shows, Quest Journal
              (no zone choice: always the map's zone, user request 2026-11-29);
-             the default when the HUD tracker opens the map
+             the default when the HUD tracker or a "Show on Map" button
+             opens the map, that quest followed and lit
              (MapDrawer:ExpandOnShow)
   filters    stock map only: a "Filters" button on the same line, right,
              listing the map filters unrealMap's Layers menu carries there
@@ -28,7 +29,7 @@ rest (WorldMapPins:SetExternalQuestHover, the desktop tracker-row hover); a
 tap on it again turns the light off and never unfollows (nothing on the map
 does, user request 2026-11-30). A row tap never moves the map nor closes the drawer (it
 did from an open row's objectives, user report 2026-11-29). Rows look like
-the mobile tracker's quest cards: "[level] title" and a chevron; the followed
+the mobile tracker's quest cards: the map marker number, "[level] title" and a chevron; the followed
 quest on the gold-barred highlight, its objectives always open. An open row
 lists ring/check objectives.
 A marker tap opens a compact card with the marker's tooltip lines and, for a
@@ -728,15 +729,15 @@ function MapDrawer:GetRow(index)
     row.unrealQuestTitle = Client.AddMapDrawerText(row, "GameFontNormal", "LEFT")
     Client.PlaceMapDrawerObject(row.unrealQuestTitle, "LEFT", row, "TOPLEFT",
         Scaled(spec.TITLE_X), -Scaled(spec.ROW_HEIGHT) / 2)
-    -- The quest's map point before its title, on the title's middle (the
-    -- title is fitted to one line).
-    local dot = Client.AddMapDrawerTexture(row, "ARTWORK", nil)
-    if dot then
-        Client.SetObjectSize(dot, Scaled(spec.TITLE_DOT), Scaled(spec.TITLE_DOT))
-        Client.PlaceMapDrawerObject(dot, "CENTER", row.unrealQuestTitle, "LEFT",
-            Scaled(spec.TITLE_DOT_X - spec.TITLE_X), 0)
+    -- The quest's map marker number before its title, on the title's middle
+    -- (the title is fitted to one line): the same badge the map draws, in
+    -- place of the coloured map point (user request 2026-12-07).
+    local badge = Client.AddMapDrawerQuestNumber(row, Scaled(spec.QUEST_NUMBER))
+    if badge then
+        Client.PlaceMapDrawerObject(badge.circle, "CENTER", row.unrealQuestTitle, "LEFT",
+            Scaled(spec.QUEST_NUMBER_X - spec.TITLE_X), 0)
     end
-    row.unrealQuestDot = dot
+    row.unrealQuestNumber = badge
     local chevron = Client.CreateMobileTrackerArt(row, "OVERLAY", "Arrow_Right")
     if chevron then
         Client.SetObjectSize(chevron, Scaled(spec.CHEVRON), Scaled(spec.CHEVRON))
@@ -988,7 +989,7 @@ function MapDrawer:DrawRow(index, entry, top)
         ShowSlices(row.unrealQuestSlices, false)
         ShowSlices(row.unrealQuestGlow, false)
         Client.HideObject(row.unrealQuestChevron)
-        Client.SetMobileTrackerBullet(row.unrealQuestDot, nil, nil)
+        Client.SetMapDrawerQuestNumber(row.unrealQuestNumber, nil)
         Client.PlaceMapDrawerObject(row.unrealQuestTitle, "LEFT", row, "TOPLEFT",
             Scaled(spec.HEADER_X), -titleHeight / 2)
         Client.SetMapDrawerText(row.unrealQuestTitle, entry.title or entry.label, Color("gold"),
@@ -1024,14 +1025,10 @@ function MapDrawer:DrawRow(index, entry, top)
     -- line, which SettleTitle reads to fit it narrower.
     row.unrealQuestTitleKey = entry.titleKey
     row.unrealQuestTitleLine = entry.titleLine
-    -- The quest's point as the map draws it, before its name: the map's dot
-    -- in the quest's palette colour (user request 2026-11-29).
-    local dot = nil
-    if quest then
-        local red, green, blue = UQ.GetQuestColor(quest)
-        dot = { red, green, blue }
-    end
-    Client.SetMobileTrackerBullet(row.unrealQuestDot, dot and "open" or nil, dot)
+    -- Its map marker number (the quest's place in the whole log), in the
+    -- marker's states: active when followed, emerald when complete.
+    Client.SetMapDrawerQuestNumber(row.unrealQuestNumber, quest and entry.number or nil,
+        followed, quest and quest.isComplete == 1)
 
     local used = 0
     if open then
@@ -1451,10 +1448,7 @@ function MapDrawer:OpenJournal(quest)
             return
         end
     end
-    if quest and type(quest.index) == "number" then
-        Client.SelectQuestLogEntry(quest.index)
-    end
-    Client.OpenQuestLog()
+    Client.OpenQuestLogEntry(quest and quest.index)
 end
 
 -- The card -------------------------------------------------------------------------
@@ -1996,25 +1990,45 @@ function MapDrawer:OnMapShown()
         self.expanded = false
         self.scroll = 1
     end
-    local asked = self.expandAskedAt
-    self.expandAskedAt = nil
+    local asked, askedKey = self.expandAskedAt, self.expandAskedKey
+    self.expandAskedAt, self.expandAskedKey = nil, nil
     if asked and now - asked <= EXPAND_REQUEST_LIFE then
         self.expanded = true
         self.scroll = 1
+        local state = UQ:GetModule("QuestState")
+        local quest = askedKey and state and state:GetQuest(askedKey)
+        if quest then
+            self:Select(quest, "showOnMap")
+        end
     end
     self.signature = nil
     self:Refresh()
 end
 
 -- The next map show starts with the drawer open: the map was asked for from
--- the HUD tracker (user request 2026-11-29). A map the drawer still reads as
--- open opens it at once.
-function MapDrawer:ExpandOnShow()
+-- the HUD tracker (user request 2026-11-29) or a "Show on Map" button. With
+-- `quest`, that quest is followed (never unfollowed: a followed one stays as
+-- it is) and its row lit, as a drawer row tap (user request 2026-12-07).
+-- A map the drawer still reads as open opens it at once. Desktop: nothing.
+function MapDrawer:ExpandOnShow(quest)
+    if not self:IsActive() then
+        return
+    end
+    if quest and quest.titleKey and not IsFollowed(quest) then
+        local clicks = UQ:GetModule("QuestClicks")
+        if clicks then
+            clicks:Select(quest, "showOnMap")
+        end
+    end
     if self.open then
         self.scroll = 1
+        if quest and quest.titleKey then
+            self:Select(quest, "showOnMap")
+        end
         self:SetExpanded(true)
     else
         self.expandAskedAt = Client.Now() or 0
+        self.expandAskedKey = quest and quest.titleKey or nil
     end
 end
 

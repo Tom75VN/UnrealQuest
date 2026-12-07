@@ -176,6 +176,20 @@ STRINGS.update({
     "Можно сдать",
     "可以交付",
 ),
+# The mobile tracker's anchor in unrealUI's edit mode.
+"MOVER_LABEL_MOBILE_TRACKER": (
+    "Quest Tracker",
+    "Suivi de quetes",
+    "Трекер заданий",
+    "任务追踪器",
+),
+# The bar shown while the mobile tracker is being moved (after a hold on it).
+"MOBILE_TRACKER_MOVE_HINT": (
+    "Drag to move the tracker, tap to finish",
+    "Glissez pour deplacer le suivi, touchez pour terminer",
+    "Перетащите трекер, нажмите для завершения",
+    "拖动以移动追踪器，点击完成",
+),
 "MOBILE_TRACKER_JOURNAL": (
     "Open Journal",
     "Ouvrir le journal",
@@ -1293,6 +1307,12 @@ STRINGS.update({
     "Afficher les barres de progression des objectifs",
     "Показывать полосы прогресса заданий",
     "显示目标进度条",
+),
+"SETTINGS_TRACKER_NEAREST_FIRST": (
+    "Nearest quests first",
+    "Quetes les plus proches en premier",
+    "Сначала ближайшие задания",
+    "最近的任务优先",
 ),
 "SETTINGS_MINIMAP_CLAMP": (
     "Clamp off-view minimap markers to the edge",

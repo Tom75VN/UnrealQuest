@@ -67,8 +67,10 @@ local HELP_KEYS = {
     "CMD_HELP_TRACKER_OBJECTIVES",
     "CMD_HELP_TRACKER_ZONES",
     "CMD_HELP_TRACKER_RECENT",
+    "CMD_HELP_TRACKER_NEAREST",
     "CMD_HELP_TRACKER_ITEMS",
     "CMD_HELP_TRACKER_MOBILE",
+    "CMD_HELP_TRACKER_MOBILERESET",
     "CMD_HELP_TRACKER_JOURNAL",
     "CMD_HELP_TRACKER_WIDTH",
     "CMD_HELP_TRACKER_HEIGHT",
@@ -1422,6 +1424,14 @@ local function ShowTracker(argument)
         Line(UQ.L("CMD_TRACKER_RECENT_SET",
             lift and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
         return
+    elseif command == "nearest" then
+        local nearest = not (config:Get("trackerNearestFirst") and true or false)
+        config:Set("trackerNearestFirst", nearest)
+        tracker.dirty = true
+        tracker:Refresh()
+        Line(UQ.L("CMD_TRACKER_NEAREST_SET",
+            nearest and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
+        return
     elseif command == "items" then
         local shown = not (config:Get("trackerItemButtons") and true or false)
         config:Set("trackerItemButtons", shown)
@@ -1440,6 +1450,19 @@ local function ShowTracker(argument)
         end
         Line(UQ.L("CMD_TRACKER_MOBILE_SET",
             compact and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
+        if not Client.IsMobile() then
+            Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
+        end
+        return
+    elseif command == "mobilereset" then
+        local mobile = UQ:GetModule("MobileTracker")
+        if mobile then
+            mobile:ResetPosition()
+        else
+            config:Set("trackerMobileX", false)
+            config:Set("trackerMobileY", false)
+        end
+        Line(UQ.L("CMD_TRACKER_MOBILE_RESET"))
         if not Client.IsMobile() then
             Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
         end
@@ -1534,6 +1557,7 @@ local function ShowTracker(argument)
         .. " zones=" .. (report.groupByZone and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF"))
         .. " curzone=" .. (report.currentZoneOnly and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF"))
         .. " recent=" .. (report.recentFirst and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF"))
+        .. " nearest=" .. (report.nearestFirst and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF"))
         .. " items=" .. (report.itemButtons and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF"))
         -- Diagnostic tokens, deliberately untranslated: the zone the filter
         -- settled on, which of MapContext:GetStandingZone's routes produced it

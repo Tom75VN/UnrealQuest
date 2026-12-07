@@ -51,10 +51,16 @@ BagItems.available = nil
 BagItems.token = 0
 BagItems.cycles = 0
 BagItems.lastCycleAt = nil
+BagItems.listeners = {}
 
 local staging = nil
 local cursor = nil
 local stagingReadable = false
+
+-- Called after a cycle that changed the carried set or its availability.
+function BagItems:AddListener(listener)
+    table.insert(self.listeners, listener)
+end
 
 local function SetsDiffer(left, right)
     local key
@@ -125,6 +131,7 @@ function BagItems:ScanSlice()
         return
     end
 
+    local token, available = self.token, self.available
     if stagingReadable then
         if SetsDiffer(self.carried, staging) then
             self.token = self.token + 1
@@ -143,6 +150,15 @@ function BagItems:ScanSlice()
     staging = nil
     cursor = nil
     stagingReadable = false
+
+    if self.token ~= token or self.available ~= available then
+        local index = 1
+        local total = table.getn(self.listeners)
+        while index <= total do
+            self.listeners[index]()
+            index = index + 1
+        end
+    end
 end
 
 -- Restarts the cycle so the next tick reads bag 0 again. Used by the

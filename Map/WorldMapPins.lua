@@ -8,7 +8,8 @@ Scope is intentionally narrow and evidence-bounded:
     every still-possible same-title candidate;
   * only direct coordinates in the player's uniquely resolved current area;
   * only while GetPlayerMapPosition confirms that area is the selected view;
-  * no child-area transforms, continent projection, minimap or waypoint arrow.
+  * no child-area transforms, minimap or waypoint arrow; a continent view
+    draws only numbers and ready "?" (RefreshContinent, Map/ContinentPins.lua).
 
 Nearby objective locations are merged into rounded contour areas; a completed
 quest uses green. Invisible pooled Buttons over the original 2.5-percent cells
@@ -5411,6 +5412,10 @@ function WorldMapPins:Refresh()
     -- ask for the player's own zone -- both measure from the player's
     -- position, which a foreign view cannot supply. See MapContext.
     local areaId, report, viewReason = mapContext:GetViewedZone()
+    if not areaId and viewReason == "continentView"
+        and self:RefreshContinent(mapContext, questState, report) then
+        return
+    end
     if not areaId then
         HideAllPools()
         self.dirty = true
@@ -5731,6 +5736,8 @@ function WorldMapPins:Refresh()
                         pin.unrealQuestQuest = quest
                         local labeled = Client.SetWorldMapQuestNumber(
                             pin, questIndex, isMain)
+                        -- Full size on a zone map, whatever a continent set.
+                        Client.SetWorldMapPinUnzoomedScale(pin, nil)
                         if labeled and mapContext:PlaceOnWorldMap(pin, markerX, markerY) then
                             markerPin = pin
                             markerIndex = markerIndex + 1
@@ -6137,6 +6144,107 @@ end
 -- Where the quests currently in the log get handed in, in this area.
 function WorldMapPins:CollectTurnIns(database, quests, areaId, config)
     return CollectTurnInPoints(database, quests, areaId, ShowInProgressTurnIns(), config)
+end
+
+-- Ready-to-hand-in points only, whatever showInProgressTurnIns says.
+function WorldMapPins:CollectReadyTurnIns(database, quests, areaId, config)
+    return CollectTurnInPoints(database, quests, areaId, false, config)
+end
+
+-- Continent view (Map/ContinentPins.lua builds the scene): numbered POIs and
+-- ready "?" only, in the same pools as a zone map so hover, click-to-follow,
+-- focus and the followed ring behave identically. Returns false when there is
+-- no continent to draw, and Refresh then hides everything as before. The
+-- cosmic (whole world) layer, continent 0, is drawn the same way.
+function WorldMapPins:RefreshContinent(mapContext, questState, report)
+    local continentPins = UQ:GetModule("ContinentPins")
+    local view = continentPins and mapContext:GetViewedContinent()
+    if not view and continentPins and report and report.continent == 0 then
+        continentPins:CosmicOrder()
+        view = continentPins:GetCosmicView()
+    end
+    if not view then
+        return false
+    end
+    -- The cosmic projection's axis order joins the key, so a world map opened
+    -- before the client could answer is rebuilt once it can.
+    local signature = "continent|" .. tostring(view.continent)
+        .. "|" .. tostring(table.getn(view.areaIds))
+        .. "|" .. tostring(continentPins.cosmicOrder)
+    if self.pendingSceneDirty then
+        self.pendingSceneDirty = false
+        self.dirty = true
+    end
+    if not self.dirty and signature == self.lastSignature then
+        self:MarkPass("reapply:continent")
+        self:ReapplyVisiblePools()
+        return true
+    end
+    -- Clears every zone layer and any held hover; the pools used below are
+    -- refilled from slot 1.
+    self.poolsHidden = false
+    HideAllPools()
+    self.poolsHidden = false
+    self.dirty = false
+    self.lastSignature = signature
+    self.objectiveDotsMode = false
+    local config = UQ:GetModule("Config")
+    local mainQuest = UQ:IsFeatureEnabled("mainQuestWaypoint") and MainQuest() or nil
+    local quests = questState:GetOrderedQuests()
+    local numbers, turnIns = continentPins:BuildScene(self, view, quests, config)
+
+    local markerIndex = 1
+    local index = 1
+    local total = table.getn(numbers)
+    while index <= total and markerIndex <= MAX_MARKERS do
+        local entry = numbers[index]
+        local pin = self:GetPin(markerIndex)
+        if pin then
+            local isMain = mainQuest and mainQuest:IsMain(entry.quest.titleKey) or false
+            pin.unrealQuestQuest = entry.quest
+            local labeled = Client.SetWorldMapQuestNumber(pin, entry.number, isMain)
+            -- Smaller while the map is not zoomed (user request 2026-12-07);
+            -- the "?" keeps its size.
+            Client.SetWorldMapPinUnzoomedScale(pin, continentPins.NUMBER_SCALE)
+            if labeled and mapContext:PlaceOnWorldMap(pin, entry.x, entry.y) then
+                markerIndex = markerIndex + 1
+            else
+                pin.unrealQuestQuest = nil
+                Client.HideObject(pin)
+            end
+        end
+        index = index + 1
+    end
+
+    local turnInIndex = 1
+    index = 1
+    total = table.getn(turnIns)
+    while index <= total and turnInIndex <= MAX_TURNIN_MARKERS do
+        local entry = turnIns[index]
+        local pin = self:GetTurnInPin(turnInIndex)
+        if pin then
+            pin.unrealQuestTurnIn = entry.point
+            Client.SetWorldMapPinTexture(pin, Client.COMPLETE_QUEST_TEXTURE)
+            if mapContext:PlaceOnWorldMap(pin, entry.x, entry.y) then
+                turnInIndex = turnInIndex + 1
+            else
+                Client.HideObject(pin)
+            end
+        end
+        index = index + 1
+    end
+
+    self.patrolSceneUnitIds = {}
+    self.visibleCount = HidePoolFrom(self.pool, markerIndex)
+    self.turnInVisibleCount = HidePoolFrom(self.turnInPool, turnInIndex)
+    self:RefreshDotBordersAndFollowedTurnIns()
+    self:MarkPass("rebuild:continent")
+    self:MarkSettling()
+    self.lastGameUIHidden = Client.IsWorldMapOpen()
+    self.lastCanvasWidth, self.lastCanvasHeight = Client.GetWorldMapCanvasSize()
+    self.lastZoomMove = Client.GetWorldMapZoom().version
+    self.lastZoomScale = Client.GetWorldMapZoom().zoom
+    return true
 end
 
 -- The complete bag dependency of the quest target scene. Only obj.IR use

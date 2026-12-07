@@ -771,6 +771,11 @@ STRINGS = {
     "remontée de la quête qui vient d'avancer : %s",
     "подъём задания с новым прогрессом: %s",
     "将刚有进展的任务置顶：%s"),
+"CMD_TRACKER_NEAREST_SET": (
+    "tracker lists the nearest quests first %s",
+    "quetes les plus proches en premier : %s",
+    "ближайшие задания первыми: %s",
+    "最近的任务优先：%s"),
 "CMD_TRACKER_ITEMS_SET": (
     "tracker quest item buttons %s",
     "boutons d'objet de quête du suivi : %s",
@@ -781,6 +786,11 @@ STRINGS = {
     "suivi compact mobile : %s",
     "компактный мобильный трекер: %s",
     "紧凑移动端追踪器：%s"),
+"CMD_TRACKER_MOBILE_RESET": (
+    "mobile tracker back under the player portrait",
+    "suivi mobile replace sous le portrait du joueur",
+    "мобильный трекер возвращён под портрет игрока",
+    "移动端追踪器已放回玩家头像下方"),
 "CMD_TRACKER_MOBILE_DESKTOP_NOTE": (
     "it only appears on the mobile client",
     "il n'apparaît que sur le client mobile",

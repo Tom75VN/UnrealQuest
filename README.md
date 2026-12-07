@@ -252,7 +252,7 @@ Everything is picked from the tracker's spyglass menu and shown on both maps.
 
 ## Version
 
-Current release: **0.7.2**
+Current release: **0.7.3**
 
 ## License
 
