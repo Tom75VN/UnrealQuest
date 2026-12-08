@@ -156,6 +156,17 @@ function Client.Now()
     return nil
 end
 
+-- Lua heap in KB, for the frame trace only (a drop between two frames is a
+-- garbage collection). gcinfo: cpuprofile.heap_readers.v1, BEHAVIOR_VERIFIED
+-- (returned 167869 on the device, 2026-10-04).
+function Client.GetLuaMemoryKB()
+    local ok, value = Call0("gcinfo")
+    if ok and type(value) == "number" then
+        return value
+    end
+    return nil
+end
+
 -- Events --------------------------------------------------------------------
 -- No quest-related event has any record in the runtime compatibility database
 -- and the client's own API reference does not document event names at all.
@@ -2125,7 +2136,7 @@ function Client.DetachHiddenWorldMapFrame(frame)
         and (frame.unrealQuestWorldMapMarker or frame.unrealQuestWorldMapLayer)
         and not frame.unrealQuestDetached then
         pcall(frame.ClearAllPoints, frame)
-        frame.unrealQuestDetached = true
+        Client.MarkWorldMapFrameDetached(frame)
     end
 end
 
@@ -2262,6 +2273,7 @@ function Client.SetWorldMapPinColor(frame, red, green, blue)
     if not texture then
         return false
     end
+    frame.unrealQuestPinRed = nil
     if type(texture.SetVertexColor) == "function" then
         local ok = pcall(texture.SetVertexColor, texture, red or 1, green or 0.8, blue or 0)
         return ok and true or false
@@ -2498,7 +2510,7 @@ function Client.DetachWorldMapPin(frame)
     if Client.worldMapDetachOffView and not frame.unrealQuestDetached
         and frame ~= Client.worldMapPressedPin then
         frame:ClearAllPoints()
-        frame.unrealQuestDetached = true
+        Client.MarkWorldMapFrameDetached(frame)
     end
 end
 
@@ -2788,7 +2800,7 @@ function Client.ReapplyWorldMapStrokeLayer()
     end
     if type(worldMapStrokeLayer.SetAllPoints) == "function" then
         pcall(worldMapStrokeLayer.SetAllPoints, worldMapStrokeLayer, canvas)
-        worldMapStrokeLayer.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(worldMapStrokeLayer)
     end
     Client.KeepAboveWorldMapCanvas(worldMapStrokeLayer, canvas)
     if type(worldMapStrokeLayer.Show) == "function"
@@ -3087,7 +3099,7 @@ function Client.ReapplyWorldMapAreaGroup(group)
     if not group or not canvas then return false end
     if type(group.SetAllPoints) == "function" then
         pcall(group.SetAllPoints, group, canvas)
-        group.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(group)
     end
     Client.KeepAboveWorldMapCanvas(group, canvas)
     if type(group.Show) ~= "function" then return false end
@@ -3220,7 +3232,7 @@ function Client.PositionWorldMapPin(frame, x, y)
     end
     local multiplier, inView = Client.WorldMapPinZoom(frame, x, y)
     if not inView and Client.worldMapDetachOffView then
-        frame.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(frame)
         if not pcall(Client.DetachWorldMapPin, frame) then
             return false
         end
@@ -3236,7 +3248,7 @@ function Client.PositionWorldMapPin(frame, x, y)
         if not pointOk then
             return false
         end
-        frame.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(frame)
     end
     -- A hover-suppressed marker still takes its point, so nothing about its
     -- placement drifts while it is withheld; only the Show is skipped. So
@@ -3338,7 +3350,7 @@ local function ReapplyOneWorldMapPin(frame, canvas, width, height)
             end
             return
         end
-        frame.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(frame)
         Client.DetachWorldMapPin(frame)
     else
         local offsetX = x * width * multiplier
@@ -3349,7 +3361,7 @@ local function ReapplyOneWorldMapPin(frame, canvas, width, height)
         end
         frame:ClearAllPoints()
         frame:SetPoint("CENTER", canvas, "TOPLEFT", offsetX, offsetY)
-        frame.unrealQuestDetached = nil
+        Client.MarkWorldMapFrameAnchored(frame)
     end
     -- Same rule as Client.PositionWorldMapPin: a suppressed marker still takes
     -- its point, only the Show is withheld; likewise out of the zoomed view.
@@ -3451,30 +3463,61 @@ end
 -- reparenting holder: SetParent is documented but unverified on this client.
 Client.worldMapMarkerFrames = {}
 
+-- The registered frames that are not detached, in no order: every shown one is
+-- among them (only hidden frames are detached), so the hide pass walks this
+-- instead of every marker ever created. Each frame keeps its slot, and the two
+-- functions below are the only writers of `unrealQuestDetached`.
+Client.worldMapAnchoredFrames = {}
+
+function Client.MarkWorldMapFrameAnchored(frame)
+    frame.unrealQuestDetached = nil
+    if not frame.unrealQuestAnchorSlot
+        and (frame.unrealQuestWorldMapMarker or frame.unrealQuestWorldMapLayer) then
+        local list = Client.worldMapAnchoredFrames
+        table.insert(list, frame)
+        frame.unrealQuestAnchorSlot = table.getn(list)
+    end
+end
+
+function Client.MarkWorldMapFrameDetached(frame)
+    frame.unrealQuestDetached = true
+    local slot = frame.unrealQuestAnchorSlot
+    if not slot then
+        return
+    end
+    -- The last entry takes the freed slot.
+    local list = Client.worldMapAnchoredFrames
+    local last = table.remove(list)
+    if last ~= frame then
+        list[slot] = last
+        last.unrealQuestAnchorSlot = slot
+    end
+    frame.unrealQuestAnchorSlot = nil
+end
+
 function Client.RegisterWorldMapMarkerFrame(frame)
     table.insert(Client.worldMapMarkerFrames, frame)
+    Client.MarkWorldMapFrameAnchored(frame)
     if Client.worldMapMarkersHidden and type(frame.Hide) == "function" then
         pcall(frame.Hide, frame)
     end
 end
 
-function Client.HideWorldMapMarkerFrames(frames, first, total)
-    local index = first
-    while index <= total do
+function Client.HideWorldMapMarkerFrames(frames, last)
+    local index = last
+    while index >= 1 do
         Client.worldMapMarkerHideAt = index
         local frame = frames[index]
         if frame == Client.worldMapPressedPin then
             -- Kept for its release, as Client.HideObject does.
             Client.SetWorldMapPinShown(frame, false)
-        elseif not frame.unrealQuestDetached then
-            -- A detached frame is already hidden (only hidden frames are
-            -- detached), so most of the pool costs nothing here.
+        else
             frame:Hide()
             -- Un-anchored too, or the hidden frames still cost every drag
             -- frame; the restore places what it shows.
             Client.DetachHiddenWorldMapFrame(frame)
         end
-        index = index + 1
+        index = index - 1
     end
 end
 
@@ -3491,7 +3534,7 @@ function Client.StripWorldMapMarkerFrames()
         local frame = frames[index]
         pcall(frame.Hide, frame)
         pcall(frame.ClearAllPoints, frame)
-        frame.unrealQuestDetached = true
+        Client.MarkWorldMapFrameDetached(frame)
         frame.unrealQuestInViewShown = false
         local ok, count = pcall(frame.GetNumRegions, frame)
         if ok and type(count) == "number" then regions = regions + count end
@@ -3522,12 +3565,11 @@ function Client.SyncWorldMapMarkersHidden()
         if hovered and type(hovered.unrealQuestOnLeave) == "function" then
             pcall(hovered.unrealQuestOnLeave)
         end
-        local frames = Client.worldMapMarkerFrames
-        local total = table.getn(frames)
-        local first = 1
-        while first <= total and not pcall(Client.HideWorldMapMarkerFrames,
-            frames, first, total) do
-            first = Client.worldMapMarkerHideAt + 1
+        local frames = Client.worldMapAnchoredFrames
+        local last = table.getn(frames)
+        while last >= 1 and not pcall(Client.HideWorldMapMarkerFrames,
+            frames, last) do
+            last = Client.worldMapMarkerHideAt - 1
         end
     else
         Client.worldMapMarkersHidden = nil
@@ -5883,6 +5925,8 @@ function Client.SetWorldMapPinTexture(frame, path)
     if not texture or type(texture.SetTexture) ~= "function" or type(path) ~= "string" then
         return false
     end
+    frame.unrealQuestPinPath = nil
+    frame.unrealQuestPinRed = nil
     local ok = pcall(texture.SetTexture, texture, path)
     if not ok then
         return false
@@ -5907,6 +5951,7 @@ function Client.SetWorldMapPinFullOpacity(frame)
         or type(texture.SetVertexColor) ~= "function" then
         return false
     end
+    frame.unrealQuestPinRed = nil
     local frameOk = pcall(frame.SetAlpha, frame, 1)
     local textureOk = pcall(texture.SetAlpha, texture, 1)
     local colorOk = pcall(texture.SetVertexColor, texture, 1, 1, 1, 1)
@@ -6677,9 +6722,46 @@ end
 -- frame.unrealQuestTexture and carry nothing map-specific, so a minimap pin
 -- reuses them rather than growing a second copy that could drift. The aliases
 -- exist so no module has to call something named "WorldMap" on a minimap pin.
-Client.SetMinimapPinColor = Client.SetWorldMapPinColor
-Client.SetMinimapPinTexture = Client.SetWorldMapPinTexture
-Client.SetMinimapPinSize = Client.SetWorldMapPinSize
+--
+-- Colour, image and size skip a pin that already carries the value: a
+-- minimap pass restates every visible pin, and each restatement was two or
+-- three guarded client calls (ROADMAP, Lua CPU). The record lives on the
+-- frame and the world-map setters clear it, so a write through them can never
+-- leave it stale.
+function Client.SetMinimapPinColor(frame, red, green, blue)
+    if frame and frame.unrealQuestPinRed == red and frame.unrealQuestPinGreen == green
+        and frame.unrealQuestPinBlue == blue and red ~= nil then
+        return true
+    end
+    local ok = Client.SetWorldMapPinColor(frame, red, green, blue)
+    if ok then
+        frame.unrealQuestPinRed, frame.unrealQuestPinGreen, frame.unrealQuestPinBlue =
+            red, green, blue
+    end
+    return ok
+end
+
+function Client.SetMinimapPinTexture(frame, path)
+    if frame and path ~= nil and frame.unrealQuestPinPath == path then
+        return true
+    end
+    local ok = Client.SetWorldMapPinTexture(frame, path)
+    if ok then
+        frame.unrealQuestPinPath = path
+        -- SetWorldMapPinTexture resets the tint to white.
+        frame.unrealQuestPinRed, frame.unrealQuestPinGreen, frame.unrealQuestPinBlue = 1, 1, 1
+    end
+    return ok
+end
+
+function Client.SetMinimapPinSize(frame, width, height)
+    if frame and width ~= nil and frame.unrealQuestPixelWidth == width
+        and frame.unrealQuestPixelHeight == height then
+        return true
+    end
+    return Client.SetWorldMapPinSize(frame, width, height)
+end
+
 Client.SetMinimapPinAlpha = Client.SetWorldMapPinAlpha
 Client.SetMinimapPinMouseEnabled = Client.SetWorldMapPinMouseEnabled
 Client.SetMinimapPinLevelBoost = Client.SetWorldMapPinLevelBoost
@@ -16747,10 +16829,19 @@ Client.MAP_DRAWER = {
     },
 }
 
--- unrealMap's map window table when it offers the host, built or not.
+-- unrealMap's map window table when it offers the host, built or not. Without
+-- unrealMap, unrealUI's mobile port of that window (UnrealUIMobile.mapWindow,
+-- unrealUI mobile/worldmapwindow.lua; same contract and layout), so the drawer
+-- sits where it does on unrealMap and the map filters go in its Layers menu
+-- (user request 2026-12-08). Neither: the stock map (Client.GetStockMobileMapHost).
+-- Host integration, not a client API assumption.
 function Client.GetMobileMapHostApi()
     local addon = ResolveObject("unrealMap")
     local window = addon and addon.MapWindow
+    if not addon then
+        local port = ResolveObject("UnrealUIMobile")
+        window = port and port.mapWindow
+    end
     if type(window) ~= "table" or type(window.MobileHost) ~= "function"
         or type(window.MobileAddBlocker) ~= "function"
         or type(window.MobileOnChrome) ~= "function"
@@ -17302,10 +17393,8 @@ end
 -- unscaled UIParent descendant that Client.IsCursorOnObject can hit-test
 -- (frames.scaled_frame_edge_coordinates_mixed_space). Taps are plain Button
 -- clicks; drags are read from GetCursorPosition on the driver
--- (mobile.touch_drag_no_mouse_events). No ScrollFrame: nothing records an
--- addon ScrollFrame clipping on this client
--- (map.worldmap_zoom_scaled_canvas_unclipped), so lists show whole rows and
--- blocks from a scroll index.
+-- (mobile.touch_drag_no_mouse_events). The quest list uses an addon-owned
+-- ScrollFrame clip; the quest page retains its block scroll index.
 --
 -- Art: media/Textures/QuestLog/Mobile (ATTRIBUTION.md there), based on
 -- pandaQuest's journal set (32-bit RLE type-10 TGAs,
@@ -17564,6 +17653,28 @@ function Client.CreateMobileJournalPanel(name, parent, raise)
         end
     end
     return frame
+end
+
+-- Android emulator, 2026-12-01 (shared mobile-client findings): addon
+-- ScrollFrames clip buttons, but SetVerticalScroll moves farther than requested.
+-- Keep its offset at zero and move an inner frame in design units instead.
+function Client.CreateMobileJournalList(name, parent)
+    local create = Resolve("CreateFrame")
+    if not create or not parent then return nil end
+    local ok, clip = pcall(create, "ScrollFrame", name, parent)
+    if not ok or not clip then return nil end
+    Client.RaiseMobileJournalObject(clip, parent, 1)
+    local child = Client.CreateMobileJournalPanel(name .. "Child", clip, 1)
+    local body = child and Client.CreateMobileJournalPanel(name .. "Body", child, 1)
+    if not body or type(clip.SetScrollChild) ~= "function" then return nil end
+    if not pcall(clip.SetScrollChild, clip, child) then return nil end
+    return clip, child, body
+end
+
+function Client.SetMobileJournalRowMouse(row, enabled)
+    if row and type(row.EnableMouse) == "function" then
+        pcall(row.EnableMouse, row, enabled and true or false)
+    end
 end
 
 -- Four-argument coords of a piece or a slice family's part.
@@ -24734,6 +24845,9 @@ end
 -- still concealed from an earlier conversation is revealed on its next show
 -- when the option no longer suppresses it.
 function Client.InstallQuestDialogueGuards()
+    -- Asked on every dialogue poll; once both guards are on, nothing to do
+    -- (and no closure built for it).
+    if Client.questDialogueGuardsInstalled then return end
     local function Install(frame, key, kind)
         if not frame or Client.IsScriptChained(frame, key) then
             return
@@ -24759,8 +24873,14 @@ function Client.InstallQuestDialogueGuards()
             end
         end
     end
-    Install(ResolveObject("QuestFrame"), "unrealQuestDialogueGuard", "quest")
-    Install(ResolveObject("GossipFrame"), "unrealQuestDialogueGuard", "gossip")
+    local quest = ResolveObject("QuestFrame")
+    local gossip = ResolveObject("GossipFrame")
+    Install(quest, "unrealQuestDialogueGuard", "quest")
+    Install(gossip, "unrealQuestDialogueGuard", "gossip")
+    if Client.IsScriptChained(quest, "unrealQuestDialogueGuard")
+        and Client.IsScriptChained(gossip, "unrealQuestDialogueGuard") then
+        Client.questDialogueGuardsInstalled = true
+    end
 end
 
 function Client.GetQuestDialogueSignal()
@@ -24968,8 +25088,8 @@ do
 
     -- The mobile client's unrealUI (U.mobile): its edit mode (mobile/editmode.lua)
     -- draws only its own chrome; anchors, drags, the Scale (%) slider and the
-    -- saved positions are the same core/mover.lua. Only the mobile quest
-    -- tracker uses it, so nothing desktop-only registers there.
+    -- saved positions are the same core/mover.lua. The mobile quest tracker
+    -- and the navigation arrow use it; nothing desktop-only registers there.
     local function MobileMoverHost()
         local host = ResolveObject("UnrealUI")
         if type(host) ~= "table" or not host.mobile or type(host.RegisterMover) ~= "function"
@@ -25138,7 +25258,8 @@ end
 -- moves it to its cursor anchor but keeps that owner). The dialogue's own
 -- tooltips belong to its reward tiles, so they are left alone.
 Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
-    -- Name -> true, for every frame this hid.
+    -- Name -> the frame, for every frame this hid: KeepHidden runs every
+    -- frame and re-resolving each name there was a global lookup per frame.
     local hiddenInterface = {}
     local function HideWorldTooltip()
         local tooltip = ResolveGameTooltip()
@@ -25164,7 +25285,7 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
                     if ok and type(value) == "number" then alpha = value end
                 end
                 if alpha > 0 and Client.HideObject(frame) then
-                    hiddenInterface[name] = true
+                    hiddenInterface[name] = frame
                 end
             end
             index = index + 1
@@ -25172,6 +25293,9 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
     end
     local function SetHidden(hidden)
         local lists = Client.QUEST_DIALOGUE_HIDDEN_FRAMES
+        if UQ.traceNote and (hidden or next(hiddenInterface)) then
+            UQ.traceNote(hidden and "hideui" or "showui")
+        end
         if hidden then
             HideList(lists.native)
             if Client.IsUnrealUILoaded() or Client.IsMobile() then
@@ -25180,19 +25304,18 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
             HideWorldTooltip()
             return
         end
-        for name in pairs(hiddenInterface) do
+        for name, frame in pairs(hiddenInterface) do
             local unit = lists.units[name]
             if not unit or Client.UnitExists(unit) then
-                Client.ShowObject(ResolveObject(name))
+                Client.ShowObject(frame)
             end
             hiddenInterface[name] = nil
         end
     end
     local function KeepHidden()
         local any = false
-        for name in pairs(hiddenInterface) do
+        for _, frame in pairs(hiddenInterface) do
             any = true
-            local frame = ResolveObject(name)
             if Client.IsObjectShown(frame) then Client.HideObject(frame) end
         end
         if any then HideWorldTooltip() end
@@ -28474,6 +28597,7 @@ function Client.SetQuestDialogueBackdrop(frame, name)
     if not layout.zoneBackdrops then name = nil end
     local key = name or ""
     if frame.unrealQuestBackdrop == key then return end
+    if UQ.traceNote then UQ.traceNote("backdrop:" .. key) end
     frame.unrealQuestBackdrop = key
     if frame.unrealQuestTheme == "minimal" then
         local color = Client.QUEST_DIALOGUE_MINIMAL.PORTRAIT_BACKGROUND_COLOR
@@ -32358,6 +32482,7 @@ function Client.SetQuestDialoguePortrait(frame, unit, identity)
         end
     end
     model.unrealQuestPortraitCalls = calls + 1
+    if UQ.traceNote then UQ.traceNote("portrait") end
     Client.ShowObject(model)
     local unitOk = pcall(model.SetUnit, model, unit)
     local cameraOk = pcall(model.SetCamera, model, 0)
@@ -32788,9 +32913,16 @@ function Client.AcquireQuestDialogueLetter(frame)
     local parent = frame and frame.unrealQuestBodyAnimation
     local pool = frame and frame.unrealQuestBodyLetterPool
     if not parent or type(pool) ~= "table" then return nil end
-    local index = 1
-    while index <= table.getn(pool) do
-        if not pool[index].unrealQuestInUse then return pool[index] end
+    -- Letters are taken in order and only ever released all together
+    -- (Reset/Prepare/Finish set the cursor back to 1), so the search starts
+    -- at the cursor: from 1 it made revealing a page O(n^2).
+    local index = frame.unrealQuestBodyLetterNext or 1
+    local total = table.getn(pool)
+    while index <= total do
+        if not pool[index].unrealQuestInUse then
+            frame.unrealQuestBodyLetterNext = index + 1
+            return pool[index]
+        end
         index = index + 1
     end
     if type(parent.CreateFontString) ~= "function" then return nil end
@@ -32803,6 +32935,7 @@ function Client.AcquireQuestDialogueLetter(frame)
     StripShadow(letter)
     Client.SizeQuestDialogueMobileProse(letter)
     table.insert(pool, letter)
+    frame.unrealQuestBodyLetterNext = table.getn(pool) + 1
     return letter
 end
 
@@ -32819,6 +32952,7 @@ function Client.ResetQuestDialogueLetters(frame)
     frame.unrealQuestBodyRevealedIndex = 0
     frame.unrealQuestBodyLetters = {}
     frame.unrealQuestActiveBodyLetters = {}
+    frame.unrealQuestBodyLetterNext = 1
     local pool = frame.unrealQuestBodyLetterPool or {}
     local index = 1
     while index <= table.getn(pool) do
@@ -32847,6 +32981,7 @@ function Client.PrepareQuestDialogueLetters(frame, text, characters)
     local signature = tostring(frame.unrealQuestTheme or "parchment") .. "\031"
         .. tostring(maximum) .. "\031" .. tostring(text or "")
     if frame.unrealQuestBodyLetterSignature == signature then return true, false end
+    if UQ.traceNote then UQ.traceNote("prep" .. tostring(table.getn(characters))) end
     frame.unrealQuestBodyLetterSignature = signature
     frame.unrealQuestBodyLetterText = text
     frame.unrealQuestBodyLetters = {}
@@ -32859,6 +32994,7 @@ function Client.PrepareQuestDialogueLetters(frame, text, characters)
 
     local pool = frame.unrealQuestBodyLetterPool or {}
     frame.unrealQuestBodyLetterPool = pool
+    frame.unrealQuestBodyLetterNext = 1
     local poolIndex = 1
     while poolIndex <= table.getn(pool) do
         local old = pool[poolIndex]
@@ -33074,6 +33210,7 @@ function Client.FinishQuestDialogueLetters(frame)
     frame.unrealQuestBodyRevealText = rendered
     pcall(body.SetText, body, rendered)
     Client.ShowObject(body)
+    frame.unrealQuestBodyLetterNext = 1
     local pool = frame.unrealQuestBodyLetterPool or {}
     local index = 1
     while index <= table.getn(pool) do
@@ -33215,6 +33352,7 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
     if not frame or type(view) ~= "table" then
         return false
     end
+    if UQ.traceNote then UQ.traceNote("render") end
     local wasShown = Client.IsObjectShown(frame)
     local animate = not wasShown or frame.unrealQuestDialogueMode ~= view.mode
     frame.unrealQuestDialogueMode = view.mode
@@ -33647,6 +33785,7 @@ function Client.RenderQuestDialogue(frame, view, rowCallback, actionCallback)
 end
 
 function Client.HideQuestDialogue(frame)
+    if UQ.traceNote and Client.IsObjectShown(frame) then UQ.traceNote("hidecard") end
     Client.HideQuestDialogueInspector(frame)
     local model = frame and frame.unrealQuestPortraitModel
     if model then

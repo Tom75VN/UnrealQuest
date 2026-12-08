@@ -296,11 +296,91 @@ end
 -- presentation asking for French must either receive the bundled French row
 -- or nil, so a missing translation can fall back to the client's live title
 -- instead of silently changing it to a third language.
+--
+-- A language other than the client's is read one ID at a time from its
+-- packed string: unpacking a whole language (about 2 MB of quest text) on the
+-- first translated title cost a 100-300 ms frame the moment a quest page
+-- opened (frame trace on MuMu, 2026-12-08). Rows read are kept.
+local exactProxies = {}
+
+local function PackedRow(baseName, packedText, id)
+    if type(id) ~= "number" or id < 0 or math.floor(id) ~= id then
+        return nil
+    end
+    local prefix = string.format("%d", id) .. "\t"
+    local start
+    if string.sub(packedText, 1, string.len(prefix)) == prefix then
+        start = 1
+    else
+        local at = string.find(packedText, "\n" .. prefix, 1, true)
+        if not at then
+            return nil
+        end
+        start = at + 1
+    end
+    local lineEnd = string.find(packedText, "\n", start, true)
+    local line = string.sub(packedText, start,
+        (lineEnd or (string.len(packedText) + 1)) - 1)
+    if baseName == "quests" then
+        local _, _, title, objectives, description = string.find(line,
+            "^[0-9]+\t([^\t\r\n]*)\t([^\t\r\n]*)\t([^\t\r\n]*)")
+        if not title then
+            return nil
+        end
+        return {
+            T = UnpackField(title),
+            O = UnpackField(objectives),
+            D = UnpackField(description),
+        }
+    end
+    local _, _, name = string.find(line, "^[0-9]+\t([^\r\n]*)")
+    if not name then
+        return nil
+    end
+    return UnpackField(name)
+end
+
 local function ExactLocaleTable(baseName, language)
     if not db or type(language) ~= "string" or language == "" then
         return nil
     end
-    return TextTable(baseName, language)
+    local key = baseName .. "_" .. language
+    local existing = db[key]
+    if type(existing) == "table" then
+        return existing
+    end
+    local proxy = exactProxies[key]
+    if proxy then
+        return proxy
+    end
+    local packed = db.packed
+    if type(packed) ~= "table" or type(packed[key]) ~= "string" then
+        return nil
+    end
+    local missing = {}
+    proxy = setmetatable({}, { __index = function(rows, id)
+        if missing[id] then
+            return nil
+        end
+        local row = nil
+        local built = db and db[key]
+        if type(built) == "table" then
+            row = built[id]
+        else
+            local text = db and type(db.packed) == "table" and db.packed[key]
+            if type(text) == "string" then
+                row = PackedRow(baseName, text, id)
+            end
+        end
+        if row == nil then
+            if id ~= nil then missing[id] = true end
+        else
+            rawset(rows, id, row)
+        end
+        return row
+    end })
+    exactProxies[key] = proxy
+    return proxy
 end
 
 -- Recorded gaps in the bundled data -----------------------------------------
@@ -480,6 +560,7 @@ function Database:OnInit()
         locale = resolved
     end
     localeTables = {}
+    exactProxies = {}
     -- Decoded here, behind the loading screen, rather than on the first frame
     -- in the world that happens to ask.
     LocaleTable("quests")

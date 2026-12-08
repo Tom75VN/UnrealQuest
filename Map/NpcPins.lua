@@ -1552,6 +1552,7 @@ function NpcPins:DrawMinimap(report, areaId)
     trackedRim.height = height
     trackedRim.shape = shape
     trackedRim.inset = (MINIMAP_PIN_SIZE + NAV_MARK_PADDING) / 2 + MINIMAP_MARGIN
+    local halfWidth, halfHeight = width / 2, height / 2
     local visible = 0
     local clamped = 0
     local index = 1
@@ -1567,8 +1568,11 @@ function NpcPins:DrawMinimap(report, areaId)
         -- switch is about the incidental markers around the player, and this
         -- is the one pin they asked for by name.
         local onEdge = false
-        local draw = Client.MinimapEdgeRatio(offsetX, offsetY, width, height,
-            reach, shape) <= 1
+        -- The box test drops most of a dense node field before the edge math.
+        local draw = offsetX <= halfWidth and offsetX >= -halfWidth
+            and offsetY <= halfHeight and offsetY >= -halfHeight
+            and Client.MinimapEdgeRatio(offsetX, offsetY, width, height,
+                reach, shape) <= 1
         if not draw and target.categorySeen and target.categorySeen.tracked then
             offsetX, offsetY, onEdge = ClampToRim(offsetX, offsetY, trackedRim)
             draw = onEdge

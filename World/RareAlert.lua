@@ -505,6 +505,13 @@ function RareAlert:CountLoggedKill(guid, unitId, now)
     if counted and now - counted < DEDUP_SECONDS then
         return
     end
+    -- Entries past the repeat window can no longer match anything.
+    local key, at
+    for key, at in pairs(self.loggedKills) do
+        if now - at >= DEDUP_SECONDS then
+            self.loggedKills[key] = nil
+        end
+    end
     self.loggedKills[guid] = now
     if self.engaged[guid] then
         self.engaged[guid] = nil

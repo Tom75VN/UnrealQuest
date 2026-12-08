@@ -36,6 +36,12 @@ the page's header art, is drawn by `tools/make_mobile_journal_art_fade.py`.
 reference by `tools/make_mobile_journal_more.py`, with a transparent exterior;
 `More` remains the byte-for-byte pandaQuest original.
 
+The three `Button_Dark` slices retain the original thin dark rim and
+subdued shading. `tools/make_mobile_button_dark.py` uses original dark
+slices in `tools/art/mobile` and low-contrast gold grain across one
+continuous face, including both joins. The 512px middle uses the existing
+full-width texture coordinates; renderer geometry is unchanged.
+
 Dynamic-width controls are three files `_L`, `_M`, `_R`: the ends drawn at their
 art width (scaled with the control's height), the middle stretched. Every
 piece's art starts at the top-left of its power-of-two canvas; the art box of
@@ -49,7 +55,7 @@ each is `Client.MOBILE_JOURNAL.SLICES` / `PIECES`.
 | `Row_Selected` | 32 / 16 / 32 | 80 | 128 |
 | `Objective` | 22 / 16 / 28 | 82 | 128 |
 | `Button_Gold` | 64 / 512 / 64 | 96 | 128 |
-| `Button_Dark` | 64 / 16 / 64 | 96 | 128 |
+| `Button_Dark` | 64 / 512 / 64 | 96 | 128 |
 | `Status_Green` | 20 / 16 / 26 | 57 | 64 |
 
 | file | canvas | art box | drawn as |

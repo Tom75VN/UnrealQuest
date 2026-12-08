@@ -220,7 +220,7 @@ function Navigator:Hide(reason)
     -- While unrealUI's edit mode is open the dial stays up as a preview, so
     -- its anchor is not placed blind when no quest node is being pointed at.
     if self.frame and self.hostMover and reason ~= "disabledBySetting"
-        and Client.IsUnrealUIEditMode() then
+        and (Client.IsUnrealUIEditMode() or Client.IsUnrealUIMobileEditMode()) then
         if not self.shown then
             Client.ShowObject(self.frame)
             self.shown = true
@@ -233,8 +233,9 @@ function Navigator:Hide(reason)
     end
 end
 
--- On the mobile client the dial is fixed at the top middle of the screen: no
--- drag, no unrealUI anchor, and the saved (desktop) position is left alone.
+-- On the mobile client the dial starts at the top middle of the screen: no
+-- drag of its own and the saved (desktop) position is left alone. Only the
+-- mobile unrealUI's edit mode moves and scales it (see RegisterHostMover).
 function Navigator:IsPinned()
     return Client.IsMobile()
 end
@@ -311,10 +312,13 @@ end
 -- module only scales and shows it. Tried from the context job rather than at
 -- enable, because unrealUI loads after this addon, and only once: a refused
 -- registration would repeat unrealUI's error on every tick. The navigator's own
--- saved anchor is the mover's default, so the dial opens where it was.
+-- saved anchor is the mover's default, so the dial opens where it was. The
+-- mobile unrealUI takes the same anchor, its default being the pinned place.
 function Navigator:RegisterHostMover()
-    if self.hostMoverTried or self.createFailed or self:IsPinned()
-        or not Client.HasUnrealUIMovers() then
+    local mobile = self:IsPinned()
+    local available = mobile and Client.HasUnrealUIMobileMovers
+        or Client.HasUnrealUIMovers
+    if self.hostMoverTried or self.createFailed or not available() then
         return self.hostMover
     end
     local frame = self:GetFrame()
@@ -328,13 +332,15 @@ function Navigator:RegisterHostMover()
     -- (navigatorScale x the edit-mode percentage).
     Client.SetNavigatorScale(frame, scale)
     self.hostBaseScale = scale
-    self.hostMover = Client.RegisterUnrealUIMover(MOVER_ID, frame,
+    local register = mobile and Client.RegisterUnrealUIMobileMover
+        or Client.RegisterUnrealUIMover
+    self.hostMover = register(MOVER_ID, frame,
         UQ.L("MOVER_LABEL_NAVIGATOR"),
         { point = point, relativePoint = relativePoint, x = offsetX, y = offsetY },
         function()
             local config = Config()
             return not config or config:Get("navigatorEnabled") ~= false
-        end, true)
+        end, not mobile or nil)
     return self.hostMover
 end
 
@@ -393,6 +399,9 @@ end
 -- flat list; the nearest-node pass can then run four times a second without
 -- allocating one wrapper table per spawn.
 function Navigator:BuildTargetScene(areaId)
+    if UQ.traceNote then UQ.traceNote("navScene") end
+    local heavyDriver = UQ:GetModule("Driver")
+    if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
     local database = Database()
     local questState = QuestState()
     local worldMap = WorldMapPins()
@@ -523,6 +532,35 @@ function Navigator:FindNearestTarget(areaId, playerU, playerV,
         return nil, "playerNotOnView"
     end
 
+    -- A player standing still asks the same question four times a second, a
+    -- walk over every node of every quest in the zone. The answer is kept
+    -- while the scene build, position and filter are the same, re-measured
+    -- at least once a second (ROADMAP, cost per quest shown).
+    local now = Client.Now()
+    local memo = self.nearestMemo
+    if memo and not self.sceneDirty and memo.builds == self.sceneBuilds
+        and memo.areaId == areaId and memo.playerU == playerU and memo.playerV == playerV
+        and memo.east == eastPerPercent and memo.south == southPerPercent
+        and memo.followingKey == followingKey
+        and type(now) == "number" and type(memo.at) == "number" and now - memo.at < 1 then
+        return memo.best, memo.why
+    end
+    local best, why = self:ScanNearestTarget(scene, playerU, playerV,
+        eastPerPercent, southPerPercent, followingKey)
+    if not memo then
+        memo = {}
+        self.nearestMemo = memo
+    end
+    memo.builds, memo.areaId = self.sceneBuilds, areaId
+    memo.playerU, memo.playerV = playerU, playerV
+    memo.east, memo.south = eastPerPercent, southPerPercent
+    memo.followingKey, memo.at = followingKey, now
+    memo.best, memo.why = best, why
+    return best, why
+end
+
+function Navigator:ScanNearestTarget(scene, playerU, playerV,
+    eastPerPercent, southPerPercent, followingKey)
     local playerX = playerU * 100
     local playerY = playerV * 100
     local best = nil

@@ -2694,6 +2694,17 @@ function WorldMapPins:FollowQuest(quest, origin)
         return false
     end
     local changed = clicks:Select(quest, origin)
+    if changed then
+        -- Clicked on the map, so the map is on screen: restyle on the next
+        -- tick (a `now` wake, ahead of the other layers the follow woke),
+        -- whatever the closed-map deferral in WakeMapDriver concluded.
+        self.pendingSceneDirty = false
+        self.dirty = true
+        local driver = UQ:GetModule("Driver")
+        if driver then
+            driver:Wake("map.worldpins", true)
+        end
+    end
     return changed and true or false
 end
 
@@ -4501,12 +4512,14 @@ end
 -- ReapplyVisiblePool takes (which never touches area colour), then wakes the
 -- shared driver so that redraw lands on the next tick instead of waiting out
 -- REFRESH_INTERVAL.
+--
+-- With the map closed this is InvalidateScene's deferral: the followed quest
+-- changes when a quest is accepted or handed in, and rebuilding the closed
+-- map then was a 73 ms frame of about 300k Lua instructions after the
+-- dialogue closed (hooked frame trace on MuMu, 2026-12-08). The rebuild runs
+-- on the first tick the map is open.
 function WorldMapPins:WakeMapDriver()
-    self.dirty = true
-    local driver = UQ:GetModule("Driver")
-    if driver then
-        driver:Wake("map.worldpins")
-    end
+    self:InvalidateScene()
 end
 
 -- Grows the hovered "!"/"?" so the one under the mouse reads as distinct
@@ -5455,6 +5468,11 @@ function WorldMapPins:Refresh()
         self:ReapplyVisiblePools()
         return
     end
+    if UQ.traceNote then
+        UQ.traceNote("worldRebuild:" .. (self.dirty and "dirty" or "view")
+            .. ":" .. tostring(Client.IsWorldMapOpen())
+            .. ":" .. tostring(Client.IsGameUIHidden()))
+    end
     self.dirty = false
     self.poolsHidden = false
     -- Persisted un-deduped, unlike RecordDiagnostic: this is what separates
@@ -5463,6 +5481,8 @@ function WorldMapPins:Refresh()
     -- (only a dirty flag or a changed view reaches here), so the write is not
     -- on a hot path.
     self.rebuildCount = (self.rebuildCount or 0) + 1
+    local heavyDriver = UQ:GetModule("Driver")
+    if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
     local rebuildConfig = UQ:GetModule("Config")
     if rebuildConfig then
         rebuildConfig:SetSectionEntry("mapDiagnostics", "rebuilds", self.rebuildCount)

@@ -2435,6 +2435,9 @@ function TrackerFrame:RedrawWindow(window, lines, questCount, completed, mapOwne
 end
 
 function TrackerFrame:Redraw(lines, questCount, completed, drawMap)
+    if UQ.traceNote then UQ.traceNote("trackerRedraw") end
+    local heavyDriver = UQ:GetModule("Driver")
+    if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
     -- Kept for turning the map copy's page without rebuilding the lines.
     self.lastQuestCount = questCount
     self.lastCompleted = completed
@@ -2634,7 +2637,8 @@ function TrackerFrame:RevealQuest(quest)
     self.dirty = true
     local driver = UQ:GetModule("Driver")
     if driver then
-        driver:Wake("tracker.frame")
+        -- First in line: the new quest is what the player looks for.
+        driver:Wake("tracker.frame", true)
     else
         self:Refresh()
     end

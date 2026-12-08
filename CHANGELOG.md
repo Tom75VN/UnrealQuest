@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+#### Mobile
+
+- Navigation arrow: move and resize it in unrealUI's edit mode.
+
+### Changed
+
+#### Mobile
+
+- Quest log: swipe the quest list smoothly, with inertia.
+
+### Fixed
+
+- Quest dialogue: the frame rate dropped while the card was open.
+- Minimap: the frame rate dropped with many quests shown, even standing still.
+- Quests: the game stuttered when accepting or handing in a quest.
+- Quest dialogue: the game froze for a moment when opening a quest's page.
+
+#### Mobile
+
+- World map with unrealUI but no unrealMap: Quests button as on unrealMap, filters in the Layers menu.
+- Quest log: smoother dark buttons retain their original subtle borders and shading.
+
 ## 0.7.3
 
 ### Added

@@ -30,8 +30,8 @@ TrackerFrame:GetCurrentZoneQuestTest for the Zone tab.
 Taps are the Buttons' own clicks (a still tap fires OnClick,
 mobile.touch_drag_no_mouse_events). A drag fires nothing: it is read from the
 cursor on the shared driver while the journal is open, as the map drawer
-does, and scrolls the list or the quest page one row at a time. Nothing clips
-(no ScrollFrame record): both show whole rows from a scroll index.
+does. The quest list uses clipped pixel scrolling with inertia; the quest
+page still shows whole blocks from a scroll index.
 
 A tap on a reward row shows that item's GameTooltip (there is no hover on a
 touch screen); the next touch anywhere closes it: a tap lands on a
@@ -247,6 +247,15 @@ function MobileJournal:OnTap(button)
     -- The tap's landing becomes the current touch first (the driver may not
     -- have read it yet), so a tooltip this tap opens belongs to it.
     self:StepTouch(now)
+    if action == "select" or action == "fold" then
+        local x, y = Client.GetCursorPixels()
+        if not Client.IsCursorOnObject(self.listArea, x, y) then return end
+        if (self.listVelocity or 0) ~= 0 or now - (self.listDraggedAt or -10) < 0.25
+                or now - (self.listCaughtAt or -10) < 0.25 then
+            self.listVelocity, self.touch = 0, nil
+            return
+        end
+    end
     -- Any tap closes an open reward tooltip; a tap on its own row only that.
     local open = self.rewardTip
     if open then
@@ -270,6 +279,9 @@ function MobileJournal:OnTap(button)
     elseif action == "tab" then
         self.tab = subject
         self.listScroll = 1
+        self.listVelocity, self.touch = 0, nil
+        -- The current tab tapped again changes nothing else: redraw anyway.
+        self.signature = nil
     elseif action == "search" then
         self:SetSearching(not self.searching)
     elseif action == "fold" then
@@ -428,6 +440,7 @@ function MobileJournal:SetSearching(searching)
     self.searching = searching and true or false
     self.searchText = ""
     self.listScroll = 1
+    self.listVelocity, self.touch = 0, nil
     if not self.searching and self.searchBox then
         Client.ResetMobileJournalSearch(self.searchBox)
     end
@@ -466,14 +479,18 @@ function MobileJournal:BuildScrollbar(owner, area)
     return bar
 end
 
--- A stepper tap: one row or block up or down, within the scroll's range.
+-- A stepper tap: the list glides one row, the page moves one block.
 function MobileJournal:StepScroll(subject)
     local list = subject == "listUp" or subject == "listDown"
-    local key = list and "listScroll" or "detailScroll"
-    local max = (list and self.listMax or self.detailMax) or 1
-    local value = self[key] + ((subject == "listUp" or subject == "detailUp") and -1 or 1)
-    if value >= 1 and value <= max then
-        self[key] = value
+    if list then
+        local direction = subject == "listUp" and -1 or 1
+        self.touch = nil
+        self.listVelocity = direction * ((Spec().ROW_HEIGHT + Spec().ROW_GAP) * 5 + 25)
+        return
+    end
+    local value = self.detailScroll + (subject == "detailUp" and -1 or 1)
+    if value >= 1 and value <= (self.detailMax or 1) then
+        self.detailScroll = value
     end
 end
 
@@ -542,7 +559,8 @@ function MobileJournal:Build()
         self.searchHint = Label(self.searchHolder, "GameFontHighlight")
         self.searchBox = Client.CreateMobileJournalSearchBox(self.searchHolder, NAME .. "SearchBox")
     end
-    self.listArea = Client.CreateMobileJournalPanel(NAME .. "ListArea", left, 0)
+    self.listArea, self.listChild, self.listBody = Client.CreateMobileJournalList(NAME .. "ListArea", left)
+    if not self.listArea then return false end
     self.listBar = self:BuildScrollbar(left, "list")
     self.rows = { section = {}, quest = {} }
     self.emptyList = Label(left, "GameFontHighlight")
@@ -665,6 +683,9 @@ function MobileJournal:Layout()
     local listX = spec.MARGIN + spec.LIST_LEFT
     self.listWidth = spec.LEFT_WIDTH - spec.LIST_LEFT - spec.LIST_RIGHT
     At(self.listArea, listX, spec.LIST_TOP, self.listWidth, spec.LIST_BOTTOM - spec.LIST_TOP)
+    Client.SetObjectSize(self.listChild, S(self.listWidth), S(spec.LIST_BOTTOM - spec.LIST_TOP))
+    Client.SetObjectSize(self.listBody, S(self.listWidth), S(spec.LIST_BOTTOM - spec.LIST_TOP))
+    Client.UpdateScrollChildRect(self.listArea)
     Pin(self.emptyList, "TOP", self.listArea, "TOP", 0, -40)
 
     local rightX = spec.MARGIN + spec.LEFT_WIDTH + spec.GUTTER
@@ -863,9 +884,16 @@ function MobileJournal:RevealPending(shown)
     local index = 1
     while entries[index] do
         if entries[index].quest == quest then
-            local first = index > 1 and index - 1 or 1
-            if index < self.listScroll or index >= self.listScroll + (self.listShown or 1) then
-                self.listScroll = first
+            local top, before, n = Spec().ROW_SELECTED_GROW, 0, 1
+            while n < index do
+                before = top
+                top = top + self:EntryHeight(entries[n]) + Spec().ROW_GAP
+                n = n + 1
+            end
+            local bottom = top + self:EntryHeight(entries[index]) + Spec().ROW_SELECTED_GROW
+            if top < self.listScroll - 1 or bottom > self.listScroll - 1 + Spec().LIST_BOTTOM - Spec().LIST_TOP then
+                self.listScroll = 1 + before
+                self.listVelocity = 0
             end
             break
         end
@@ -1045,21 +1073,26 @@ function MobileJournal:EntryHeight(entry)
     return entry.kind == "section" and spec.SECTION_HEIGHT or spec.ROW_HEIGHT
 end
 
--- The last scroll index that still fills the list.
+-- listScroll is one plus a continuous offset in design units.
 function MobileJournal:MaxListScroll(entries)
-    local spec = Spec()
-    local room = spec.LIST_BOTTOM - spec.LIST_TOP
-    local used = 0
-    local index = table.getn(entries)
-    while index >= 1 do
-        local height = self:EntryHeight(entries[index]) + (used > 0 and spec.ROW_GAP or 0)
-        if used + height > room then
-            break
-        end
-        used = used + height
-        index = index - 1
+    local spec, height = Spec(), 0
+    local index = 1
+    while entries[index] do
+        height = height + self:EntryHeight(entries[index]) + spec.ROW_GAP
+        index = index + 1
     end
-    return index + 1 > 1 and index + 1 or 1
+    self.listContent = math.max(0, height - spec.ROW_GAP) + spec.ROW_SELECTED_GROW * 2
+    return math.max(1, 1 + self.listContent - (spec.LIST_BOTTOM - spec.LIST_TOP))
+end
+
+function MobileJournal:MoveList(value)
+    value = math.max(1, math.min(self.listMax or 1, value))
+    if math.abs(value - self.listScroll) < 0.01 then return false end
+    self.listScroll = value
+    if self.listEntries then
+        self:DrawList(self.listEntries, self.listSelected, self.listTotal, true)
+    end
+    return true
 end
 
 function MobileJournal:GetRow(kind, index)
@@ -1067,7 +1100,7 @@ function MobileJournal:GetRow(kind, index)
     if pool[index] then
         return pool[index]
     end
-    local row = Button("Row" .. kind .. index, self.left)
+    local row = Button("Row" .. kind .. index, self.listBody)
     if not row then
         return nil
     end
@@ -1091,7 +1124,7 @@ end
 function MobileJournal:DrawSection(row, entry, top)
     local spec = Spec()
     local width = self.listWidth
-    At(row, spec.MARGIN + spec.LIST_LEFT, top, width, spec.SECTION_HEIGHT)
+    At(row, 0, top, width, spec.SECTION_HEIGHT, self.listBody)
     Client.PlaceMobileJournalSlices(row.slices, row, S(spec.SECTION_HEIGHT))
     Pin(row.icon, "LEFT", row, "LEFT", spec.SECTION_ICON_X, 0)
     Client.SetObjectSize(row.icon, S(spec.SECTION_ICON), S(spec.SECTION_ICON))
@@ -1117,7 +1150,7 @@ function MobileJournal:DrawQuestRow(row, entry, top, selected)
     local width = self.listWidth
     local grow = selected and spec.ROW_SELECTED_GROW or 0
     local height = spec.ROW_HEIGHT + grow * 2
-    At(row, spec.MARGIN + spec.LIST_LEFT, top - grow, width, height)
+    At(row, 0, top - grow, width, height, self.listBody)
     Client.SetMobileJournalSlicesFamily(row.slices, selected and "Row_Selected" or "Row_Normal")
     Client.PlaceMobileJournalSlices(row.slices, row, S(height))
 
@@ -1215,7 +1248,8 @@ function MobileJournal:DrawScrollbar(bar, x, top, bottom, scroll, max, shownCoun
     end
 end
 
-function MobileJournal:DrawList(entries, selected, total)
+function MobileJournal:DrawList(entries, selected, total, moving)
+    self.listEntries, self.listSelected, self.listTotal = entries, selected, total
     local spec = Spec()
     self.listMax = self:MaxListScroll(entries)
     if self.listScroll > self.listMax then
@@ -1225,26 +1259,37 @@ function MobileJournal:DrawList(entries, selected, total)
         self.listScroll = 1
     end
     local used = { section = 0, quest = 0 }
-    local top = spec.LIST_TOP
-    local index = self.listScroll
+    local top = spec.ROW_SELECTED_GROW
+    local index = 1
+    local offset = self.listScroll - 1
+    local view = spec.LIST_BOTTOM - spec.LIST_TOP
+    Pin(self.listBody, "TOPLEFT", self.listChild, "TOPLEFT", 0, offset)
     local shownCount = 0
     while entries[index] do
         local entry = entries[index]
         local height = self:EntryHeight(entry)
-        if top + height > spec.LIST_BOTTOM then
-            break
-        end
-        used[entry.kind] = used[entry.kind] + 1
-        local row = self:GetRow(entry.kind, used[entry.kind])
-        if row then
-            if entry.kind == "section" then
-                self:DrawSection(row, entry, top)
-            else
-                self:DrawQuestRow(row, entry, top, entry.quest == selected)
+        if top - spec.ROW_SELECTED_GROW >= offset + view then break end
+        if top + height + spec.ROW_SELECTED_GROW > offset then
+            used[entry.kind] = used[entry.kind] + 1
+            local row = self:GetRow(entry.kind, used[entry.kind])
+            if row then
+                if not moving or row.unrealQuestEntry ~= entry then
+                    if entry.kind == "section" then
+                        self:DrawSection(row, entry, top)
+                    else
+                        self:DrawQuestRow(row, entry, top, entry.quest == selected)
+                    end
+                    row.unrealQuestEntry = entry
+                end
+                Client.ShowObject(row)
+                -- The clip does not stop taps: a row mostly out of view must
+                -- not take one from the tabs above or the space below.
+                local centre = top + height / 2
+                Client.SetMobileJournalRowMouse(row, centre >= offset and centre <= offset + view)
             end
+            shownCount = shownCount + 1
         end
         top = top + height + spec.ROW_GAP
-        shownCount = shownCount + 1
         index = index + 1
     end
     self.listShown = shownCount
@@ -1268,7 +1313,7 @@ function MobileJournal:DrawList(entries, selected, total)
     end
     self:DrawScrollbar(self.listBar, spec.MARGIN + spec.LEFT_WIDTH - spec.SCROLL_RIGHT - spec.SCROLL_WIDTH,
         spec.LIST_SCROLL_TOP, spec.LIST_SCROLL_BOTTOM, self.listScroll, self.listMax,
-        shownCount, table.getn(entries))
+        view, self.listContent)
 end
 
 -- Drawing: header and tabs ------------------------------------------------------------
@@ -1799,7 +1844,7 @@ end
 -- again.
 function MobileJournal:Signature(entries, quest, detail, total, now)
     local parts = {
-        self.tab, tostring(self.searching), self.searchText, self.listScroll, self.detailScroll,
+        self.tab, tostring(self.searching), self.searchText, self.detailScroll,
         tostring(self.menuOpen), tostring(self.confirmUntil and now < self.confirmUntil),
         tostring(self.s), tostring(self.W), total, tostring(Client.GetPartyMemberCount()),
     }
@@ -1889,31 +1934,28 @@ end
 
 -- Touch ----------------------------------------------------------------------------
 
--- Finger travel of one row (list) or DETAIL_STEP (page) scrolls one step;
--- the cursor's y grows upward, so a finger moving up brings later rows in.
+-- Finger travel of DETAIL_STEP scrolls the quest page one block; the cursor's
+-- y grows upward, so a finger moving up brings later blocks in.
 function MobileJournal:DragScroll(touch, delta)
-    local spec = Spec()
     local scale = Client.GetObjectEffectiveScale(self.root) or 1
-    local list = touch.area == "list"
-    local step = S(list and (spec.ROW_HEIGHT + spec.ROW_GAP) or DETAIL_STEP) * scale
+    local step = S(DETAIL_STEP) * scale
     if step <= 0 then
         return
     end
-    local key = list and "listScroll" or "detailScroll"
-    local max = (list and self.listMax or self.detailMax) or 1
+    local max = self.detailMax or 1
     touch.accumulated = touch.accumulated + delta
     local moved = false
     while touch.accumulated >= step do
         touch.accumulated = touch.accumulated - step
-        if self[key] < max then
-            self[key] = self[key] + 1
+        if self.detailScroll < max then
+            self.detailScroll = self.detailScroll + 1
             moved = true
         end
     end
     while touch.accumulated <= -step do
         touch.accumulated = touch.accumulated + step
-        if self[key] > 1 then
-            self[key] = self[key] - 1
+        if self.detailScroll > 1 then
+            self.detailScroll = self.detailScroll - 1
             moved = true
         end
     end
@@ -1926,28 +1968,54 @@ end
 -- moves of that touch scroll the area it landed on.
 function MobileJournal:StepTouch(now)
     local x, y = Client.GetCursorPixels()
-    if not x or (x == self.cursorX and y == self.cursorY) then
-        return
-    end
-    local first = self.cursorX == nil
-    local idle = now - (self.movedAt or 0) > TOUCH_GAP
-    self.cursorX, self.cursorY, self.movedAt = x, y, now
-    if first then
-        return
-    end
-    if idle then
-        local area = nil
-        if not self.menuOpen then
-            if Client.IsCursorOnObject(self.listArea, x, y) then
-                area = "list"
-            elseif Client.IsCursorOnObject(self.detailArea, x, y) then
-                area = "detail"
+    if not x then return end
+    local last = self.scrollTick or now
+    self.scrollTick = now
+    local px = S(1) * (Client.GetObjectEffectiveScale(self.root) or 1)
+    if px <= 0 then return end
+    local moved = self.cursorX == nil or math.abs(x - self.cursorX) > 1 or math.abs(y - self.cursorY) > 1
+    if self.menuOpen then self.touch, self.listVelocity = nil, 0 end
+    if moved then
+        local first = self.cursorX == nil
+        local gap = now - (self.movedAt or -10)
+        local delta = self.cursorY and (y - self.cursorY) / px or 0
+        self.cursorX, self.cursorY, self.movedAt = x, y, now
+        if first or gap > TOUCH_GAP or math.abs(delta) > 200 or not self.touch then
+            local area
+            if not self.menuOpen then
+                if Client.IsCursorOnObject(self.listArea, x, y) then area = "list"
+                elseif Client.IsCursorOnObject(self.detailArea, x, y) then area = "detail" end
             end
+            self.touch = { lastY = y, area = area, accumulated = 0, at = now, velocity = 0, travel = 0 }
+            if area == "list" and (self.listVelocity or 0) ~= 0 then
+                self.listVelocity, self.listCaughtAt = 0, now
+            end
+        elseif self.touch.area == "list" then
+            local touch = self.touch
+            touch.travel = touch.travel + math.abs(delta)
+            touch.velocity = touch.velocity * 0.35 + delta / math.max(now - touch.at, 0.008) * 0.65
+            touch.at = now
+            if not self:MoveList(self.listScroll + delta) then touch.velocity = 0 end
+            if touch.travel > 6 then self.listDraggedAt = now end
+        elseif self.touch.area == "detail" then
+            self:DragScroll(self.touch, y - self.touch.lastY)
+            self.touch.lastY = y
         end
-        self.touch = { lastY = y, area = area, accumulated = 0 }
-    elseif self.touch and self.touch.area then
-        self:DragScroll(self.touch, y - self.touch.lastY)
-        self.touch.lastY = y
+    elseif self.touch and self.touch.area == "list" and now - (self.movedAt or 0) > 0.08 then
+        local touch = self.touch
+        self.touch = nil
+        if math.abs(touch.velocity) >= 450 and now - touch.at < 0.16 then
+            self.listVelocity = math.max(-6000, math.min(6000, touch.velocity))
+        end
+    end
+    local velocity = self.listVelocity or 0
+    if velocity ~= 0 and not (self.touch and self.touch.area == "list") then
+        local dt = math.min(math.max(0, now - last), 0.05)
+        if dt > 0 then
+            local changed = self:MoveList(self.listScroll + velocity * dt)
+            self.listVelocity = velocity * math.exp(-5 * dt)
+            if not changed or math.abs(self.listVelocity) < 25 then self.listVelocity = 0 end
+        end
     end
 end
 
@@ -2001,6 +2069,7 @@ function MobileJournal:Open(quest, origin)
         self.menuOpen = false
         self.confirmUntil = nil
         self.cursorX, self.cursorY, self.touch = nil, nil, nil
+        self.listVelocity, self.scrollTick = 0, nil
         self.detailCache = nil
         Client.ShowObject(self.root)
         Client.RaiseMobileJournal(self.root)
@@ -2019,7 +2088,7 @@ function MobileJournal:Close()
     self.shown = false
     self.menuOpen = false
     self.confirmUntil = nil
-    self.touch = nil
+    self.touch, self.listVelocity, self.scrollTick = nil, 0, nil
     if self.searching then
         self:SetSearching(false)
     end
@@ -2123,6 +2192,7 @@ function MobileJournal:Tick()
         if text ~= self.searchText then
             self.searchText = text
             self.listScroll = 1
+            self.listVelocity, self.touch = 0, nil
             self.dirty = true
         end
     end

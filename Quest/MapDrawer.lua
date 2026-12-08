@@ -2,9 +2,10 @@
 UnrealQuest / Quest/MapDrawer.lua
 
 The quest drawer of the mobile world map (docs/QUEST-TRACKER.md, "Mobile map
-drawer"). Built only on the Android client: on unrealMap's mobile map layout,
-or on the stock map when unrealMap is not installed (Client.GetMobileMapHost,
-host.stock; user request 2026-11-30). On desktop this module creates nothing
+drawer"). Built only on the Android client: on unrealMap's mobile map layout
+or unrealUI's port of it when unrealMap is not installed (user request
+2026-12-08), else on the stock map (Client.GetMobileMapHost, host.stock; user
+request 2026-11-30). On desktop this module creates nothing
 and the map copy of the tracker window stays.
 While it is active it stands in for that map copy (TrackerFrame:ShowMapCopy).
 
@@ -2147,7 +2148,7 @@ function MapDrawer:IsActive()
 end
 
 -- Whether the map has the Layers menu that holds the quest markers switch:
--- unrealMap's only, the stock map has none.
+-- unrealMap's or unrealUI's port of it, the stock map has none.
 function MapDrawer:HasLayers()
     return self:IsActive() and Client.GetMobileMapHostApi() ~= nil
 end

@@ -401,8 +401,168 @@ local function RecordAttribution(delta, now)
     end
 end
 
+-- Frame trace -----------------------------------------------------------------
+--
+-- The census above averages; a transition (a dialogue opening, a page, a
+-- quest accepted) is a handful of frames, and a 1 s FPS counter reads one
+-- 200 ms frame as "20 fps". Driver:Trace(label, seconds) records every frame
+-- delta for that long, each with the notes (UQ.traceNote) and the interval
+-- jobs charged to it, and saves the line under frameTrace (last 8 kept).
+-- UQ.traceNote exists only while a trace runs, so a call site costs one
+-- field read otherwise. Charged like the census: notes taken since the last
+-- tick (the previous tick's jobs, then events and input) go to the delta read
+-- at this tick's start, which is the frame they ran in.
+local trace = nil
+local traceNotes = nil
+
+-- Lua work per addon, for an armed trace (Driver:Trace(label, seconds, true)):
+-- a count hook every HOOK_EVERY VM instructions charges the running chunk's
+-- addon (the debug library and its count hook are exposed on this client:
+-- lua.debug_library_count_hook_and_getinfo). Instructions, not time; it shows
+-- whose Lua ran in a slow frame, and nothing when the frame was not Lua.
+local HOOK_EVERY = 1000
+local hookCounts = {}
+local hookAddonOf = {}
+
+local function TraceHook()
+    local info = debug.getinfo(2, "S")
+    local source = info and info.source or "?"
+    local addon = hookAddonOf[source]
+    if not addon then
+        local _, _, name = string.find(source, "[Aa]dd[Oo]ns[\\/]([^\\/]+)")
+        addon = name or "client"
+        local _, _, file = string.find(source, "([^\\/]+)%.lua")
+        if name and file then addon = name .. ":" .. file end
+        hookAddonOf[source] = addon
+    end
+    if info and info.linedefined and addon ~= "client" then
+        addon = addon .. "@" .. tostring(info.linedefined)
+    end
+    hookCounts[addon] = (hookCounts[addon] or 0) + 1
+end
+
+local function HookSummary()
+    local text = nil
+    local name, count
+    for name, count in pairs(hookCounts) do
+        text = (text and (text .. ",") or "") .. name .. "=" .. tostring(count)
+        hookCounts[name] = nil
+    end
+    return text
+end
+
+local function TraceNote(text)
+    if traceNotes then
+        traceNotes = traceNotes .. "," .. tostring(text)
+    else
+        traceNotes = tostring(text)
+    end
+end
+
+function Driver:Trace(label, seconds, hooked)
+    local now = Client.Now() or 0
+    hooked = hooked or self.traceHookAll
+    if hooked and type(debug) == "table" and type(debug.sethook) == "function" then
+        if trace then trace.hooked = true end
+        pcall(debug.sethook, TraceHook, "", HOOK_EVERY)
+    end
+    if trace then
+        trace.label = trace.label .. "|" .. tostring(label)
+        if now + seconds > trace.untilAt then trace.untilAt = now + seconds end
+        TraceNote(">" .. tostring(label))
+        return
+    end
+    trace = { label = tostring(label), untilAt = now + seconds, parts = {},
+        count = 0, worst = 0, sum = 0, hooked = hooked }
+    traceNotes = ">" .. tostring(label)
+    UQ.traceNote = TraceNote
+end
+
+local function RecordTrace(delta, now)
+    local entry = tostring(math.floor(delta * 1000 + 0.5))
+    local index = 1
+    while index <= ranLastTickCount do
+        local job = ranLastTickJobs[index]
+        if job and job.interval > 0 then
+            entry = entry .. "/" .. job.name
+        end
+        index = index + 1
+    end
+    -- A heap that shrank since the last frame was collected in this one.
+    local heapKB = Client.GetLuaMemoryKB and Client.GetLuaMemoryKB()
+    if heapKB and trace.heapKB and heapKB < trace.heapKB then
+        TraceNote("gc" .. tostring(math.floor(trace.heapKB - heapKB))
+            .. "of" .. tostring(math.floor(trace.heapKB)))
+    end
+    trace.heapKB = heapKB
+    if traceNotes then
+        entry = entry .. "[" .. traceNotes .. "]"
+        traceNotes = nil
+    end
+    if trace.hooked then
+        local work = HookSummary()
+        if work then entry = entry .. "{" .. work .. "}" end
+    end
+    trace.count = trace.count + 1
+    trace.parts[trace.count] = entry
+    trace.sum = trace.sum + delta
+    if delta > trace.worst then trace.worst = delta end
+    if now < trace.untilAt or trace.count >= 400 then
+        if trace.count < 400 then return end
+    end
+    local config = UQ:GetModule("Config")
+    if config then
+        Driver.traceSerial = (Driver.traceSerial or 0) + 1
+        config:SetSectionEntry("frameTrace", "t" .. tostring(Driver.traceSerial - math.floor((Driver.traceSerial - 1) / 8) * 8),
+            string.format("#%d %s: %d frames, mean %.0fms, worst %.0fms :: %s",
+                Driver.traceSerial, trace.label, trace.count,
+                trace.sum / trace.count * 1000, trace.worst * 1000,
+                table.concat(trace.parts, " ")))
+    end
+    if trace.hooked then
+        pcall(debug.sethook)
+        HookSummary()
+    end
+    trace = nil
+    traceNotes = nil
+    UQ.traceNote = nil
+end
+
 local function RunJob(job, elapsed)
     job.callback(elapsed)
+end
+
+-- Spreading -------------------------------------------------------------------
+--
+-- A long frame (an NPC window opening, a quest accepted, a loading hitch)
+-- fills every job's accumulator at once, so the next tick ran every interval
+-- job the addon owns: measured on MuMu, 26-33 jobs in the tick after a 190 ms
+-- gossip-open frame made it a second 115-190 ms frame, and on accept the
+-- navigator scene, tracker, mobile tracker and minimap rebuilt in one 78 ms
+-- frame (frameTrace, 2026-12-08). After a frame SPREAD_RATIO times the running
+-- average, interval jobs run at most SPREAD_BUDGET per tick for SPREAD_TICKS
+-- ticks, resuming where the last tick stopped; one that did a heavy rebuild
+-- (Driver:MarkHeavy) ends its tick's interval jobs at any time. A job woken
+-- with `now` and every-tick (interval 0) jobs are never held. Past the window
+-- everything due runs again, so a slow device can never starve a job.
+local SPREAD_RATIO = 2.5
+local SPREAD_MIN = 0.04
+local SPREAD_BUDGET = 3
+local SPREAD_TICKS = 15
+Driver.frameAverage = nil
+Driver.spreadUntil = nil
+Driver.resumeIndex = 1
+Driver.heavyThisTick = nil
+-- Off only in the offline smoke test, whose fake clock jumps by whole seconds.
+Driver.spreadEnabled = true
+
+-- Called by a rebuild that costs a frame (tracker redraw, scene and pin
+-- rebuilds, quest log changes): the other interval jobs due this tick wait
+-- for the next one. Only this tick: a rebuild that makes a slow frame starts
+-- the spreading window through the frame time itself.
+function Driver:MarkHeavy()
+    self.heavyThisTick = true
+    if UQ.traceNote then UQ.traceNote("heavy") end
 end
 
 local function OnUpdate()
@@ -431,6 +591,7 @@ local function OnUpdate()
         RecordGap(delta, now)
         RecordFrame(delta, now)
         RecordAttribution(delta, now)
+        if trace then RecordTrace(delta, now) end
     end
     ranLastTickCount = 0
     if delta < 0 then
@@ -439,16 +600,51 @@ local function OnUpdate()
         delta = MAX_DELTA
     end
 
-    local index = 1
+    local tick = Driver.tickCount
+    local average = Driver.frameAverage
+    if average and delta >= SPREAD_MIN and delta >= average * SPREAD_RATIO then
+        Driver.spreadUntil = tick + SPREAD_TICKS
+    end
+    -- The running average leaves the outliers it is compared against out.
+    if not average then
+        Driver.frameAverage = delta
+    elseif delta < average * SPREAD_RATIO then
+        Driver.frameAverage = average + (delta - average) * 0.05
+    end
+    local spreading = Driver.spreadEnabled and Driver.spreadUntil
+        and tick <= Driver.spreadUntil
+    local budget = spreading and SPREAD_BUDGET or nil
+    local start = spreading and Driver.resumeIndex or 1
+    local resumeAt = nil
+    Driver.heavyThisTick = nil
+
     local total = table.getn(Driver.jobs)
-    while index <= total do
+    if start > total then start = 1 end
+    local step = 0
+    while step < total do
+        local index = start + step
+        if index > total then index = index - total end
+        step = step + 1
         local job = Driver.jobs[index]
         if job.active and not job.paused
             and not (job.moveHeld and Driver.moveHold) then
             job.accumulated = job.accumulated + delta
-            local held = job.readyTick and Driver.tickCount < job.readyTick
+            local held = (job.readyTick and Driver.tickCount < job.readyTick)
+                or (job.wakeTick and Driver.tickCount < job.wakeTick)
+            if not held and job.accumulated >= job.interval and job.interval > 0
+                and not job.urgent and Driver.spreadEnabled
+                and (Driver.heavyThisTick or (budget and budget <= 0)) then
+                -- Due, but this tick's share is spent: first in line next tick.
+                held = true
+                if not resumeAt then resumeAt = index end
+            end
             if not held and job.accumulated >= job.interval then
+                if budget and job.interval > 0 and not job.urgent then
+                    budget = budget - 1
+                end
                 job.readyTick = nil
+                job.wakeTick = nil
+                job.urgent = nil
                 local elapsed = job.accumulated
                 job.accumulated = 0
                 ranLastTickCount = ranLastTickCount + 1
@@ -465,8 +661,8 @@ local function OnUpdate()
                 end
             end
         end
-        index = index + 1
     end
+    Driver.resumeIndex = resumeAt or 1
 
     -- How many jobs made their FIRST run in the driver's first tick. This is
     -- the number the startup stagger exists to hold down -- unstaggered it is
@@ -564,10 +760,40 @@ end
 -- Makes a scheduled job run on the next tick instead of waiting out its
 -- interval. This is how event handlers accelerate polling without any module
 -- having to trust that the event exists.
-function Driver:Wake(name)
+--
+-- Jobs woken in the same tick run one per tick, in wake order: accepting or
+-- handing in a quest woke the tracker, navigator, quest sync and map layers
+-- together and they all ran in one frame (the FPS dip on quest accept /
+-- complete, ROADMAP). `now`: run on the next tick whatever else was woken,
+-- for a job the player is looking at (the quest dialogue).
+function Driver:Wake(name, now)
     local job = self.jobsByName[name]
-    if job and job.active then
+    if not job or not job.active then
+        return
+    end
+    if now or job.interval <= 0 then
         job.accumulated = job.interval
+        job.wakeTick = nil
+        job.urgent = job.interval > 0 or nil
+        return
+    end
+    local tick = self.tickCount or 0
+    -- Already due on the next tick (woken with `now`, or its interval ran
+    -- out), or already queued for a tick ahead: keep its place.
+    if job.wakeTick and job.wakeTick > tick then
+        return
+    end
+    if job.accumulated >= job.interval then
+        return
+    end
+    job.accumulated = job.interval
+    if self.wakeTick ~= tick then
+        self.wakeTick = tick
+        self.wakeSpread = 0
+    end
+    self.wakeSpread = self.wakeSpread + 1
+    if self.wakeSpread > 1 then
+        job.wakeTick = tick + self.wakeSpread
     end
 end
 

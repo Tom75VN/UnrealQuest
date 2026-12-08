@@ -988,6 +988,9 @@ end
 -- has changed. Database percentages are converted here once; projection to
 -- pixels happens every tick and only subtracts the player's yard position.
 function MinimapPins:BuildTargets(areaId, widthYards, heightYards, config)
+    if UQ.traceNote then UQ.traceNote("minimapBuild") end
+    local heavyDriver = UQ:GetModule("Driver")
+    if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
     local targets = {}
     local database = Database()
     local questState = QuestState()
@@ -1294,7 +1297,8 @@ end
 -- Map UVs run east with x and SOUTH with y; the minimap runs east with x and
 -- NORTH with y, so the vertical term is negated. This is the arithmetic the
 -- probe's `track` variant confirmed glued to the terrain, unchanged.
-function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, width, height, clampEdge)
+function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, width, height,
+    clampEdge, knownShape)
     local pixelsPerYard = width / span
     local playerYardX = playerX * widthYards
     local playerYardY = playerY * heightYards
@@ -1307,7 +1311,7 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
     -- every clamp below measures against the same edge, so a square map
     -- shows its corners and clamps along its sides rather than to the
     -- inscribed circle.
-    local shape = Client.GetMinimapShape()
+    local shape = knownShape or Client.GetMinimapShape()
     self.minimapShape = shape
     local objectiveIndex = 1
     local objectiveBorderIndex = 1
@@ -1494,6 +1498,53 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
 end
 
 -- Refresh -------------------------------------------------------------------
+
+-- Seconds after which a pass re-projects even when nothing it reads moved:
+-- the safety net for an input this check does not list.
+local PROJECTION_RECHECK = 1
+
+-- Whether the last projection still stands: same player position, minimap
+-- size, zoom span and shape, the same target list, hover, focus, followed
+-- quest and settings, and the area layer already drawn. A player standing
+-- still re-placed every pin ten times a second, each through several
+-- guarded client calls; that walk was most of this layer's Lua time and grew
+-- with every quest shown (ROADMAP, performance). Records the inputs when it
+-- answers false, since the caller then projects.
+function MinimapPins:ProjectionUnchanged(playerX, playerY, width, height, span,
+    clampEdge, shape, followKey, config, now)
+    local last = self.projected
+    if not last then
+        last = {}
+        self.projected = last
+    end
+    local areas = UQ:GetModule("MinimapAreas")
+    local areasPending = areas and areas.entries and table.getn(areas.entries) > 0
+        and areas.lastProjectKey == nil
+    local dotScale = config and config:Get("minimapObjectiveDotScale")
+    local followArrow = config and config:Get("minimapFollowArrow")
+    local showAll = config and config:Get("mapShowAllAreas") and true or false
+    if not self.poolsHidden and not areasPending
+        and type(now) == "number" and type(last.at) == "number"
+        and now - last.at < PROJECTION_RECHECK
+        and last.playerX == playerX and last.playerY == playerY
+        and last.width == width and last.height == height and last.span == span
+        and last.clampEdge == clampEdge and last.shape == shape
+        and last.targets == self.targets and last.followKey == followKey
+        and last.hoverQuestKey == self.hoverQuestKey and last.focusPin == self.focusPin
+        and last.focusActive == self.focusActive and last.dotScale == dotScale
+        and last.followArrow == followArrow and last.showAll == showAll then
+        return true
+    end
+    last.at = now
+    last.playerX, last.playerY = playerX, playerY
+    last.width, last.height, last.span = width, height, span
+    last.clampEdge, last.shape = clampEdge, shape
+    last.targets, last.followKey = self.targets, followKey
+    last.hoverQuestKey, last.focusPin = self.hoverQuestKey, self.focusPin
+    last.focusActive, last.dotScale = self.focusActive, dotScale
+    last.followArrow, last.showAll = followArrow, showAll
+    return false
+end
 
 function MinimapPins:Refresh()
     local config = UQ:GetModule("Config")
@@ -1701,7 +1752,12 @@ function MinimapPins:Refresh()
     end
 
     local clampEdge = not config or config:Get("minimapPinsClampEdge") ~= false
-    self:Project(report.playerX, report.playerY, yards[1], yards[2], span, width, height, clampEdge)
+    local shape = Client.GetMinimapShape()
+    if not self:ProjectionUnchanged(report.playerX, report.playerY, width, height,
+            span, clampEdge, shape, followKey, config, now) then
+        self:Project(report.playerX, report.playerY, yards[1], yards[2], span, width, height,
+            clampEdge, shape)
+    end
 
     identity.zoom = tostring(zoom)
     identity.span = span

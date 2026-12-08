@@ -31,7 +31,7 @@ AreaContours.PROFILE = {
 -- budgets cannot split this work. Advance an exact number of 800-cell grid
 -- rows per driver tick instead; the finished geometry is byte-for-byte the
 -- same as the synchronous path.
-local BUILD_ROWS_PER_TICK = 8
+local BUILD_ROWS_PER_TICK = 4
 local PATCH_CACHE_LIMIT = 64
 AreaContours.patchCache = {}
 AreaContours.patchCacheCount = 0
@@ -514,12 +514,46 @@ end
 -- in grid cells. The texture spans distanceLeft..distanceRight across its
 -- width.
 local function BeginProfileBuild(self, locations, padding)
-    local patches = {}
-    local reach = -PROFILE_D_MIN + 0.01
-    local polygons = self:AreaPolygons(locations, padding, reach)
+    -- Nothing is computed here: the clusters, each cluster's hull and the
+    -- grid rows are separate steps (StepProfileBuild), so a newly accepted
+    -- quest never puts the whole build in one frame (accept-stutter trace on
+    -- MuMu, 2026-12-08: about 380k Lua instructions in one tick).
+    return {
+        patches = {},
+        reach = -PROFILE_D_MIN + 0.01,
+        locations = locations,
+        padding = padding,
+        active = {},
+        done = false,
+    }
+end
+
+-- One preparation step: the clusters, then one cluster's hull per call, then
+-- the row range. Returns true once the rows can be stepped.
+local function PrepareProfileBuild(build)
+    if not build.clusters then
+        build.clusters = BuildClusters(UniquePoints(build.locations))
+        build.clusterTotal = table.getn(build.clusters)
+        build.clusterIndex = 1
+        build.polygons = {}
+        build.locations = nil
+        return false
+    end
+    if build.clusterIndex <= build.clusterTotal then
+        table.insert(build.polygons, IsoPolygon(ExpandedHull(
+            build.clusters[build.clusterIndex], build.padding or HULL_PADDING),
+            build.reach))
+        build.clusterIndex = build.clusterIndex + 1
+        return false
+    end
+    local polygons = build.polygons
     local polygonTotal = table.getn(polygons)
+    build.polygonTotal = polygonTotal
+    build.clusters = nil
     if polygonTotal == 0 then
-        return { patches = patches, done = true }
+        build.row, build.lastRow = 1, 0
+        build.prepared = true
+        return true
     end
     local minY, maxY = nil, nil
     local index = 1
@@ -529,23 +563,31 @@ local function BeginProfileBuild(self, locations, padding)
         if not maxY or poly.maxY > maxY then maxY = poly.maxY end
         index = index + 1
     end
-    local firstRow = math.max(0, math.floor((minY - reach) / Y_SCALE - 0.5))
-    local lastRow = math.min(GRID - 1, math.ceil((maxY + reach) / Y_SCALE - 0.5))
-    return {
-        patches = patches,
-        reach = reach,
-        polygons = polygons,
-        polygonTotal = polygonTotal,
-        active = {},
-        row = firstRow,
-        lastRow = lastRow,
-        done = false,
-    }
+    local reach = build.reach
+    build.row = math.max(0, math.floor((minY - reach) / Y_SCALE - 0.5))
+    build.lastRow = math.min(GRID - 1, math.ceil((maxY + reach) / Y_SCALE - 0.5))
+    build.prepared = true
+    return true
 end
 
 local function StepProfileBuild(build, rowBudget)
     if build.done then
         return true, build.patches
+    end
+    if not build.prepared then
+        -- A full-grid budget (the synchronous paths) prepares in one call;
+        -- a per-tick budget spends this tick on one preparation step.
+        local ready = PrepareProfileBuild(build)
+        while not ready and rowBudget >= GRID do
+            ready = PrepareProfileBuild(build)
+        end
+        if not ready then
+            return false, build.patches
+        end
+        if rowBudget < GRID then
+            if build.row > build.lastRow then build.done = true end
+            return build.done, build.patches
+        end
     end
     local processed = 0
     while build.row <= build.lastRow and processed < rowBudget do

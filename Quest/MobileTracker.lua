@@ -807,6 +807,7 @@ function MobileTracker:CheckAutoClose(now)
 end
 
 function MobileTracker:Refresh()
+    if UQ.traceNote then UQ.traceNote("mobileTracker") end
     local frame = self.frame
     if not frame then
         return
@@ -857,6 +858,8 @@ function MobileTracker:Refresh()
     self.settlePending = signature ~= self.signature
     if signature ~= self.signature or settle then
         self.signature = signature
+        local heavyDriver = UQ:GetModule("Driver")
+        if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
         -- The panel is always opaque: the desktop opacity option left it
         -- see-through over the world (user report 2026-11-29).
         self:Redraw(lines, width)

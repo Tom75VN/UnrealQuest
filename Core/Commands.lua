@@ -2034,6 +2034,68 @@ local function ShowPerf(target)
             .. " -- /uq perf " .. verb .. " on/off")
         return
     end
+    if verb == "hook" then
+        -- Every later event trace (dialogue events, rows, actions) also
+        -- samples the Lua work per function, until /reload.
+        driver.traceHookAll = true
+        Line("perf: event traces sample Lua work until /reload")
+        return
+    end
+    if verb == "arm" then
+        -- An armed trace: every frame for N seconds (default 8) with the Lua
+        -- work per addon, for an interaction made while it runs.
+        local seconds = tonumber(prefix) or 8
+        driver:Trace("arm", seconds, true)
+        Line("perf: armed " .. tostring(seconds) .. "s -- /reload to save frameTrace")
+        return
+    end
+    if verb == "cost" then
+        -- One rebuild run now, inside a 1 s frame trace (frameTrace): the
+        -- frame it lands in, against "cost none", is its cost. A step name
+        -- forces that rebuild; any other name runs that driver job once.
+        local steps = {
+            none = function() end,
+            scan = function() UQ:GetModule("QuestState"):Scan() end,
+            navscene = function()
+                local nav = UQ:GetModule("Navigator")
+                nav.sceneDirty = true
+                nav:RefreshContext()
+            end,
+            tracker = function()
+                local tracker = UQ:GetModule("TrackerFrame")
+                tracker.dirty = true
+                tracker:Refresh()
+            end,
+            mobiletracker = function()
+                local mobile = UQ:GetModule("MobileTracker")
+                mobile.signature = nil
+                mobile:Refresh()
+            end,
+            minimap = function()
+                local pins = UQ:GetModule("MinimapPins")
+                pins.dirty = true
+                pins:Refresh()
+            end,
+            npcpins = function()
+                local pins = UQ:GetModule("NpcPins")
+                pins.dirty = true
+                pins:Refresh()
+            end,
+        }
+        local step = steps[prefix]
+        if not step then
+            local job = driver.jobsByName[prefix]
+            if job then step = function() job.callback(job.interval) end end
+        end
+        if not step then
+            Line("perf: cost none|scan|navscene|tracker|mobiletracker|minimap|npcpins|<job>")
+            return
+        end
+        driver:Trace("cost:" .. prefix, 1)
+        local ok, err = pcall(step)
+        if not ok then Line("perf: cost " .. prefix .. " failed: " .. tostring(err)) end
+        return
+    end
     if verb == "jobs" then
         local report = driver:GetJobReport()
         local index = 1

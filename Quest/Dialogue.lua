@@ -12,6 +12,13 @@ local Client = UQ.Client
 local Dialogue = UQ:NewModule("Dialogue")
 
 local POLL_INTERVAL = 0.10
+-- The full rebuild (BuildView: quest match, reward and gear reads, every
+-- string of the card) runs on every POLL_INTERVAL only while something is
+-- due: an event, a stock root opening or closing, a player action, a pending
+-- row or close, the target or game menu changing. Otherwise once per
+-- STABLE_INTERVAL as the safety net (Dialogue:RefreshDue). It ran ten times a
+-- second for as long as the card was up (FPS 34 -> 22, ROADMAP).
+local STABLE_INTERVAL = 0.5
 local TYPEWRITER_INTERVAL = 0.014625
 local TYPEWRITER_SHORT_PAUSE = 0.07
 local TYPEWRITER_LONG_PAUSE = 0.15
@@ -1347,6 +1354,8 @@ end
 
 function Dialogue:SelectRow(payload)
     if type(payload) ~= "table" then return end
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.Trace then driver:Trace("row:" .. tostring(payload.kind), 3) end
     if payload.kind == "rewardChoice" then
         self.selectedChoice = payload.index or 0
         self.lastSignature = nil
@@ -1366,10 +1375,13 @@ function Dialogue:SelectRow(payload)
         self.rowPending = { mode = self.mode, untilTime = Client.Now() + ROW_ANSWER_WAIT }
         self.modeHint = nil
         self.lastSignature = nil
+        self.refreshDue = true
     end
 end
 
 function Dialogue:RunAction(action, fromClick)
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.Trace then driver:Trace("action:" .. tostring(action), 3) end
     if fromClick and self:FinishTextReveal() then
         return
     elseif action == "selectRow" then
@@ -1429,6 +1441,7 @@ function Dialogue:RunAction(action, fromClick)
         Client.RunQuestDialogueAction("progress")
         self.modeHint = nil
         self.lastSignature = nil
+        self.refreshDue = true
     end
 end
 
@@ -1461,7 +1474,19 @@ function Dialogue:AutoAdvance(mode)
     return true
 end
 
+local function PlaceFlag(button, anchor, offsetX, offsetY)
+    return Client.PlaceQuestDialogueFlag(button, anchor, offsetX, offsetY)
+end
+
+local function FlagLanguageChanged()
+    Dialogue.pageKey = nil
+    Dialogue.revealKey = nil
+    Dialogue.lastSignature = nil
+    Dialogue:Refresh()
+end
+
 function Dialogue:Refresh()
+    if UQ.traceNote then UQ.traceNote("refresh") end
     Client.InstallQuestDialogueGuards()
     local questSignal, gossipSignal = Client.GetQuestDialogueSignal()
     local signalChanged = questSignal ~= self.questSignal or gossipSignal ~= self.gossipSignal
@@ -1601,33 +1626,61 @@ function Dialogue:Refresh()
     local translation = UQ:GetModule("QuestLogTranslation")
     local flagX, flagY = Client.GetQuestDialogueFlagInset(self.frame)
     if flags then
-        flags:Refresh({
-            key = "dialogue",
-            namePrefix = "UnrealQuestDialogueLanguageFlag",
-            quest = view.quest,
-            anchor = Client.GetQuestDialogueFlagAnchor(self.frame, view.showInspector),
-            translation = translation,
-            insetX = flagX,
-            insetY = flagY,
-            framed = Theme() ~= "parchment" and Theme() ~= "minimal",
-            theme = Theme(),
-            scale = Client.GetQuestDialogueFlagScale(),
-            place = function(button, anchor, offsetX, offsetY)
-                return Client.PlaceQuestDialogueFlag(button, anchor, offsetX, offsetY)
-            end,
-            onChanged = function()
-                Dialogue.pageKey = nil
-                Dialogue.revealKey = nil
-                Dialogue.lastSignature = nil
-                Dialogue:Refresh()
-            end,
-        })
+        -- One spec table and two functions for the session, not per poll.
+        local spec = self.flagSpec
+        if not spec then
+            spec = {
+                key = "dialogue",
+                namePrefix = "UnrealQuestDialogueLanguageFlag",
+                place = PlaceFlag,
+                onChanged = FlagLanguageChanged,
+            }
+            self.flagSpec = spec
+        end
+        local theme = Theme()
+        spec.quest = view.quest
+        spec.anchor = Client.GetQuestDialogueFlagAnchor(self.frame, view.showInspector)
+        spec.translation = translation
+        spec.insetX = flagX
+        spec.insetY = flagY
+        spec.framed = theme ~= "parchment" and theme ~= "minimal"
+        spec.theme = theme
+        spec.scale = Client.GetQuestDialogueFlagScale()
+        flags:Refresh(spec)
     end
     local now = Client.Now()
     self:StepTextReveal(now)
 end
 
+-- Whether the poll runs the full Refresh now (see STABLE_INTERVAL). Only
+-- reads here: two IsShown for the stock roots, and the target and game menu
+-- while a card is up.
+function Dialogue:RefreshDue()
+    local now = Client.Now() or 0
+    local due = self.refreshDue or self.closePending or self.rowPending
+        or (self.mode and not self.lastSignature)
+        or not self.refreshedAt or now - self.refreshedAt >= STABLE_INTERVAL
+        or (self.escapedAt and now - self.escapedAt <= ESCAPE_MENU_WINDOW)
+    if not due then
+        local questSignal, gossipSignal = Client.GetQuestDialogueSignal()
+        due = questSignal ~= self.questSignal or gossipSignal ~= self.gossipSignal
+    end
+    if not due and self.mode then
+        if self.focusName then
+            local name = Client.UnitExists("target") and Client.GetUnitName("target") or nil
+            due = name ~= self.focusName
+        end
+        due = due or Client.IsGameMenuShown()
+    end
+    if not due then return false end
+    self.refreshDue = nil
+    self.refreshedAt = now
+    return true
+end
+
 function Dialogue:OnDialogueEvent(event)
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.Trace then driver:Trace(event, 3) end
     if event == "GOSSIP_SHOW" or event == "QUEST_GREETING"
         or event == "QUEST_DETAIL" or event == "QUEST_ACCEPTED"
         or event == "QUEST_PROGRESS" or event == "QUEST_COMPLETE" then
@@ -1647,7 +1700,7 @@ function Dialogue:OnDialogueEvent(event)
         self.closePending = nil
         self.rowPending = nil
         local driver = UQ:GetModule("Driver")
-        if driver then driver:Wake("quest.dialogue") end
+        if driver then driver:Wake("quest.dialogue", true) end
     end
     if event == "GOSSIP_SHOW" then
         self.modeHint = "gossip"
@@ -1672,9 +1725,10 @@ function Dialogue:OnDialogueEvent(event)
         Client.SetNativeQuestDialogueSuppressed(closedKind, false, false)
         self.closePending = closedKind == "gossip" and "quest" or "gossip"
         local driver = UQ:GetModule("Driver")
-        if driver then driver:Wake("quest.dialogue") end
+        if driver then driver:Wake("quest.dialogue", true) end
     end
     self.lastSignature = nil
+    self.refreshDue = true
 end
 
 function Dialogue:OnInit()
@@ -1695,9 +1749,12 @@ function Dialogue:OnInit()
             and (not self.closePending or self.closePending == kind)
         local takes = TakesInteraction(kind == "gossip" and "gossip" or "detail",
             holding)
+        local driver = UQ:GetModule("Driver")
+        if driver and driver.Trace then driver:Trace("show:" .. tostring(kind), 3) end
         if takes then
+            Dialogue.refreshDue = true
             local driver = UQ:GetModule("Driver")
-            if driver then driver:Wake("quest.dialogue") end
+            if driver then driver:Wake("quest.dialogue", true) end
         end
         return takes
     end)
@@ -1752,6 +1809,7 @@ function Dialogue:OnEnable()
     local driver = UQ:GetModule("Driver")
     if driver then
         driver:Schedule("quest.dialogue", POLL_INTERVAL, function()
+            if not Dialogue:RefreshDue() then return end
             Dialogue:Refresh()
             Dialogue:SyncInterfaceHidden()
             Dialogue:SyncKeyboard()

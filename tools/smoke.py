@@ -2379,11 +2379,14 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.7.3'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.0'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
 print("bootstrapping")
+# The fake clock below jumps by whole seconds: every tick would read as a slow
+# frame and spread the jobs (Driver spreading has its own check further down).
+rt.execute("UnrealQuest:GetModule('Driver').spreadEnabled = false")
 rt.execute("UQ_TEST_FIRE('VARIABLES_LOADED')")
 check("init ran on VARIABLES_LOADED", rt.eval("SlashCmdList.UNREALQUEST ~= nil"))
 check("saved variables created", rt.eval("UnrealQuestDB ~= nil and UnrealQuestDB.schema == 1"))
@@ -5492,12 +5495,15 @@ check("a language nobody asked for stays one packed string", rt.eval(
     "UnrealQuestData.units_ruRU == nil "
     "and type(UnrealQuestData.packed.units_ruRU) == 'string' "
     "and UnrealQuestData.packed.quests_enUS == nil"))
-check("a packed language decodes on its first read", rt.eval("""(function()
+check("a packed language reads one row without decoding the whole language", rt.eval("""(function()
     local database = UnrealQuest:GetModule('Database')
     local row = database:GetQuestTextForLanguage(2, 'esES')
     return row ~= nil and row.T ~= nil and row.O ~= nil and row.D ~= nil
         and string.find(row.D, '\t', 1, true) == nil
-        and UnrealQuestData.packed.quests_esES == nil
+        and database:GetQuestTextForLanguage(2, 'esES') == row
+        and database:GetQuestTextForLanguage(99999999, 'esES') == nil
+        and type(UnrealQuestData.packed.quests_esES) == 'string'
+        and UnrealQuestData.quests_esES == nil
 end)()"""))
 check("every bundled quest text decodes", rt.eval("""(function()
     local database = UnrealQuest:GetModule('Database')
@@ -5586,6 +5592,27 @@ rt.execute("""
     UQ_TEST_LOG[2][7][1][1] = 'Kobold Vermin slain: 4/10'
     UnrealQuest:GetModule('QuestState'):RefreshObjectiveSlice()
 """)
+# Accepting or handing in a quest changes the followed quest; with the map
+# closed that rebuilt the whole world-map scene in one frame.
+check("a followed-quest change with the map closed waits for the map to open",
+      rt.eval("""(function()
+    local world = UnrealQuest:GetModule('WorldMapPins')
+    local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local open = UnrealQuest.Client.IsWorldMapOpen
+    local dirtyBefore, pendingBefore = world.dirty, world.pendingSceneDirty
+    UnrealQuest.Client.IsWorldMapOpen = function() return false end
+    world.dirty = false
+    world.pendingSceneDirty = false
+    mainQuest:Notify('MAIN_QUEST_CHANGED')
+    local deferred = world.dirty == false and world.pendingSceneDirty == true
+    UnrealQuest.Client.IsWorldMapOpen = function() return true end
+    world.pendingSceneDirty = false
+    mainQuest:Notify('MAIN_QUEST_CHANGED')
+    local eager = world.dirty == true and world.pendingSceneDirty == false
+    UnrealQuest.Client.IsWorldMapOpen = open
+    world.dirty, world.pendingSceneDirty = dirtyBefore, pendingBefore
+    return deferred and eager
+end)()"""))
 
 print("standalone dragonflight quest log")
 check("standalone mode installs the two-page quest log whose rows fit the page",
@@ -10762,6 +10789,24 @@ check("minimap draws a dot for every quest-creature spawn", rt.eval("""(function
     pins.dirty = true
     pins:Refresh()
     return valid
+end)()"""))
+check("a minimap refresh with nothing moved re-places no pin", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('MinimapPins')
+    pins.dirty = true
+    pins:Refresh()
+    local original = pins.Project
+    local projections = 0
+    pins.Project = function(self, a, b, c, d, e, f, g, h, i)
+        projections = projections + 1
+        return original(self, a, b, c, d, e, f, g, h, i)
+    end
+    pins:Refresh()
+    local skipped = projections == 0
+    pins.projected.at = -100
+    pins:Refresh()
+    local rechecked = projections == 1
+    pins.Project = original
+    return skipped and rechecked
 end)()"""))
 rt.execute("""
     local pins = UnrealQuest:GetModule('MinimapPins')
@@ -16673,6 +16718,64 @@ check("a job scheduled after the driver started is never held", rt.eval("""(func
     UQ_TEST_TICK(0.5, 1)
     driver:Unschedule('uq.test.latejob')
     return fired == true
+end)()"""))
+
+# Accepting or handing in a quest wakes the tracker, navigator and map layers
+# together; run in one frame they were the FPS dip on quest accept / complete.
+check("jobs woken in the same tick run one per tick, a `now` wake at once",
+      rt.eval("""(function()
+    local driver = UnrealQuest:GetModule('Driver')
+    local ran = {}
+    driver:Schedule('uq.test.wakea', 60, function() ran.a = driver.tickCount end)
+    driver:Schedule('uq.test.wakeb', 60, function() ran.b = driver.tickCount end)
+    driver:Schedule('uq.test.wakec', 60, function() ran.c = driver.tickCount end)
+    local start = driver.tickCount
+    driver:Wake('uq.test.wakea')
+    driver:Wake('uq.test.wakeb')
+    driver:Wake('uq.test.wakeb')
+    driver:Wake('uq.test.wakec', true)
+    UQ_TEST_TICK(0.01, 3)
+    driver:Unschedule('uq.test.wakea')
+    driver:Unschedule('uq.test.wakeb')
+    driver:Unschedule('uq.test.wakec')
+    return ran.a == start + 1 and ran.c == start + 1 and ran.b == start + 2
+end)()"""))
+
+# After a slow frame every job is due at once; MuMu measured 26-33 jobs in the
+# next tick, a second slow frame. They now run a few per tick.
+check("after a slow frame due jobs run a few per tick, a `now` wake at once",
+      rt.eval("""(function()
+    local driver = UnrealQuest:GetModule('Driver')
+    driver.spreadEnabled = true
+    driver.spreadUntil = nil
+    local names = {}
+    local ran = {}
+    local index = 1
+    while index <= 8 do
+        local name = 'uq.test.spread' .. index
+        names[index] = name
+        driver:Schedule(name, 0.1, function() ran[name] = driver.tickCount end)
+        index = index + 1
+    end
+    UQ_TEST_TICK(0.016, 30)
+    for _, name in ipairs(names) do ran[name] = nil end
+    driver.frameAverage = 0.016
+    driver:Wake(names[8], true)
+    local start = driver.tickCount
+    UQ_TEST_TICK(0.3, 1)
+    local first = 0
+    for _, name in ipairs(names) do
+        if ran[name] == start + 1 then first = first + 1 end
+    end
+    local urgent = ran[names[8]] == start + 1
+    UQ_TEST_TICK(0.016, 20)
+    local all = true
+    for _, name in ipairs(names) do
+        if not ran[name] then all = false end
+        driver:Unschedule(name)
+    end
+    driver.spreadEnabled = false
+    return urgent and first <= 4 and all
 end)()"""))
 
 check("an enabled layer schedules every driver job it owns", rt.eval("""(function()
@@ -23419,6 +23522,30 @@ check("edit mode owns the anchor; outside it the point stays TOPLEFT and a hold-
         and UnrealQuest:GetModule('MobileTracker').move == nil
 """))
 rt.execute("""
+    local nav = UnrealQuest:GetModule('Navigator')
+    local savedPinned = nav.IsPinned
+    nav.IsPinned = function() return true end
+    nav.hostMover, nav.hostMoverTried = false, false
+    nav:RegisterHostMover()
+    local entry = UQ_TEST_UUI_MOVERS['unrealquest.navigator']
+    UQ_TEST_UUI_NAV = nav.hostMover == true and entry ~= nil
+        and entry.frame == nav.frame and entry.options.scalable == true
+        and entry.options.onScale == nil
+        and entry.options.default.point == 'TOP'
+        and entry.options.default.relativePoint == 'TOP'
+    UQ_TEST_UUI_UNLOCKED = true
+    nav.shown = false
+    nav:Hide('noTarget')
+    UQ_TEST_UUI_NAV_PREVIEW = nav.shown == true
+    UQ_TEST_UUI_UNLOCKED = false
+    nav:Hide('noTarget')
+    UQ_TEST_UUI_NAV_PREVIEW = UQ_TEST_UUI_NAV_PREVIEW and nav.shown == false
+    nav.IsPinned = savedPinned
+    nav.hostMover, nav.hostMoverTried = false, false
+""")
+check("with the mobile unrealUI the navigator is a scalable edit-mode anchor, previewed there",
+      rt.eval("UQ_TEST_UUI_NAV and UQ_TEST_UUI_NAV_PREVIEW"))
+rt.execute("""
     UnrealUI = nil
     local mobile = UnrealQuest:GetModule('MobileTracker')
     mobile.hostMover, mobile.hostMoverTried, mobile.anchorTarget = false, false, nil
@@ -23713,7 +23840,21 @@ check("a dungeon or raid quest page shows that instance's own art", rt.eval("""(
         and core == 'Raids\\\\molten-core'
 end)()"""))
 rt.execute("""
-    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    function UQ_TEST_JOURNAL_TAP(row)
+        local list = UnrealQuestMobileJournalListArea
+        local x, y = UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y
+        -- The mock does no layout: give the list a real rectangle.
+        list.GetLeft = function() return 0 end
+        list.GetRight = function() return 100 end
+        list.GetBottom = function() return 0 end
+        list.GetTop = function() return 100 end
+        UQ_TEST_CURSOR_X = 50 * list:GetEffectiveScale()
+        UQ_TEST_CURSOR_Y = 50 * list:GetEffectiveScale()
+        row:GetScript('OnClick')()
+        UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = x, y
+        list.GetLeft, list.GetRight, list.GetBottom, list.GetTop = nil, nil, nil, nil
+    end
+    UQ_TEST_JOURNAL_TAP(UnrealQuestMobileJournalRowquest2)
     UnrealQuestMobileJournalFollow:GetScript('OnClick')()
 """)
 check("a row tap selects its quest and Follow Quest follows it, leaving the tracker alone", rt.eval("""(function()
@@ -23748,20 +23889,61 @@ check("a complete quest is listed first under its own header, not in a section o
         and table.getn(after) == 3 and after[1].kind == 'section' and after[1].zone == before[1].zone
         and after[1].count == 2 and after[2].quest == wolves and after[3].quest == before[2].quest
 end)()"""))
+check("a swipe scrolls the quest list by pixels and glides on after the finger leaves", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local list = UnrealQuestMobileJournalListArea
+    local real = journal:BuildEntries()
+    local entries, index = {}, 1
+    while index <= 40 do
+        entries[index] = { kind = 'quest', quest = real[2].quest }
+        index = index + 1
+    end
+    local x, y = UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y
+    list.GetLeft = function() return 0 end
+    list.GetRight = function() return 100 end
+    list.GetBottom = function() return 0 end
+    list.GetTop = function() return 100000 end
+    local scale = list:GetEffectiveScale()
+    local px = journal.s * UnrealQuestMobileJournal:GetEffectiveScale()
+    journal.listScroll = 1
+    journal:DrawList(entries, nil, 40)
+    journal.cursorX, journal.cursorY, journal.touch = nil, nil, nil
+    journal.listVelocity, journal.scrollTick = 0, nil
+    local now, cursor = 1000, 50 * scale
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 50 * scale, cursor
+    journal:StepTouch(now)
+    local step
+    for step = 1, 5 do
+        now, cursor = now + 0.016, cursor + 17 * px
+        UQ_TEST_CURSOR_Y = cursor
+        journal:StepTouch(now)
+    end
+    local dragged = journal.listScroll
+    for step = 1, 200 do
+        now = now + 0.016
+        journal:StepTouch(now)
+    end
+    local glided, velocity = journal.listScroll, journal.listVelocity
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = x, y
+    list.GetLeft, list.GetRight, list.GetBottom, list.GetTop = nil, nil, nil, nil
+    journal.listScroll, journal.touch, journal.signature = 1, nil, nil
+    journal:Refresh()
+    return math.abs(dragged - 86) < 0.5 and glided > dragged + 100 and velocity == 0
+end)()"""))
 check("the journal has only All and Zone tabs (mobile has no tracked set)", rt.eval("""(function()
     return getglobal('UnrealQuestMobileJournalTabtracked') == nil
         and UnrealQuestMobileJournalTaball:IsShown() and UnrealQuestMobileJournalTabzone:IsShown()
 end)()"""))
 rt.execute("""
     UnrealQuestMobileJournalTaball:GetScript('OnClick')()
-    UnrealQuestMobileJournalRowsection1:GetScript('OnClick')()
+    UQ_TEST_JOURNAL_TAP(UnrealQuestMobileJournalRowsection1)
 """)
 check("a header tap folds its quests and shows their count", rt.eval("""(function()
     return not UnrealQuestMobileJournalRowquest1:IsShown()
         and string.find(UnrealQuestMobileJournalRowsection1.label.text, '(2)', 1, true) ~= nil
 end)()"""))
 rt.execute("""
-    UnrealQuestMobileJournalRowsection1:GetScript('OnClick')()
+    UQ_TEST_JOURNAL_TAP(UnrealQuestMobileJournalRowsection1)
     UnrealQuestMobileJournalSearch:GetScript('OnClick')()
     UnrealQuestMobileJournalSearchBox:SetText('wolves')
     UnrealQuest:GetModule('MobileJournal'):Tick()
@@ -23775,7 +23957,7 @@ check("search narrows the list to matching titles", rt.eval("""(function()
 end)()"""))
 rt.execute("""
     UnrealQuestMobileJournalSearch:GetScript('OnClick')()
-    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UQ_TEST_JOURNAL_TAP(UnrealQuestMobileJournalRowquest2)
     UQ_TEST_JOURNAL_ABANDONED = nil
     function SetAbandonQuest() UQ_TEST_JOURNAL_ABANDON_TARGET = GetQuestLogSelection() end
     function AbandonQuest() UQ_TEST_JOURNAL_ABANDONED = UQ_TEST_JOURNAL_ABANDON_TARGET end
@@ -23820,7 +24002,7 @@ check("the second tap abandons that quest's log row and closes the menu", rt.eva
     return UQ_TEST_JOURNAL_ABANDONED == wolves.index and not UnrealQuestMobileJournalMenu:IsShown()
 end)()"""))
 rt.execute("""
-    UnrealQuestMobileJournalRowquest2:GetScript('OnClick')()
+    UQ_TEST_JOURNAL_TAP(UnrealQuestMobileJournalRowquest2)
     UnrealQuestMobileJournalMap:GetScript('OnClick')()
 """)
 check("Show on Map closes the journal and reveals the quest on the map", rt.eval("""(function()

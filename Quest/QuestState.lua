@@ -61,6 +61,7 @@ QuestState.scanCount = 0
 local objectiveCursor = 1
 
 local function Notify(event, quest, targetsChanged)
+    if UQ.traceNote then UQ.traceNote(event) end
     local index = 1
     local total = table.getn(QuestState.listeners)
     while index <= total do
@@ -442,6 +443,13 @@ function QuestState:Scan()
         UQ.PruneQuestColors(seen)
     end
 
+    -- Listeners rebuild on these (tracker, scenes, pins): the driver keeps
+    -- the rest of this tick's jobs for the next ones.
+    if table.getn(added) > 0 or table.getn(removed) > 0 or table.getn(completed) > 0
+        or table.getn(objectiveChanges) > 0 then
+        local heavyDriver = UQ:GetModule("Driver")
+        if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
+    end
     local notifyIndex = 1
     local notifyTotal = table.getn(added)
     while notifyIndex <= notifyTotal do
