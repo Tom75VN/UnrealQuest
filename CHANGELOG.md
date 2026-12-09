@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.1
+
+### Added
+
+- Bug reports: /uq hudtest records the interface so a blinking HUD can be diagnosed.
+
+### Fixed
+
+#### Mobile
+
+- Quest tracker: it no longer moves by accident; without unrealUI, tick "Hold tracker to move it" in Settings to move it.
+
 ## 0.8.0
 
 ### Added

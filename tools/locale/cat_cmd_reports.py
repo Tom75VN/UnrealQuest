@@ -1311,6 +1311,30 @@ STRINGS = {
     u"нечего показать: %s",
     u"无可提示的目标：%s",
 ),
+"CMD_HUDTEST_STARTED": (
+    u"HUD test: recording for %s s. Turn in a quest now, then type /uq hudtest stop.",
+    u"Test de l'interface : enregistrement pendant %s s. Rendez une quete maintenant, puis tapez /uq hudtest stop.",
+    u"Тест интерфейса: запись %s с. Сдайте задание сейчас, затем введите /uq hudtest stop.",
+    u"界面测试：录制 %s 秒。现在交一个任务，然后输入 /uq hudtest stop。",
+),
+"CMD_HUDTEST_STOPPED": (
+    u"HUD test: stopped, %s lines recorded.",
+    u"Test de l'interface : arrete, %s lignes enregistrees.",
+    u"Тест интерфейса: остановлен, записано строк: %s.",
+    u"界面测试：已停止，记录了 %s 行。",
+),
+"CMD_HUDTEST_SEND": (
+    u"Type /reload, then send unrealQuest.lua and unrealUI.lua from the SavedVariables folder.",
+    u"Tapez /reload, puis envoyez unrealQuest.lua et unrealUI.lua du dossier SavedVariables.",
+    u"Введите /reload, затем отправьте unrealQuest.lua и unrealUI.lua из папки SavedVariables.",
+    u"输入 /reload，然后发送 SavedVariables 文件夹中的 unrealQuest.lua 和 unrealUI.lua。",
+),
+"CMD_HUDTEST_IDLE": (
+    u"HUD test: no recording is running.",
+    u"Test de l'interface : aucun enregistrement en cours.",
+    u"Тест интерфейса: запись не идёт.",
+    u"界面测试：当前没有录制。",
+),
 "CMD_RARE_PROXIMITY_NOTE": (
     u"this is proximity to a recorded spawn, not a live sighting -- see docs/RARE-ALERT.md",
     u"c'est la proximité d'une apparition connue, pas une observation en direct — voir docs/RARE-ALERT.md",

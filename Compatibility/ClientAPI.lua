@@ -25286,6 +25286,7 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
                 end
                 if alpha > 0 and Client.HideObject(frame) then
                     hiddenInterface[name] = frame
+                    if UQ.hudTestNote then UQ.hudTestNote("hide:" .. name) end
                 end
             end
             index = index + 1
@@ -25308,17 +25309,29 @@ Client.SetGameInterfaceHidden, Client.KeepGameInterfaceHidden = (function()
             local unit = lists.units[name]
             if not unit or Client.UnitExists(unit) then
                 Client.ShowObject(frame)
+                if UQ.hudTestNote then UQ.hudTestNote("show:" .. name) end
             end
             hiddenInterface[name] = nil
         end
     end
     local function KeepHidden()
         local any = false
-        for _, frame in pairs(hiddenInterface) do
+        for name, frame in pairs(hiddenInterface) do
             any = true
-            if Client.IsObjectShown(frame) then Client.HideObject(frame) end
+            if Client.IsObjectShown(frame) then
+                -- Its owner showed it again since the last frame.
+                if UQ.hudTestNote then UQ.hudTestNote("rehide:" .. name) end
+                Client.HideObject(frame)
+            end
         end
         if any then HideWorldTooltip() end
+    end
+    -- The names hidden right now, sorted and joined (HUD blink test only).
+    Client.DescribeGameInterfaceHidden = function()
+        local names = {}
+        for name in pairs(hiddenInterface) do table.insert(names, name) end
+        table.sort(names)
+        return table.concat(names, ",")
     end
     return SetHidden, KeepHidden
 end)()
@@ -25345,6 +25358,155 @@ function Client.HideGameMenu()
     local hide = Resolve("HideUIPanel")
     if hide and pcall(hide, menu) then return true end
     return Client.HideObject(menu)
+end
+
+-- HUD blink test (Quest/HudBlinkTest.lua) ------------------------------------
+-- Read-only probes for a player-run recording, plus one best-effort
+-- instrument: Show/Hide replaced on a frame's own table so a Lua caller is
+-- named (debug.getinfo, lua.debug_library_count_hook_and_getinfo). Whether an
+-- instance field shadows a widget method on this client is unverified; the
+-- recording itself says so (a state change with no call logged beside it).
+-- A call made from the client's C side never passes through the wrapper.
+do
+    -- "addon:file@line" for a Lua chunk; backslash-free, so it may be saved.
+    local function Place(info)
+        local source = info and info.source
+        if type(source) ~= "string" or source == "=[C]" then return nil end
+        local _, _, addon = string.find(source, "[Aa]dd[Oo]ns[\\/]([^\\/]+)")
+        local _, _, file = string.find(source, "([^\\/]+)%.lua")
+        local text = (addon or "client") .. ":" .. (file or "?")
+        if info.currentline and info.currentline > 0 then
+            text = text .. "@" .. tostring(info.currentline)
+        end
+        return text
+    end
+
+    -- The first two Lua frames above the wrapper that called this.
+    function Client.HudTestCaller()
+        if type(debug) ~= "table" or type(debug.getinfo) ~= "function" then
+            return "nodebug"
+        end
+        local found = {}
+        local level = 3
+        while level <= 9 and table.getn(found) < 2 do
+            local ok, info = pcall(debug.getinfo, level, "Sl")
+            if not ok or not info then break end
+            local place = Place(info)
+            if place then table.insert(found, place) end
+            level = level + 1
+        end
+        if table.getn(found) == 0 then return "C" end
+        return table.concat(found, "<")
+    end
+
+    -- "-" missing, "0" hidden, "h" shown under a hidden parent, "a" visible
+    -- at alpha 0, "v" visible.
+    function Client.HudTestFrameState(name)
+        local frame = ResolveObject(name)
+        if not frame then return "-" end
+        if not Client.IsObjectShown(frame) then return "0" end
+        if not Client.IsObjectVisible(frame) then return "h" end
+        local alpha = Client.GetObjectAlpha(frame)
+        if type(alpha) == "number" and alpha < 0.05 then return "a" end
+        return "v"
+    end
+
+    -- "Parent:1>Grandparent:0>..." (1 shown, 0 hidden), up to eight levels.
+    function Client.DescribeHudTestParents(name)
+        local frame = ResolveObject(name)
+        if not frame then return "-" end
+        local parts = {}
+        local depth = 0
+        while depth < 8 do
+            if type(frame.GetParent) ~= "function" then break end
+            local ok, parent = pcall(frame.GetParent, frame)
+            if not ok or not parent then break end
+            local label = "?"
+            if type(parent.GetName) == "function" then
+                local named, value = pcall(parent.GetName, parent)
+                if named and type(value) == "string" and value ~= "" then label = value end
+            end
+            table.insert(parts, label .. ":" .. (Client.IsObjectShown(parent) and "1" or "0"))
+            frame = parent
+            depth = depth + 1
+        end
+        if table.getn(parts) == 0 then return "root" end
+        return table.concat(parts, ">")
+    end
+
+    -- Both stock NPC roots: shown, suppressed, concealed, parked, generation.
+    function Client.DescribeQuestDialogueRoots()
+        local names = Client.QUEST_DIALOGUE_ROOT_NAMES
+        local parts = {}
+        local index = 1
+        while index <= 2 do
+            local frame = ResolveObject(names[index])
+            local text = names[index] == "QuestFrame" and "q" or "g"
+            if frame then
+                text = text .. (Client.IsObjectShown(frame) and "S" or "s")
+                    .. (frame.unrealQuestDialogueSuppress and "U" or "u")
+                    .. (frame.unrealQuestDialogueConcealed and "C" or "c")
+                    .. (Client.IsQuestDialogueRootParked(frame) and "P" or "p")
+                    .. tostring(frame.unrealQuestDialogueGeneration or 0)
+            else
+                text = text .. "-"
+            end
+            table.insert(parts, text)
+            index = index + 1
+        end
+        return table.concat(parts, " ")
+    end
+
+    -- note(name, "Show"|"Hide", caller) on every Lua Show/Hide of `name`.
+    function Client.InstrumentHudTestFrame(name, note)
+        local frame = ResolveObject(name)
+        if type(frame) ~= "table" or frame.unrealQuestHudTest then return false end
+        local show, hide = frame.Show, frame.Hide
+        if type(show) ~= "function" or type(hide) ~= "function" then return false end
+        local saved = { show = rawget(frame, "Show"), hide = rawget(frame, "Hide") }
+        local installed = pcall(function()
+            frame.Show = function(self, a, b)
+                pcall(note, name, "Show", Client.HudTestCaller())
+                return show(self, a, b)
+            end
+            frame.Hide = function(self, a, b)
+                pcall(note, name, "Hide", Client.HudTestCaller())
+                return hide(self, a, b)
+            end
+        end)
+        if not installed then
+            pcall(function() frame.Show = saved.show; frame.Hide = saved.hide end)
+            return false
+        end
+        frame.unrealQuestHudTest = saved
+        return true
+    end
+
+    function Client.RestoreHudTestFrame(name)
+        local frame = ResolveObject(name)
+        if type(frame) ~= "table" or not frame.unrealQuestHudTest then return end
+        local saved = frame.unrealQuestHudTest
+        frame.unrealQuestHudTest = nil
+        pcall(function() frame.Show = saved.show; frame.Hide = saved.hide end)
+    end
+
+    -- unrealUI's own half of the recording (its mobile/hudblinkdiag.lua), when
+    -- that unrealUI has it. Addon function, not client API.
+    function Client.StartUnrealUIHudTest(seconds)
+        local host = ResolveObject("UnrealUI")
+        local test = type(host) == "table" and host.HudBlinkTest
+        if type(test) ~= "table" or type(test.Start) ~= "function" then return false end
+        local ok = pcall(test.Start, seconds)
+        return ok and true or false
+    end
+
+    function Client.StopUnrealUIHudTest()
+        local host = ResolveObject("UnrealUI")
+        local test = type(host) == "table" and host.HudBlinkTest
+        if type(test) ~= "table" or type(test.Stop) ~= "function" then return false end
+        local ok = pcall(test.Stop)
+        return ok and true or false
+    end
 end
 
 function Client.SetNativeQuestDialogueSuppressed(kind, suppress, restore)

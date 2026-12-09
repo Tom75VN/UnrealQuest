@@ -2379,7 +2379,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.0'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.1'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -27484,6 +27484,36 @@ check("a theme's larger button font re-fits the same label instead of wrapping i
     local refit = C.QUEST_DIALOGUE_FITS.pending[button.unrealQuestLabel] == true
     if saved then C.ShowQuestDialogueButton(frame, button, saved, entry) end
     return settled and refit
+end)()
+"""))
+
+# /uq hudtest: a player-run recording into the hudBlinkTest section. Lines
+# for a dialogue event and a HUD frame shown, the caller of an instrumented
+# Show logged, and the instrument removed again on stop.
+check("hud blink test records and cleans up", rt.eval("""
+(function()
+    local bar = CreateFrame('Frame', 'MainMenuBar', UIParent)
+    bar:Hide()
+    SlashCmdList.UNREALQUEST('hudtest 30')
+    local test = UnrealQuest:GetModule('HudBlinkTest')
+    local armed = test.active and UnrealQuest.hudTestNote ~= nil
+        and rawget(bar, 'Show') ~= nil
+    UnrealQuest:GetModule('Dialogue'):OnDialogueEvent('QUEST_FINISHED')
+    UQ_TEST_TICK(0.1, 2)
+    bar:Show()
+    UQ_TEST_TICK(0.1, 2)
+    SlashCmdList.UNREALQUEST('hudtest stop')
+    local section = UnrealQuestDB.hudBlinkTest or {}
+    local event, visible, call = false, false, false
+    for key, line in pairs(section) do
+        if string.find(line, 'N ev:QUEST_FINISHED', 1, true) then event = true end
+        if string.find(line, 'MainMenuBar=v', 1, true) then visible = true end
+        if string.find(line, 'N call MainMenuBar.Show<', 1, true) then call = true end
+    end
+    local restored = rawget(bar, 'Show') == nil and bar.unrealQuestHudTest == nil
+    return armed and event and visible and call and restored
+        and section.meta ~= nil and section.summary ~= nil
+        and not test.active and UnrealQuest.hudTestNote == nil
 end)()
 """))
 

@@ -1137,8 +1137,17 @@ local function BuildGeneralSection(page)
     page.y = row2Top
     page.Checkbox("trackerProgressBar", UQ.L("SETTINGS_TRACKER_PROGRESS_BAR"),
         nil, { left = column, width = TEXT_WIDTH - column, advance = CHECKBOX_ADVANCE })
+    local row3Top = page.y
+    -- Mobile without unrealUI only (its edit mode moves the tracker there), in
+    -- the free half of this row: no extra height.
+    local holdMove = Client.IsMobile() and not Client.HasUnrealUIMobileMovers()
     page.Checkbox("trackerNearestFirst", UQ.L("SETTINGS_TRACKER_NEAREST_FIRST"),
-        nil, { width = SX(230), advance = CHECKBOX_ADVANCE })
+        nil, { width = SX(230), advance = holdMove and 0 or CHECKBOX_ADVANCE })
+    if holdMove then
+        page.y = row3Top
+        page.Checkbox("trackerMobileHoldMove", UQ.L("SETTINGS_TRACKER_HOLD_MOVE"),
+            nil, { left = column, width = TEXT_WIDTH - column, advance = CHECKBOX_ADVANCE })
+    end
 
     -- The addon's language (user request, 2026-11-29: a dropdown here instead
     -- of the header flags), only in the standalone window: with unrealUI the

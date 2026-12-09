@@ -348,6 +348,12 @@ STRINGS = {
     "/uq worldscan <n>         один дочерний объект целиком: все области и дети",
     "/uq worldscan <n>         完整显示某个子对象：所有区域与子级",
 ),
+"CMD_HELP_HUDTEST": (
+    "/uq hudtest [stop]        record the HUD for a bug report",
+    "/uq hudtest [stop]        enregistrer l'interface pour un rapport de bug",
+    "/uq hudtest [stop]        записать интерфейс для отчёта об ошибке",
+    "/uq hudtest [stop]        录制界面状态，用于错误报告",
+),
 "CMD_HELP_DEBUG": (
     "/uq debug     toggle debug output",
     "/uq debug     activer/désactiver la sortie de débogage",

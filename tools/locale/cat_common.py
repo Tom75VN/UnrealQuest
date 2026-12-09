@@ -1150,6 +1150,12 @@ STRINGS.update({
     "Показывать только задания текущей зоны",
     "仅显示当前区域的任务",
 ),
+"SETTINGS_TRACKER_HOLD_MOVE": (
+    "Hold tracker to move it",
+    "Maintenir le suivi pour le deplacer",
+    "Удержание для перемещения трекера",
+    "按住追踪器以移动",
+),
 "SETTINGS_HEADING_WORLD_MAP": ("World map", "Carte du monde", "Карта мира", "世界地图"),
 "SETTINGS_MAP_OBJECTIVE_STYLE": (
     "Show quest objectives as:",

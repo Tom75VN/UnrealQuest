@@ -118,6 +118,7 @@ local HELP_TAIL_KEYS = {
     "CMD_HELP_MARKS_GROUP",
     "CMD_HELP_WORLDSCAN",
     "CMD_HELP_WORLDSCAN_CHILD",
+    "CMD_HELP_HUDTEST",
     "CMD_HELP_DEBUG",
 }
 
@@ -2273,6 +2274,13 @@ local function Handler(message)
         ShowGearAdvisor()
     elseif command == "perf" then
         ShowPerf(UQ.Trim(target) or "")
+    elseif command == "hudtest" then
+        local test = UQ:GetModule("HudBlinkTest")
+        if test then
+            test:Command(target)
+        else
+            Line(UQ.L("CMD_MODULE_MISSING_REQUIRED"))
+        end
     elseif command == "debug" then
         UQ.debug = not UQ.debug
         if UQ.debug then

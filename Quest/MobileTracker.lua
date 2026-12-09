@@ -47,7 +47,9 @@ With unrealUI on the mobile client the panel is one of its edit-mode anchors
 setting: unrealUI keeps the position and the scale, and a hold-move or
 /uq tracker mobilereset saves into its store instead of trackerMobileX/Y.
 The stored point is kept TOPLEFT so the panel grows downward.
-unrealUI's "Lock HUD buttons" setting turns the hold-move off; its edit mode
+The hold-move exists only WITHOUT unrealUI (user request 2026-12-09: its edit
+mode has the anchor), and is OFF unless the player ticks "Hold tracker to move
+it" (trackerMobileHoldMove; it moved by accident). Its edit mode
 still moves the panel.
 ]]
 
@@ -69,8 +71,23 @@ local MOVER_ID = "unrealQuest.mobileTracker"
 -- starts a move after HOLD. While moving, a cursor step after TOUCH_GAP still
 -- or longer than MAX_JUMP is a new touch; a tap within TAP_GRACE of the start
 -- or of a drag step is the drag's own release.
-local HOLD = 0.5
-local HOLD_SLOP = 12
+--
+-- Accidental moves (user report 2026-12-09): a tap that slid a little fires no
+-- click, so its press was never cleared and, with the finger already up, ran
+-- into a move. Three guards, none needing a finger-up signal (there is none:
+-- IsMouseButtonDown has no record on this client):
+--   * HOLD is long enough that a tap, a pause of a camera drag or a resting
+--     thumb does not reach it, and HOLD_SLOP is tight so a sliding finger
+--     drops the press;
+--   * a tap's click blocks a new press for PRESS_COOLDOWN, so a double tap or
+--     a quick second tap never counts as a hold;
+--   * a move that sees no cursor step for IDLE_CANCEL seconds is abandoned
+--     unsaved: a deliberate hold is followed by a drag at once, a ghost one is
+--     not, and its fullscreen mover would otherwise block the game.
+local HOLD = 1.0
+local HOLD_SLOP = 8
+local PRESS_COOLDOWN = 1.0
+local IDLE_CANCEL = 5
 local TOUCH_GAP = 0.2
 local MAX_JUMP = 120
 local TAP_GRACE = 0.35
@@ -122,6 +139,7 @@ MobileTracker.snapshot = nil
 -- Moving: the time a press on the panel started, the move under way (a
 -- table, MobileTracker:BeginMove) and the fullscreen mover.
 MobileTracker.press = nil
+MobileTracker.pressBlockedUntil = 0
 MobileTracker.move = nil
 MobileTracker.mover = nil
 -- Registered as an unrealUI edit-mode anchor (tried once).
@@ -418,6 +436,7 @@ local function OnRowTap(row)
     end
     -- A tap's click: the press was no hold.
     MobileTracker.press = nil
+    MobileTracker.pressBlockedUntil = (Client.Now() or 0) + PRESS_COOLDOWN
     if not action then
         return
     end
@@ -622,9 +641,14 @@ end
 
 -- Moving -------------------------------------------------------------------------
 
--- Not in a fight, nor under the map, the journal or the chat, nor while
+-- Only when the player turned hold-to-move on (trackerMobileHoldMove), not in
+-- a fight, nor under the map, the journal or the chat, nor while
 -- unrealUI's HUD lock is on.
 function MobileTracker:CanMove()
+    -- With unrealUI the panel has an edit-mode anchor, so no hold-move at all.
+    if Client.HasUnrealUIMobileMovers() or Setting("trackerMobileHoldMove") ~= true then
+        return false
+    end
     if not self.frame or self.inCombat or self.mode == "combat" or self.chatOpen
             or Client.IsObjectVisible(self.frame) ~= true
             or Client.IsUnrealUIMobileHudLocked() then
@@ -656,7 +680,8 @@ function MobileTracker:WatchMove()
             if not Client.IsCursorNearMobileTracker(frame, HOLD_SLOP) then
                 self.press = nil
             end
-        elseif fresh and Client.IsCursorNearMobileTracker(frame, 0) and self:CanMove() then
+        elseif fresh and now >= self.pressBlockedUntil
+                and Client.IsCursorNearMobileTracker(frame, 0) and self:CanMove() then
             self.press = now
         end
     end
@@ -702,6 +727,11 @@ end
 function MobileTracker:StepMove(now)
     local move, frame = self.move, self.frame
     if self.inCombat or Client.IsObjectVisible(frame) ~= true then
+        self:FinishMove()
+        return
+    end
+    -- Never dragged: no finger on the screen, so abandon (nothing to save).
+    if not move.movedAt and now - move.cursorAt >= IDLE_CANCEL then
         self:FinishMove()
         return
     end

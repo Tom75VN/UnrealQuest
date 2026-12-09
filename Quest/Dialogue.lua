@@ -1181,6 +1181,7 @@ end
 -- Ends the NPC interaction from the player's side: losing the NPC target,
 -- or Escape (see CloseOnGameMenu).
 function Dialogue:CloseConversation()
+    if UQ.hudTestNote then UQ.hudTestNote("close:" .. tostring(self.mode)) end
     self.focusName = nil
     self:RunAction(self.mode == "gossip" and "closeGossip" or "closeQuest", false)
 end
@@ -1210,6 +1211,7 @@ function Dialogue:CloseOnGameMenu()
         return false
     end
     if not Client.IsGameMenuShown() then return false end
+    if UQ.hudTestNote then UQ.hudTestNote("gamemenu") end
     self.escapedAt = nil
     Client.HideGameMenu()
     if not cardUp then return false end
@@ -1380,6 +1382,7 @@ function Dialogue:SelectRow(payload)
 end
 
 function Dialogue:RunAction(action, fromClick)
+    if UQ.hudTestNote then UQ.hudTestNote("act:" .. tostring(action)) end
     local driver = UQ:GetModule("Driver")
     if driver and driver.Trace then driver:Trace("action:" .. tostring(action), 3) end
     if fromClick and self:FinishTextReveal() then
@@ -1679,6 +1682,7 @@ function Dialogue:RefreshDue()
 end
 
 function Dialogue:OnDialogueEvent(event)
+    if UQ.hudTestNote then UQ.hudTestNote("ev:" .. tostring(event)) end
     local driver = UQ:GetModule("Driver")
     if driver and driver.Trace then driver:Trace(event, 3) end
     if event == "GOSSIP_SHOW" or event == "QUEST_GREETING"

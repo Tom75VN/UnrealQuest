@@ -68,6 +68,9 @@ local SECTION_LIMITS = {
     -- Rare/Elite/Boss pin the player explicitly removes from a dungeon
     -- approach. Kept account-wide so every character contributes to one list.
     rareApproachIgnores = 2000,
+    -- A player-run recording (Quest/HudBlinkTest.lua): its lines plus six
+    -- fixed entries, cleared at each start.
+    hudBlinkTest = 1510,
 }
 
 local function SectionLimit(name)
@@ -495,6 +498,10 @@ local defaults = {
     -- (Quest/MobileJournal.lua) replaces the stock Quest Log. Toggled by /uq
     -- tracker journal. Ignored on desktop.
     trackerMobileJournal = true,
+    -- Holding the mobile panel moves it. Off by default (user report
+    -- 2026-12-09: it kept moving by accident). Never with unrealUI: its edit
+    -- mode moves the panel. Settings page, General, without unrealUI.
+    trackerMobileHoldMove = false,
 
     -- The "Quest markers" switch of unrealMap's mobile Layers menu
     -- (Quest/MapDrawer.lua) and of the desktop map header's Filters menu
