@@ -299,7 +299,7 @@ function Waypoint:RefreshContext()
     -- The same gate the map pins use: a uniquely resolved player area, and a
     -- view that can actually project the player. Sharing it is what keeps the
     -- marker and the blue tiles agreeing about when a quest is locatable.
-    local areaId, _, why = mapContext:GetCurrentZoneView()
+    local areaId, _, why = mapContext:GetCurrentZoneView(true)
     if not areaId then
         self.contextReason = why or "noZoneView"
         return

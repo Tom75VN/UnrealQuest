@@ -80,6 +80,60 @@ local function ResolveObject(name)
     return value
 end
 
+-- Reader methods, held per widget ------------------------------------------
+-- Reading a method off a widget allocates on this client: the shared widget
+-- metatable's __index is a function that hands back a NEW 72-byte closure on
+-- every read (two reads are not ==), while calling a closure already held
+-- allocates nothing, and neither do plain field reads, GetTime or getglobal
+-- (widgets.method_read_allocates_closure, MuMu probe 2026-12-10). The usual
+-- guard-then-call, type(f.IsShown) == "function" then pcall(f.IsShown, f),
+-- is two reads: at idle the addon read ~590 methods a second, nearly all the
+-- same few readers on the same frames, and that garbage is collector work
+-- paid on the frame.
+--
+-- Only READERS (Get*, Is*) are called through here; a writer's name may be
+-- passed only to test that the widget has it. A field set on a widget
+-- shadows its method on this client (same probe), and addons do replace
+-- writers that way (frame.Show = function() end), so a writer is always
+-- read fresh before it is called; no installed addon replaces a reader. A
+-- closure is held only when it is the widget's own method -- a second read
+-- returns a different closure -- so a replaced method, or a plain Lua
+-- table's, is read from the object every time, as before. The held closure
+-- works for that object exactly as a fresh read would. Cleared at HELD_LIMIT
+-- objects: GetRegions/GetChildren hand out a fresh wrapper per call, and
+-- those must not pile up here.
+do
+    local held = {}
+    local heldCount = 0
+    local HELD_LIMIT = 4096
+    function Client.ReaderMethod(object, name)
+        local methods = held[object]
+        if methods then
+            local method = methods[name]
+            if method then
+                return method
+            end
+        end
+        local method = object[name]
+        if type(method) ~= "function" then
+            return nil
+        end
+        if object[name] ~= method then
+            if not methods then
+                if heldCount >= HELD_LIMIT then
+                    held = {}
+                    heldCount = 0
+                end
+                methods = {}
+                held[object] = methods
+                heldCount = heldCount + 1
+            end
+            methods[name] = method
+        end
+        return method
+    end
+end
+
 -- unrealUI's namespace when it runs its full desktop UI, else nil. On the
 -- mobile client unrealUI exists with UnrealUI.mobile = true and runs only its
 -- settings window (user request, 2026-12-02), so every integration except
@@ -1350,10 +1404,12 @@ end
 -- empty first line while shown (true), or an unavailable visibility read (nil).
 function Client.GetGameTooltipUnitLabel()
     local tooltip = ResolveGameTooltip()
-    if not tooltip or type(tooltip.IsShown) ~= "function" then
+    -- Readers, held per widget (Client.ReaderMethod): polled at 10 Hz.
+    local isShown = tooltip and Client.ReaderMethod(tooltip, "IsShown")
+    if not isShown then
         return nil
     end
-    local shownOk, shown = pcall(tooltip.IsShown, tooltip)
+    local shownOk, shown = pcall(isShown, tooltip)
     if not shownOk then
         return nil
     end
@@ -1361,10 +1417,11 @@ function Client.GetGameTooltipUnitLabel()
         return nil, false
     end
     local label = ResolveObject("GameTooltipTextLeft1")
-    if not label or type(label.GetText) ~= "function" then
+    local getText = label and Client.ReaderMethod(label, "GetText")
+    if not getText then
         return nil, true
     end
-    local ok, text = pcall(label.GetText, label)
+    local ok, text = pcall(getText, label)
     if not ok or type(text) ~= "string" or text == "" then
         return nil, true
     end
@@ -1939,7 +1996,9 @@ end
 -- coloured child is rendered on the fullscreen map while its view changes.
 function Client.GetWorldMapCanvas()
     local canvas = ResolveObject("WorldMapButton")
-    if not canvas or type(canvas.GetWidth) ~= "function" or type(canvas.GetHeight) ~= "function" then
+    -- Readers, held per widget (Client.ReaderMethod): asked many times a pass.
+    if not canvas or not Client.ReaderMethod(canvas, "GetWidth")
+        or not Client.ReaderMethod(canvas, "GetHeight") then
         return nil
     end
     return canvas
@@ -2088,8 +2147,8 @@ function Client.GetWorldMapCanvasSize()
     if not canvas then
         return nil
     end
-    local widthOk, width = pcall(canvas.GetWidth, canvas)
-    local heightOk, height = pcall(canvas.GetHeight, canvas)
+    local widthOk, width = pcall(Client.ReaderMethod(canvas, "GetWidth"), canvas)
+    local heightOk, height = pcall(Client.ReaderMethod(canvas, "GetHeight"), canvas)
     if not widthOk or not heightOk or type(width) ~= "number" or type(height) ~= "number"
         or width <= 0 or height <= 0 then
         return nil
@@ -2098,7 +2157,10 @@ function Client.GetWorldMapCanvasSize()
 end
 
 function Client.HideObject(object)
-    if not object or type(object.Hide) ~= "function" then
+    -- Read once: every method read allocates (Client.ReaderMethod). A writer,
+    -- so read from the object on every call.
+    local hide = object and object.Hide
+    if type(hide) ~= "function" then
         return false
     end
     local ok
@@ -2106,7 +2168,7 @@ function Client.HideObject(object)
         -- Kept for its release (Client.ForwardWorldMapMouse).
         ok = Client.SetWorldMapPinShown(object, false)
     else
-        ok = pcall(object.Hide, object)
+        ok = pcall(hide, object)
         Client.DetachHiddenWorldMapFrame(object)
     end
     local layers = object.unrealQuestLinkedLayers
@@ -2114,8 +2176,9 @@ function Client.HideObject(object)
     local total = type(layers) == "table" and table.getn(layers) or 0
     while index <= total do
         local layer = layers[index]
-        if layer and type(layer.Hide) == "function" then
-            pcall(layer.Hide, layer)
+        local hideLayer = layer and layer.Hide
+        if type(hideLayer) == "function" then
+            pcall(hideLayer, layer)
             Client.DetachHiddenWorldMapFrame(layer)
         end
         index = index + 1
@@ -2159,10 +2222,11 @@ local TRACKER_RESIZE_GRIP_TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\Text
 -- other reason would blur a diagnostic and nothing else.
 function Client.IsGameUIHidden()
     local parent = ResolveObject("UIParent")
-    if not parent or type(parent.IsVisible) ~= "function" then
+    local isVisible = parent and Client.ReaderMethod(parent, "IsVisible")
+    if not isVisible then
         return nil
     end
-    local ok, visible = pcall(parent.IsVisible, parent)
+    local ok, visible = pcall(isVisible, parent)
     if not ok then
         return nil
     end
@@ -3029,13 +3093,51 @@ end
 -- the canvas on mobile. A Client field table: file-scope local budget.
 Client.worldMapArrow = { searched = false, native = nil, result = nil }
 
+-- Raises one arrow to `target` (and `strata`); true when it is at or above.
+-- Runs on every world-map pass, map closed included, so it reads the frame's
+-- level and strata through held readers first and reads a writer only when
+-- something must change (Client.ReaderMethod). Was a closure plus a result
+-- table built on every pass.
+function Client.LiftWorldMapArrow(arrow, strata, target)
+    -- A walked wrapper may have no writers at all: no SetFrameLevel, no lift
+    -- (a presence test only; the writer itself is read fresh below).
+    if not arrow or not Client.ReaderMethod(arrow, "SetFrameLevel") then
+        return false
+    end
+    if strata then
+        local getStrata = Client.ReaderMethod(arrow, "GetFrameStrata")
+        if getStrata then
+            local ok, current = pcall(getStrata, arrow)
+            if ok and current ~= strata then
+                local setStrata = arrow.SetFrameStrata
+                if type(setStrata) == "function" then
+                    pcall(setStrata, arrow, strata)
+                end
+            end
+        end
+    end
+    local getLevel = Client.ReaderMethod(arrow, "GetFrameLevel")
+    if getLevel then
+        local ok, level = pcall(getLevel, arrow)
+        if ok and type(level) == "number" and level >= target then
+            return true
+        end
+    end
+    local setLevel = arrow.SetFrameLevel
+    if type(setLevel) ~= "function" then
+        return false
+    end
+    return pcall(setLevel, arrow, target) and true or false
+end
+
 function Client.KeepWorldMapPlayerArrowOnTop()
     local state = Client.worldMapArrow
     local canvas = Client.GetWorldMapCanvas()
-    if not canvas or type(canvas.GetFrameLevel) ~= "function" then
+    local getCanvasLevel = canvas and Client.ReaderMethod(canvas, "GetFrameLevel")
+    if not getCanvasLevel then
         return nil
     end
-    local levelOk, canvasLevel = pcall(canvas.GetFrameLevel, canvas)
+    local levelOk, canvasLevel = pcall(getCanvasLevel, canvas)
     if not levelOk or type(canvasLevel) ~= "number" then
         return nil
     end
@@ -3043,8 +3145,9 @@ function Client.KeepWorldMapPlayerArrowOnTop()
     if floor < 120 then floor = 120 end
     local target = floor + 30
     local strata = nil
-    if type(canvas.GetFrameStrata) == "function" then
-        local strataOk, value = pcall(canvas.GetFrameStrata, canvas)
+    local getCanvasStrata = Client.ReaderMethod(canvas, "GetFrameStrata")
+    if getCanvasStrata then
+        local strataOk, value = pcall(getCanvasStrata, canvas)
         if strataOk and type(value) == "string" then strata = value end
     end
     if not state.searched then
@@ -3067,30 +3170,17 @@ function Client.KeepWorldMapPlayerArrowOnTop()
             index = index + 1
         end
     end
-    local result = { unrealUI = false, native = false, nativeFound = state.native ~= nil,
-        level = target }
-    local function Lift(arrow)
-        if not arrow or type(arrow.SetFrameLevel) ~= "function" then
-            return false
-        end
-        if strata and type(arrow.GetFrameStrata) == "function"
-            and type(arrow.SetFrameStrata) == "function" then
-            local ok, current = pcall(arrow.GetFrameStrata, arrow)
-            if ok and current ~= strata then
-                pcall(arrow.SetFrameStrata, arrow, strata)
-            end
-        end
-        if type(arrow.GetFrameLevel) == "function" then
-            local ok, level = pcall(arrow.GetFrameLevel, arrow)
-            if ok and type(level) == "number" and level >= target then
-                return true
-            end
-        end
-        return pcall(arrow.SetFrameLevel, arrow, target) and true or false
+    -- One result table, refilled: the only reader takes it on the spot.
+    local result = state.result
+    if not result then
+        result = {}
+        state.result = result
     end
-    result.unrealUI = Lift(ResolveObject("UnrealUIPlayerArrowWorldMap"))
-    result.native = Lift(state.native)
-    state.result = result
+    result.nativeFound = state.native ~= nil
+    result.level = target
+    result.unrealUI = Client.LiftWorldMapArrow(
+        ResolveObject("UnrealUIPlayerArrowWorldMap"), strata, target)
+    result.native = Client.LiftWorldMapArrow(state.native, strata, target)
     return result
 end
 
@@ -3107,9 +3197,10 @@ function Client.ReapplyWorldMapAreaGroup(group)
     return pcall(group.Show, group) and true or false
 end
 
+-- Readers only (Get*, Is*): held per widget by Client.ReaderMethod.
 local function ReadObjectMethod(object, methodName)
-    local method = object and object[methodName]
-    if type(method) ~= "function" then
+    local method = object and Client.ReaderMethod(object, methodName)
+    if not method then
         return nil
     end
     local ok, value = pcall(method, object)
@@ -4263,8 +4354,10 @@ function Client.HideMapTooltip(frame)
     if not tooltip then
         return false
     end
-    if frame and type(tooltip.IsOwned) == "function" then
-        local ok, owned = pcall(tooltip.IsOwned, tooltip, frame)
+    -- A reader, held (Client.ReaderMethod): pins ask this as they hide.
+    local isOwned = frame and Client.ReaderMethod(tooltip, "IsOwned")
+    if isOwned then
+        local ok, owned = pcall(isOwned, tooltip, frame)
         if ok and not owned then
             return false
         end
@@ -4409,8 +4502,10 @@ function Client.HideGameTooltip(frame)
     if not tooltip then
         return false
     end
-    if frame and type(tooltip.IsOwned) == "function" then
-        local ok, owned = pcall(tooltip.IsOwned, tooltip, frame)
+    -- A reader, held (Client.ReaderMethod): flag rows ask this on every poll.
+    local isOwned = frame and Client.ReaderMethod(tooltip, "IsOwned")
+    if isOwned then
+        local ok, owned = pcall(isOwned, tooltip, frame)
         if ok and not owned then
             return false
         end
@@ -6045,7 +6140,10 @@ local minimapDeclared = false
 
 function Client.GetMinimap()
     local map = ResolveObject("Minimap")
-    if not map or type(map.GetWidth) ~= "function" or type(map.GetHeight) ~= "function" then
+    -- Readers, held per widget (Client.ReaderMethod): the minimap layers ask
+    -- several times a pass.
+    if not map or not Client.ReaderMethod(map, "GetWidth")
+        or not Client.ReaderMethod(map, "GetHeight") then
         return nil
     end
     if not minimapDeclared then
@@ -6064,15 +6162,16 @@ function Client.GetMinimapGeometry()
     if not map then
         return nil
     end
-    local widthOk, width = pcall(map.GetWidth, map)
-    local heightOk, height = pcall(map.GetHeight, map)
+    local widthOk, width = pcall(Client.ReaderMethod(map, "GetWidth"), map)
+    local heightOk, height = pcall(Client.ReaderMethod(map, "GetHeight"), map)
     if not widthOk or not heightOk or type(width) ~= "number" or type(height) ~= "number"
         or width <= 0 or height <= 0 then
         return nil
     end
     local zoom = nil
-    if type(map.GetZoom) == "function" then
-        local zoomOk, value = pcall(map.GetZoom, map)
+    local getZoom = Client.ReaderMethod(map, "GetZoom")
+    if getZoom then
+        local zoomOk, value = pcall(getZoom, map)
         if zoomOk and type(value) == "number" then
             zoom = value
         end
@@ -6106,6 +6205,14 @@ end
 -- that addon's options, and either may define itself after this file loads.
 -- The last answer lives on Client rather than in a file local: this file sits
 -- at the 200-local limit of a Lua main chunk.
+--
+-- Source 3 is read through this one function, pcall'd: it errors when the
+-- sibling is absent. Defined once, where an inline closure was a new one on
+-- every call (three minimap layers ask each pass).
+function Client.ReadUnrealUIMobileMask()
+    return getglobal("UnrealUIMobile").minimap.maskOk == true
+end
+
 function Client.GetMinimapShape()
     local answered = nil
     local square = false
@@ -6132,9 +6239,7 @@ function Client.GetMinimapShape()
         end
     end
     if not square then
-        local skinOk, skinned = pcall(function()
-            return getglobal("UnrealUIMobile").minimap.maskOk == true
-        end)
+        local skinOk, skinned = pcall(Client.ReadUnrealUIMobileMask)
         if skinOk and skinned then
             answered = "unrealUI mobile"
             square = true
@@ -7422,10 +7527,11 @@ function Client.GetQuestLogRowQuestIndex(row, rowIndex)
 end
 
 function Client.GetObjectText(object)
-    if not object or type(object.GetText) ~= "function" then
+    local getText = object and Client.ReaderMethod(object, "GetText")
+    if not getText then
         return nil
     end
-    local ok, value = pcall(object.GetText, object)
+    local ok, value = pcall(getText, object)
     if not ok or type(value) ~= "string" or value == "" then
         return nil
     end
@@ -7519,10 +7625,11 @@ function Client.UpdateScrollChildRect(object)
 end
 
 function Client.IsObjectShown(object)
-    if not object or type(object.IsShown) ~= "function" then
+    local isShown = object and Client.ReaderMethod(object, "IsShown")
+    if not isShown then
         return false
     end
-    local ok, value = pcall(object.IsShown, object)
+    local ok, value = pcall(isShown, object)
     return ok and value and true or false
 end
 
@@ -7531,10 +7638,11 @@ end
 -- the offer panel up, QuestRewardScrollFrame answered IsVisible false while
 -- its scroll child still answered IsShown true.
 function Client.IsObjectVisible(object)
-    if not object or type(object.IsVisible) ~= "function" then
+    local isVisible = object and Client.ReaderMethod(object, "IsVisible")
+    if not isVisible then
         return false
     end
-    local ok, value = pcall(object.IsVisible, object)
+    local ok, value = pcall(isVisible, object)
     return ok and value and true or false
 end
 
@@ -7559,18 +7667,21 @@ end
 
 function Client.GetWorldFrame()
     local frame = ResolveObject("WorldFrame")
-    if not frame or type(frame.GetNumChildren) ~= "function"
-        or type(frame.GetChildren) ~= "function" then
+    -- Readers, held per widget (Client.ReaderMethod): the nameplate scan asks
+    -- on every pass.
+    if not frame or not Client.ReaderMethod(frame, "GetNumChildren")
+        or not Client.ReaderMethod(frame, "GetChildren") then
         return nil
     end
     return frame
 end
 
 function Client.GetChildCount(frame)
-    if not frame or type(frame.GetNumChildren) ~= "function" then
+    local getCount = frame and Client.ReaderMethod(frame, "GetNumChildren")
+    if not getCount then
         return nil
     end
-    local ok, value = pcall(frame.GetNumChildren, frame)
+    local ok, value = pcall(getCount, frame)
     if not ok or type(value) ~= "number" then
         return nil
     end
@@ -7600,10 +7711,11 @@ function Client.GetRegionList(frame)
 end
 
 function Client.GetObjectType(object)
-    if not object or type(object.GetObjectType) ~= "function" then
+    local getType = object and Client.ReaderMethod(object, "GetObjectType")
+    if not getType then
         return nil
     end
-    local ok, value = pcall(object.GetObjectType, object)
+    local ok, value = pcall(getType, object)
     if not ok or type(value) ~= "string" then
         return nil
     end
@@ -7614,10 +7726,11 @@ end
 -- the compatibility database), so a name is a clue about provenance and never
 -- an identity test.
 function Client.GetObjectName(object)
-    if not object or type(object.GetName) ~= "function" then
+    local getName = object and Client.ReaderMethod(object, "GetName")
+    if not getName then
         return nil
     end
-    local ok, value = pcall(object.GetName, object)
+    local ok, value = pcall(getName, object)
     if not ok or type(value) ~= "string" or value == "" then
         return nil
     end
@@ -7674,10 +7787,11 @@ function Client.HasBarValue(object)
 end
 
 function Client.GetObjectAlpha(object)
-    if not object or type(object.GetAlpha) ~= "function" then
+    local getAlpha = object and Client.ReaderMethod(object, "GetAlpha")
+    if not getAlpha then
         return nil
     end
-    local ok, value = pcall(object.GetAlpha, object)
+    local ok, value = pcall(getAlpha, object)
     if not ok or type(value) ~= "number" then
         return nil
     end
@@ -7739,11 +7853,16 @@ function Client.MarkScriptChained(frame, key)
     return ok and true or false
 end
 
+-- A field read, pcall'd by IsScriptChained without a new closure per call.
+function Client.ReadObjectField(object, key)
+    return object[key]
+end
+
 function Client.IsScriptChained(frame, key)
     if not frame then
         return false
     end
-    local ok, value = pcall(function() return frame[key] end)
+    local ok, value = pcall(Client.ReadObjectField, frame, key)
     return ok and value and true or false
 end
 
@@ -8141,10 +8260,12 @@ local TRACKER_ROW_FONTS = {
 local TRACKER_BACKGROUND_ALPHA = 0.55
 
 function Client.ShowObject(object)
-    if not object or type(object.Show) ~= "function" then
+    -- Read once (Client.ReaderMethod); a writer, so never held.
+    local show = object and object.Show
+    if type(show) ~= "function" then
         return false
     end
-    local ok = pcall(object.Show, object)
+    local ok = pcall(show, object)
     return ok and true or false
 end
 
@@ -12793,19 +12914,32 @@ function Client.SetQuestRewardSummary(surfaceName, lines)
     -- (questlogbuttons.scroll_flicker_bisect.v1). Anchored rows still follow
     -- their anchor when the native layout moves it; only a new anchor, offset,
     -- text or colour needs this pass.
-    local keyParts = { tostring(count), tostring(anchor),
-        tostring(math.floor(leftCorrection * 2 + 0.5)), tostring(topMargin) }
-    local keyIndex = 1
-    while keyIndex <= count do
-        local line = lines[keyIndex]
-        if type(line) == "table" then
-            table.insert(keyParts, tostring(line.text) .. ":" .. tostring(line.r)
-                .. ":" .. tostring(line.g) .. ":" .. tostring(line.b)
-                .. ":" .. tostring(line.noShadow))
+    local layoutKey
+    if count == 0 and not anchor and leftCorrection == 0 then
+        -- The closed panel, polled every pass: the key below for no rows,
+        -- built once per margin instead of as a fresh table and string.
+        if not QuestLogRewardRows.emptyKey
+            or QuestLogRewardRows.emptyKeyMargin ~= topMargin then
+            QuestLogRewardRows.emptyKeyMargin = topMargin
+            QuestLogRewardRows.emptyKey = table.concat({ "0", "nil", "0",
+                tostring(topMargin) }, "|")
         end
-        keyIndex = keyIndex + 1
+        layoutKey = QuestLogRewardRows.emptyKey
+    else
+        local keyParts = { tostring(count), tostring(anchor),
+            tostring(math.floor(leftCorrection * 2 + 0.5)), tostring(topMargin) }
+        local keyIndex = 1
+        while keyIndex <= count do
+            local line = lines[keyIndex]
+            if type(line) == "table" then
+                table.insert(keyParts, tostring(line.text) .. ":" .. tostring(line.r)
+                    .. ":" .. tostring(line.g) .. ":" .. tostring(line.b)
+                    .. ":" .. tostring(line.noShadow))
+            end
+            keyIndex = keyIndex + 1
+        end
+        layoutKey = table.concat(keyParts, "|")
     end
-    local layoutKey = table.concat(keyParts, "|")
     if dock.unrealQuestRewardLayoutKey == layoutKey then
         return count > 0 and anchor ~= nil
     end
@@ -12914,12 +13048,16 @@ end
 -- window closed, a name that matches nothing -- is handed back exactly what it
 -- had rather than a guess at what the stock template wanted.
 function QuestRewardItemColors.Paint(region, red, green, blue)
-    if not region or type(region.SetTextColor) ~= "function" then
+    -- Polled on ten buttons whether or not the window is open: SetTextColor
+    -- is only tested for here (held, Client.ReaderMethod) and read fresh
+    -- below wherever it is called.
+    if not region or not Client.ReaderMethod(region, "SetTextColor") then
         return false
     end
-    if region.unrealQuestRewardColor == nil
-        and type(region.GetTextColor) == "function" then
-        local ok, r, g, b, a = pcall(region.GetTextColor, region)
+    local getTextColor = region.unrealQuestRewardColor == nil
+        and Client.ReaderMethod(region, "GetTextColor")
+    if getTextColor then
+        local ok, r, g, b, a = pcall(getTextColor, region)
         if ok and type(r) == "number" and type(g) == "number"
             and type(b) == "number" then
             region.unrealQuestRewardColor = { r, g, b,
@@ -14242,10 +14380,11 @@ end
 -- questgiver.flag_scroll_hide.v1 (BEHAVIOR_PARTIALLY_TESTED, 2026-09-19)
 -- measured it on QuestDetailScrollFrame: 0 at the top, 103 at the bottom.
 function Client.GetVerticalScrollOffset(scroll)
-    if not scroll or type(scroll.GetVerticalScroll) ~= "function" then
+    local getScroll = scroll and Client.ReaderMethod(scroll, "GetVerticalScroll")
+    if not getScroll then
         return nil
     end
-    local ok, value = pcall(scroll.GetVerticalScroll, scroll)
+    local ok, value = pcall(getScroll, scroll)
     if not ok or type(value) ~= "number" then
         return nil
     end
@@ -16618,6 +16757,21 @@ function Client.SetMobileTrackerMoverPulse(mover, alpha)
     end
 end
 
+-- The mobile tracker's background opacity: vertex alpha on the nine-slice art
+-- alone, so text and icons stay opaque. Vertex alpha, not SetAlpha, as the
+-- window's own option (rendering.texture_setalpha_darkens_not_translucent).
+function Client.SetMobileTrackerSlicesOpacity(slices, percent)
+    if not slices or type(percent) ~= "number" then
+        return false
+    end
+    local alpha = math.max(0, math.min(100, percent)) / 100
+    local key, texture
+    for key, texture in pairs(slices) do
+        pcall(texture.SetVertexColor, texture, 1, 1, 1, alpha)
+    end
+    return true
+end
+
 -- Units of `frame` per UIParent unit: every frame's offsets and edges are in
 -- its own units, screen / its effective scale
 -- (frames.ui_scale_frame_anchor_space_ratio). 1 when unread; the panel is
@@ -17840,7 +17994,8 @@ end
 -- (capability mobileChatInputState, open question in CLIENT-COMPATIBILITY).
 function Client.IsChatInputOpen()
     local box = ResolveObject("ChatFrameEditBox")
-    if not box or type(box.IsVisible) ~= "function" then
+    -- Read every tick (MobileTracker's chat job): through the held reader.
+    if not box or not Client.ReaderMethod(box, "IsVisible") then
         return nil
     end
     return Client.IsObjectVisible(box)
@@ -18470,12 +18625,7 @@ end
 
 -- The stock Quest Log window, for the mobile journal's takeover.
 function Client.IsNativeQuestLogShown()
-    local frame = ResolveObject("QuestLogFrame")
-    if not frame or type(frame.IsShown) ~= "function" then
-        return false
-    end
-    local ok, shown = pcall(frame.IsShown, frame)
-    return ok and shown and true or false
+    return Client.IsObjectShown(ResolveObject("QuestLogFrame"))
 end
 
 function Client.HideNativeQuestLog()
@@ -18539,21 +18689,28 @@ end
 -- re-enter ShowUIPanel. A parent's alpha multiplies its children here.
 function Client.SetNativeQuestLogConcealed(concealed)
     local frame = ResolveObject("QuestLogFrame")
-    if not frame or type(frame.SetAlpha) ~= "function" then
+    if not frame then
+        return false
+    end
+    -- The journal un-conceals on every pass; with nothing concealed that is
+    -- a no-op, settled before SetAlpha is read (each read allocates,
+    -- Client.ReaderMethod).
+    if not concealed and not frame.unrealQuestConcealedAlpha then
+        return true
+    end
+    local setAlpha = frame.SetAlpha
+    if type(setAlpha) ~= "function" then
         return false
     end
     if concealed then
         if not frame.unrealQuestConcealedAlpha then
             frame.unrealQuestConcealedAlpha = Client.GetObjectAlpha(frame) or 1
         end
-        return pcall(frame.SetAlpha, frame, 0) and true or false
+        return pcall(setAlpha, frame, 0) and true or false
     end
     local alpha = frame.unrealQuestConcealedAlpha
-    if not alpha then
-        return true
-    end
     frame.unrealQuestConcealedAlpha = nil
-    return pcall(frame.SetAlpha, frame, alpha) and true or false
+    return pcall(setAlpha, frame, alpha) and true or false
 end
 
 -- Draws each texture once on one nearly transparent screen pixel, so its file
@@ -19978,37 +20135,31 @@ end
 
 -- Settings search field ------------------------------------------------------
 --
--- The search field of the settings window's header, ported from unrealUI's
--- core/searchbox.lua (user request, 2026-11-27) so the Mob tracking page draws
--- the same field when UnrealQuest runs alone. Core/Settings.lua uses unrealUI's
--- own field instead whenever that addon hosts the page and exposes
--- U.CreateSearchBox (Client.CreateHostSearchField), so the two addons never
--- run two typing modes against each other.
+-- The search field of the settings window's header: unrealUI's search art
+-- (user request, 2026-11-27) around a native EditBox, drawn this way on
+-- unrealUI's hosted page too.
 --
--- It is addon-drawn, not an EditBox: a scripted EditBox crashed this client
--- (widgets.editbox_focus_crash), and a focused one lets typed letters reach
--- the key bindings. Instead:
---   * A click opens typing mode. A plain keyboard-enabled Frame, shown only
---     while typing, takes the whole keyboard -- it must never stay up
---     (scripts.keyboard_frame_captures_all_input, USER_CONFIRMED_INGAME) -- and
---     reads each key name from OnKeyDown's legacy arg1; OnKeyUp and OnChar
---     never fire (scripts.keyboard_frame_only_keydown_arg1).
---   * A shown keyboard frame does not stop a bound key (Space still jumps:
---     scripts.keyboard_frame_does_not_block_jump), so every key that types is
---     taken off the client with SetBinding while typing and put back after.
---     SetBinding, GetBinding, GetNumBindings and GetBindingAction are
---     DOCUMENTED_NOT_RUNTIME_VERIFIED here; unrealUI runs the same mechanism in
---     game. SaveBindings is never called, so nothing is written to disk; the
---     caller persists the held list (onTyping) so a disconnect mid-typing is
---     repaired on the next login (Client.ReleaseSearchFieldKeys).
+-- A native EditBox, because a field fed by key names can only carry Latin
+-- letters: a Chinese input method's characters never reach OnKeyDown (player
+-- report, 2026-12-10). Scripting one no longer crashes this client (user
+-- report, 2026-12-10, superseding widgets.editbox_focus_crash). SetNumeric and
+-- HighlightText stay unused.
+--
+--   * A focused EditBox let typed letters reach the key bindings (user report,
+--     2026-09-24, unrealUI: a spell was cast while its name was typed), so every
+--     key that types is taken off the client with SetBinding while the field has
+--     focus and put back after. SetBinding, GetBinding, GetNumBindings and
+--     GetBindingAction are DOCUMENTED_NOT_RUNTIME_VERIFIED here; unrealUI runs
+--     the same mechanism in game. SaveBindings is never called, so nothing is
+--     written to disk; the caller persists the held list (onTyping) so a
+--     disconnect mid-typing is repaired on the next login
+--     (Client.ReleaseSearchFieldKeys).
 --   * Enter, Tab, Escape, the magnifier, the clear button, the field hiding,
---     combat and leaving the world end typing. The caret blink is the caller's
---     driver job (Client.TickSearchFieldCaret), which also ends typing in
---     combat: the keyboard frame never gets an OnUpdate of its own.
+--     combat and leaving the world end typing. The text is read by the caller's
+--     driver job (Client.PollSearchFields); OnTextChanged only speeds that up.
 --
--- Only what a key name carries is typed: letters, digits, space and plain
--- punctuation. A chord or command holding a backslash is never held, so the
--- persisted list stays path-safe (rule 7).
+-- A chord or command holding a backslash is never held, so the persisted list
+-- stays path-safe (rule 7).
 SettingsList.SEARCH = {
     TEXTURE = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\search",
     SHEET_WIDTH = 256,
@@ -20028,54 +20179,27 @@ SettingsList.SEARCH = {
     TEXT_RIGHT = 20,
     -- unrealUI's measured centring for this bed (2026-11-26).
     TEXT_Y = -1.5,
-    CARET_HEIGHT = 12,
+    -- One text line: an EditBox draws at the top of its own height
+    -- (widgets.editbox_text_top_drawn), so the box is only that tall.
+    LINE_HEIGHT = 12,
     MAX_LETTERS = 40,
     PLACEHOLDER = { 0.58, 0.58, 0.58 },
     -- Key names this client reports for keys that type something other than
     -- their own name.
     KEY_TEXT = {
-        SPACE = " ", MINUS = "-", EQUALS = "=", PERIOD = ".", COMMA = ",",
-        APOSTROPHE = "'", SEMICOLON = ";", SLASH = "/",
-        NUMPADMINUS = "-", NUMPADPLUS = "+", NUMPADDECIMAL = ".",
-        NUMPADDIVIDE = "/", NUMPADMULTIPLY = "*",
-        NUMPAD0 = "0", NUMPAD1 = "1", NUMPAD2 = "2", NUMPAD3 = "3", NUMPAD4 = "4",
-        NUMPAD5 = "5", NUMPAD6 = "6", NUMPAD7 = "7", NUMPAD8 = "8", NUMPAD9 = "9",
+        SPACE = true, MINUS = true, EQUALS = true, PERIOD = true, COMMA = true,
+        APOSTROPHE = true, SEMICOLON = true, SLASH = true,
+        NUMPADMINUS = true, NUMPADPLUS = true, NUMPADDECIMAL = true,
+        NUMPADDIVIDE = true, NUMPADMULTIPLY = true,
+        NUMPAD0 = true, NUMPAD1 = true, NUMPAD2 = true, NUMPAD3 = true,
+        NUMPAD4 = true, NUMPAD5 = true, NUMPAD6 = true, NUMPAD7 = true,
+        NUMPAD8 = true, NUMPAD9 = true,
     },
     LEAVE_KEYS = { ESCAPE = true, ENTER = true, NUMPADENTER = true, TAB = true },
 }
 SettingsList.searchActive = nil   -- the field in typing mode
 SettingsList.searchHeld = {}      -- { { key = , command = }, ... }
-SettingsList.searchCatcher = nil
-
-function SettingsList.SearchModifier(name)
-    local ok, held = Call0(name)
-    return ok and held and held ~= 0 and true or false
-end
-
--- The text one key press types, or nil.
-function SettingsList.SearchKeyText(key)
-    if type(key) ~= "string" or key == "" then
-        return nil
-    end
-    if SettingsList.SearchModifier("IsControlKeyDown")
-        or SettingsList.SearchModifier("IsAltKeyDown") then
-        return nil
-    end
-    local mapped = SettingsList.SEARCH.KEY_TEXT[key]
-    if mapped then
-        return mapped
-    end
-    if string.len(key) ~= 1 or key == "\\" then
-        return nil
-    end
-    if string.find(key, "%a") then
-        if SettingsList.SearchModifier("IsShiftKeyDown") then
-            return string.upper(key)
-        end
-        return string.lower(key)
-    end
-    return key
-end
+SettingsList.searchFields = {}   -- every field built this session
 
 -- True for a chord whose key types something (or leaves typing mode).
 function SettingsList.SearchTypingChord(key)
@@ -20096,50 +20220,15 @@ function SettingsList.SearchTypingChord(key)
     return string.len(base) == 1
 end
 
--- Draws the text, keeping its tail when it is wider than the field, and puts
--- the caret after it. The label never gets a width, so GetStringWidth stays
--- honest (widgets.fontstring_stringwidth_clamped_by_setwidth).
+-- The placeholder shows only on an empty field nobody is typing in.
 function SettingsList.SearchPaint(field)
-    if not field then
+    if not field or not field.placeholder then
         return
     end
-    local search = SettingsList.SEARCH
-    local typing = SettingsList.searchActive == field
-    local width = 0
-    local label = field.label
-    if label then
-        local room = field.width - search.TEXT_LEFT - search.TEXT_RIGHT
-        local shown = field.text
-        pcall(label.SetText, label, shown)
-        local ok, measured = pcall(label.GetStringWidth, label)
-        width = (ok and tonumber(measured)) or 0
-        while width > room and string.len(shown) > 0 do
-            shown = string.sub(shown, 2)
-            pcall(label.SetText, label, shown)
-            ok, measured = pcall(label.GetStringWidth, label)
-            width = (ok and tonumber(measured)) or 0
-        end
-        if field.text == "" then
-            width = 0
-        end
-    end
-    if field.placeholder then
-        if field.text == "" and not typing then
-            Client.ShowObject(field.placeholder)
-        else
-            Client.HideObject(field.placeholder)
-        end
-    end
-    local caret = field.caret
-    if caret then
-        pcall(caret.ClearAllPoints, caret)
-        pcall(caret.SetPoint, caret, "LEFT", field.frame, "LEFT",
-            search.TEXT_LEFT + width + 1, search.TEXT_Y)
-        if typing then
-            Client.ShowObject(caret)
-        else
-            Client.HideObject(caret)
-        end
+    if field.text == "" and SettingsList.searchActive ~= field then
+        Client.ShowObject(field.placeholder)
+    else
+        Client.HideObject(field.placeholder)
     end
 end
 
@@ -20220,56 +20309,57 @@ function Client.GetSearchFieldHeldKeys()
     return map
 end
 
-function SettingsList.SearchKeyName(first, second)
-    if type(first) == "string" then
-        return first
+-- Takes the typed text from the EditBox, running onChange when it changed.
+function SettingsList.SearchRead(field)
+    local box = field and field.editBox
+    if not box or type(box.GetText) ~= "function" then
+        return
     end
-    if type(second) == "string" then
-        return second
+    local ok, text = pcall(box.GetText, box)
+    if not ok or type(text) ~= "string" or text == field.text then
+        return
     end
-    local ok, value = pcall(getglobal, "arg1")
-    if ok and type(value) == "string" then
-        return value
+    field.text = text
+    SettingsList.SearchPaint(field)
+    if type(field.onChange) == "function" then
+        pcall(field.onChange, text)
     end
-    return nil
 end
 
-function SettingsList.SearchCatcherFrame()
-    if SettingsList.searchCatcher then
-        return SettingsList.searchCatcher
+function SettingsList.SearchSetText(field, text, notify)
+    text = type(text) == "string" and text or ""
+    if not field then
+        return
     end
-    local create = Resolve("CreateFrame")
-    local root = ResolveObject("UIParent")
-    if not create or not root then
-        return nil
+    local changed = text ~= field.text
+    -- Stored first: the OnTextChanged this raises then finds nothing new.
+    field.text = text
+    local box = field.editBox
+    if box and type(box.SetText) == "function" then
+        pcall(box.SetText, box, text)
     end
-    local ok, keys = pcall(create, "Frame", "UnrealQuestSearchKeys", root)
-    if not ok or not keys then
-        return nil
+    SettingsList.SearchPaint(field)
+    if changed and notify and type(field.onChange) == "function" then
+        pcall(field.onChange, text)
     end
-    pcall(keys.SetAllPoints, keys, root)
-    pcall(keys.SetFrameStrata, keys, "FULLSCREEN_DIALOG")
-    pcall(keys.EnableKeyboard, keys, true)
-    pcall(keys.EnableMouse, keys, false)
-    Client.SetObjectScript(keys, "OnKeyDown", function(first, second)
-        SettingsList.SearchOnKey(SettingsList.SearchKeyName(first, second))
-    end)
-    Client.HideObject(keys)
-    SettingsList.searchCatcher = keys
-    return keys
 end
 
+function SettingsList.ClearSearchFocus(field)
+    local box = field and field.editBox
+    if box and type(box.ClearFocus) == "function" then
+        pcall(box.ClearFocus, box)
+    end
+end
+
+-- The field took keyboard focus: hold the typing keys until it gives it back.
 function SettingsList.SearchBegin(field)
     if not field or SettingsList.searchActive == field then
         return
     end
-    -- Never in combat: typing mode takes keys off the client.
+    -- Never in combat: typing takes keys off the client.
     local combatOk, inCombat = Call1("UnitAffectingCombat", "player")
     if combatOk and inCombat then
-        return
-    end
-    local keys = SettingsList.SearchCatcherFrame()
-    if not keys then
+        SettingsList.ClearSearchFocus(field)
         return
     end
     if SettingsList.searchActive then
@@ -20277,7 +20367,6 @@ function SettingsList.SearchBegin(field)
     end
     SettingsList.searchActive = field
     SettingsList.SearchHoldKeys()
-    Client.ShowObject(keys)
     SettingsList.SearchPaint(field)
     if type(field.onTyping) == "function" then
         pcall(field.onTyping, true)
@@ -20290,11 +20379,11 @@ function Client.EndSearchFieldTyping()
     if not field then
         return false
     end
+    -- Cleared first: ClearFocus raises OnEditFocusLost, which lands here again.
     SettingsList.searchActive = nil
-    if SettingsList.searchCatcher then
-        Client.HideObject(SettingsList.searchCatcher)
-    end
+    SettingsList.ClearSearchFocus(field)
     Client.ReleaseSearchFieldKeys()
+    SettingsList.SearchRead(field)
     SettingsList.SearchPaint(field)
     if type(field.onTyping) == "function" then
         pcall(field.onTyping, false)
@@ -20306,69 +20395,29 @@ function Client.IsSearchFieldTyping()
     return SettingsList.searchActive ~= nil
 end
 
--- The caller's blink job: toggles the caret, and ends typing in combat (the
--- poll behind the combat event). Returns whether a field is still typing.
-function Client.TickSearchFieldCaret()
-    local field = SettingsList.searchActive
-    if not field then
-        return false
-    end
-    local combatOk, inCombat = Call1("UnitAffectingCombat", "player")
-    if combatOk and inCombat then
-        Client.EndSearchFieldTyping()
-        return false
-    end
-    local caret = field.caret
-    if caret and type(caret.IsShown) == "function" then
-        local ok, shown = pcall(caret.IsShown, caret)
-        if ok and shown then
-            Client.HideObject(caret)
-        else
-            Client.ShowObject(caret)
+-- The caller's driver job: reads what was typed into any field on screen, and
+-- ends typing in combat (the poll behind the combat event).
+function Client.PollSearchFields()
+    if SettingsList.searchActive then
+        local combatOk, inCombat = Call1("UnitAffectingCombat", "player")
+        if combatOk and inCombat then
+            Client.EndSearchFieldTyping()
         end
     end
-    return true
-end
-
-function SettingsList.SearchSetText(field, text, notify)
-    text = type(text) == "string" and text or ""
-    if not field or text == field.text then
-        return
-    end
-    field.text = text
-    SettingsList.SearchPaint(field)
-    if notify and type(field.onChange) == "function" then
-        pcall(field.onChange, text)
-    end
-end
-
-function SettingsList.SearchOnKey(key)
-    local field = SettingsList.searchActive
-    if not field then
-        Client.EndSearchFieldTyping()
-        return
-    end
-    if type(key) ~= "string" then
-        return
-    end
-    if SettingsList.SEARCH.LEAVE_KEYS[key] then
-        -- Enter or Tab first let the field complete itself (the zone field
-        -- takes its first suggestion); Escape only leaves.
-        if key ~= "ESCAPE" and type(field.onAccept) == "function" then
-            pcall(field.onAccept)
+    local index = 1
+    while index <= table.getn(SettingsList.searchFields) do
+        local field = SettingsList.searchFields[index]
+        local frame = field.frame
+        local visible = false
+        if frame and type(frame.IsVisible) == "function" then
+            local ok, shown = pcall(frame.IsVisible, frame)
+            visible = ok and shown and true or false
         end
-        Client.EndSearchFieldTyping()
-        return
+        if visible then
+            SettingsList.SearchRead(field)
+        end
+        index = index + 1
     end
-    if key == "BACKSPACE" then
-        SettingsList.SearchSetText(field, string.sub(field.text, 1, -2), true)
-        return
-    end
-    local typed = SettingsList.SearchKeyText(key)
-    if not typed or string.len(field.text) >= SettingsList.SEARCH.MAX_LETTERS then
-        return
-    end
-    SettingsList.SearchSetText(field, field.text .. typed, true)
 end
 
 function SettingsList.SearchCell(texture, cell)
@@ -20426,33 +20475,61 @@ function Client.CreateSettingsSearchField(parent, name, offsetX, offsetY, width,
         pcall(middle.SetPoint, middle, "RIGHT", right, "LEFT", 0, 0)
     end
 
-    -- The click that opens typing mode, under the icon buttons.
-    local hitOk, hit = pcall(create, "Button", name .. "Hit", box)
-    if hitOk and hit then
-        pcall(hit.SetAllPoints, hit, box)
-        pcall(hit.RegisterForClicks, hit, "LeftButtonUp")
-        Client.SetObjectScript(hit, "OnClick", function()
+    local editOk, editBox = pcall(create, "EditBox", name .. "Text", box)
+    if editOk and editBox then
+        -- Off before anything else, so showing the page never steals focus.
+        pcall(editBox.SetAutoFocus, editBox, false)
+        Client.SetObjectSize(editBox, width - search.TEXT_LEFT - search.TEXT_RIGHT,
+            search.LINE_HEIGHT)
+        pcall(editBox.SetPoint, editBox, "LEFT", box, "LEFT", search.TEXT_LEFT,
+            search.TEXT_Y)
+        local font = ResolveObject("GameFontHighlightSmall")
+        if font then
+            pcall(editBox.SetFontObject, editBox, font)
+        end
+        -- The mobile page's text factor, which the label sweep
+        -- (Client.SizeSettingsTextUnder) cannot reach on an EditBox.
+        Client.SizeSettingsText(editBox, "GameFontHighlightSmall")
+        pcall(editBox.SetTextColor, editBox, 1, 1, 1)
+        pcall(editBox.SetJustifyH, editBox, "LEFT")
+        pcall(editBox.SetTextInsets, editBox, 0, 0, 0, 0)
+        -- Letters, not bytes: a Chinese name is three bytes a character.
+        pcall(editBox.SetMaxLetters, editBox, search.MAX_LETTERS)
+        pcall(editBox.EnableMouse, editBox, true)
+        pcall(editBox.SetText, editBox, "")
+        local function Accept()
+            SettingsList.SearchRead(field)
+            if type(field.onAccept) == "function" then
+                pcall(field.onAccept)
+            end
+            Client.EndSearchFieldTyping()
+        end
+        Client.SetObjectScript(editBox, "OnEditFocusGained", function()
             SettingsList.SearchBegin(field)
         end)
-        field.hit = hit
+        Client.SetObjectScript(editBox, "OnEditFocusLost", function()
+            if SettingsList.searchActive == field then
+                Client.EndSearchFieldTyping()
+            end
+        end)
+        Client.SetObjectScript(editBox, "OnTextChanged", function()
+            SettingsList.SearchRead(field)
+        end)
+        Client.SetObjectScript(editBox, "OnEnterPressed", Accept)
+        Client.SetObjectScript(editBox, "OnTabPressed", Accept)
+        Client.SetObjectScript(editBox, "OnEscapePressed", function()
+            SettingsList.ClearSearchFocus(field)
+            Client.EndSearchFieldTyping()
+        end)
+        field.editBox = editBox
     end
 
-    -- Text, caret and placeholder on their own frame above the hit button.
+    -- The placeholder on its own frame above the EditBox, taking no touch.
     local faceOk, face = pcall(create, "Frame", name .. "Face", box)
     if faceOk and face then
         pcall(face.SetAllPoints, face, box)
         pcall(face.EnableMouse, face, false)
         field.face = face
-        local labelOk, label = pcall(face.CreateFontString, face, nil, "OVERLAY",
-            "GameFontHighlightSmall")
-        if labelOk and label then
-            pcall(label.SetJustifyH, label, "LEFT")
-            pcall(label.SetTextColor, label, 1, 1, 1)
-            pcall(label.SetPoint, label, "LEFT", box, "LEFT", search.TEXT_LEFT,
-                search.TEXT_Y)
-            StripShadow(label)
-            field.label = label
-        end
         local hintOk, hint = pcall(face.CreateFontString, face, nil, "OVERLAY",
             "GameFontDisableSmall")
         if hintOk and hint then
@@ -20466,11 +20543,6 @@ function Client.CreateSettingsSearchField(parent, name, offsetX, offsetY, width,
             pcall(hint.SetText, hint, type(placeholder) == "string" and placeholder or "")
             StripShadow(hint)
             field.placeholder = hint
-        end
-        field.caret = CreateSolid(face, "OVERLAY", 1, 1, 1, 1)
-        if field.caret then
-            Client.SetObjectSize(field.caret, 1, search.CARET_HEIGHT)
-            Client.HideObject(field.caret)
         end
     end
 
@@ -20518,107 +20590,46 @@ function Client.CreateSettingsSearchField(parent, name, offsetX, offsetY, width,
         end
     end)
 
-    -- SetFrameLevel moves one frame, not its subtree: hit one above the bed,
-    -- the text face two, the icon buttons three.
+    -- SetFrameLevel moves one frame, not its subtree: the EditBox one above
+    -- the bed, the placeholder two, the icon buttons three.
     local levelOk, level = pcall(parent.GetFrameLevel, parent)
     level = ((levelOk and tonumber(level)) or 0) + 1
     pcall(box.SetFrameLevel, box, level)
-    if field.hit then pcall(field.hit.SetFrameLevel, field.hit, level + 1) end
+    if field.editBox then pcall(field.editBox.SetFrameLevel, field.editBox, level + 1) end
     if field.face then pcall(field.face.SetFrameLevel, field.face, level + 2) end
     if field.submit then pcall(field.submit.SetFrameLevel, field.submit, level + 3) end
     if field.clear then pcall(field.clear.SetFrameLevel, field.clear, level + 3) end
 
+    table.insert(SettingsList.searchFields, field)
     SettingsList.SearchPaint(field)
     -- Parent visibility does not reliably reach child frames here, so every
     -- frame of the field is a part the page shows and hides.
     field.uuiParts = { box }
-    if field.hit then table.insert(field.uuiParts, field.hit) end
+    if field.editBox then table.insert(field.uuiParts, field.editBox) end
     if field.face then table.insert(field.uuiParts, field.face) end
     if field.submit then table.insert(field.uuiParts, field.submit) end
     if field.clear then table.insert(field.uuiParts, field.clear) end
     return field
 end
 
--- The same field drawn by unrealUI (U.CreateSearchBox) when that addon hosts
--- the page: one search field, one typing mode, one key-holding mechanism for
--- the whole window. `host` is the UnrealUI table, already type-checked by the
--- caller. Returns the same composite shape, or nil to fall back to the port.
-function Client.CreateHostSearchField(host, parent, name, offsetX, offsetY, width,
-    placeholder, onChange)
-    if type(host) ~= "table" or type(host.CreateSearchBox) ~= "function"
-        or not parent or type(name) ~= "string" then
-        return nil
-    end
-    local ok, box = pcall(host.CreateSearchBox, parent, {
-        name = name,
-        placeholder = placeholder,
-        onChange = function(text)
-            if type(onChange) == "function" then
-                onChange(text)
-            end
-        end,
-    })
-    if not ok or not box then
-        return nil
-    end
-    pcall(box.ClearAllPoints, box)
-    pcall(box.SetPoint, box, "TOPLEFT", parent, "TOPLEFT",
-        type(offsetX) == "number" and offsetX or 0,
-        type(offsetY) == "number" and offsetY or 0)
-    if type(width) == "number" then
-        pcall(box.SetWidth, box, width)
-    end
-    if type(host.PaintSearchBox) == "function" then
-        pcall(host.PaintSearchBox, box)
-    end
-    local field = { frame = box, host = host, uuiParts = { box } }
-    local parts = { box.hit, box.face, box.submit, box.clear }
-    local index = 1
-    while index <= 4 do
-        if parts[index] then
-            table.insert(field.uuiParts, parts[index])
-        end
-        index = index + 1
-    end
-    return field
-end
-
 function Client.GetSearchFieldText(field)
-    if not field then
-        return ""
-    end
-    if field.host then
-        local getText = field.host.SearchBoxText
-        local ok, text = false, nil
-        if type(getText) == "function" then
-            ok, text = pcall(getText, field.frame)
-        end
-        return (ok and type(text) == "string") and text or ""
-    end
-    return field.text or ""
+    return field and field.text or ""
 end
 
 -- Puts `text` in the field without running its onChange: the caller is
--- restoring what it already knows.
+-- restoring what it already knows. Not cut by bytes, which would split a
+-- non-Latin character.
 function Client.SetSearchFieldText(field, text)
     if not field then
         return false
-    end
-    text = type(text) == "string" and string.sub(text, 1, SettingsList.SEARCH.MAX_LETTERS) or ""
-    if field.host then
-        local setText = field.host.SetSearchBoxText
-        return type(setText) == "function" and pcall(setText, field.frame, text)
-            and true or false
     end
     SettingsList.SearchSetText(field, text, false)
     return true
 end
 
--- What Enter or Tab does before leaving typing mode, on the compatibility
--- layer's own field only (unrealUI's field has no such hook; its suggestions
--- are still clickable). False when the field cannot take one.
+-- What Enter or Tab does before leaving the field.
 function Client.SetSearchFieldAccept(field, onAccept)
-    if not field or field.host or type(onAccept) ~= "function" then
+    if not field or type(onAccept) ~= "function" then
         return false
     end
     field.onAccept = onAccept
@@ -21880,7 +21891,8 @@ function Client.ScaleSettingsWidgets(factor)
     search.ICON_BUTTON_SIZE = Scaled(search.ICON_BUTTON_SIZE)
     search.TEXT_LEFT = Scaled(search.TEXT_LEFT)
     search.TEXT_RIGHT = Scaled(search.TEXT_RIGHT)
-    search.CARET_HEIGHT = Scaled(search.CARET_HEIGHT)
+    -- The EditBox's own line: it follows the field, as its text does.
+    search.LINE_HEIGHT = Scaled(search.LINE_HEIGHT)
     SettingsList.SUGGESTION_ROW_HEIGHT = Scaled(SettingsList.SUGGESTION_ROW_HEIGHT)
     SettingsList.DROPDOWN_HEIGHT = Scaled(SettingsList.DROPDOWN_HEIGHT)
     SettingsList.DROPDOWN_ROW_HEIGHT = Scaled(SettingsList.DROPDOWN_ROW_HEIGHT)
@@ -23806,8 +23818,29 @@ Client.NAVIGATOR_ARROW_COLUMNS = 4
 -- is generated from the authored PNG by tools/make_navigator_textures.py as an
 -- RLE type-10 TGA matching pfQuest's working 512x512 atlas. The full-size
 -- uncompressed type-2 build drew as diagonal corruption on this client.
-function Client.SelectArrowAtlasCell(frame, texture, prefix, angle)
-    if not frame or not texture or type(texture.SetTexCoord) ~= "function" then
+-- `keepSame`: the texture is this frame's own and nothing else writes its
+-- texture or coordinates, so a cell already showing is left as it is. Only the
+-- navigator dials pass it (their arrow is written here alone); the minimap
+-- follow arrow is a pooled pin and is re-applied every time.
+function Client.SelectArrowAtlasCell(frame, texture, prefix, angle, keepSame)
+    if not frame or not texture then
+        return false
+    end
+    if keepSame and type(angle) == "number" and angle == angle
+        and frame.unrealQuestArrowFrame ~= nil then
+        local turn = math.pi * 2
+        local normalized = angle - math.floor(angle / turn) * turn
+        local cell = math.floor(normalized / turn * Client.NAVIGATOR_ARROW_FRAMES + 0.5)
+        if cell >= Client.NAVIGATOR_ARROW_FRAMES then
+            cell = 0
+        end
+        if cell == frame.unrealQuestArrowFrame
+            and frame.unrealQuestArrowAtlas
+                == math.floor(cell / Client.NAVIGATOR_ARROW_FRAMES_PER_ATLAS) then
+            return true
+        end
+    end
+    if type(texture.SetTexCoord) ~= "function" then
         return false
     end
     if type(angle) ~= "number" or angle ~= angle then
@@ -23846,7 +23879,7 @@ end
 
 function Client.SetNavigatorArrowAngle(frame, angle)
     return Client.SelectArrowAtlasCell(frame, frame and frame.unrealQuestArrow,
-        Client.NAVIGATOR_ARROW_TEXTURE_PREFIX, angle)
+        Client.NAVIGATOR_ARROW_TEXTURE_PREFIX, angle, true)
 end
 
 -- The minimap follow arrow (Map/MinimapPins.lua): a gold guard arrow on the rim
@@ -23910,13 +23943,16 @@ local NAVIGATOR_LAYOUT = { arrowOffsetY = -14, legacyHeadroom = 82,
 -- units: `above` is the drawn top over the dial's top edge (negative: the arc
 -- is centred in the dial and leaves a transparent margin; a caption over the
 -- arc makes it positive), `below` is the yard readout hanging under the
--- dial's bottom edge beneath the lowered arrow.
-function Client.NavigatorDrawnExtent(arcWidth, arrowSize, withTitle)
+-- dial's bottom edge beneath the lowered arrow. `textHeights` ({ title,
+-- readout }) is for a dial built with larger lettering than the layout's.
+function Client.NavigatorDrawnExtent(arcWidth, arrowSize, withTitle, textHeights)
     local above = -(arrowSize - arcWidth * 257 / 512) / 2
     if withTitle then
-        above = above + NAVIGATOR_LAYOUT.captionGap + NAVIGATOR_LAYOUT.textHeight
+        above = above + NAVIGATOR_LAYOUT.captionGap
+            + (textHeights and textHeights.title or NAVIGATOR_LAYOUT.textHeight)
     end
-    local below = NAVIGATOR_LAYOUT.readoutGap + NAVIGATOR_LAYOUT.readoutHeight
+    local below = NAVIGATOR_LAYOUT.readoutGap
+        + (textHeights and textHeights.readout or NAVIGATOR_LAYOUT.readoutHeight)
         - NAVIGATOR_LAYOUT.arrowOffsetY
     return above, below
 end
@@ -23954,7 +23990,7 @@ end
 -- second copy of that title in the middle of the screen would be noise. The
 -- mob navigator does, because nothing else on screen says which tracked
 -- creature its arrow is aiming at.
-function Client.CreateNavigator(name, arcWidth, arrowSize, withTitle)
+function Client.CreateNavigator(name, arcWidth, arrowSize, withTitle, textHeights)
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
     if not create or not parent or type(name) ~= "string" then
@@ -23983,7 +24019,8 @@ function Client.CreateNavigator(name, arcWidth, arrowSize, withTitle)
     -- Sized to what the tree draws (see NAVIGATOR_LAYOUT), so both the
     -- client's drag clamp and Client.KeepFrameOnScreen stop the drawn dial,
     -- not empty room, at the screen edge.
-    local drawnAbove, drawnBelow = Client.NavigatorDrawnExtent(arcWidth, arrowSize, withTitle)
+    local drawnAbove, drawnBelow = Client.NavigatorDrawnExtent(
+        arcWidth, arrowSize, withTitle, textHeights)
     pcall(frame.SetWidth, frame, arcWidth)
     pcall(frame.SetHeight, frame, drawnAbove + arrowSize + drawnBelow)
 
@@ -24074,8 +24111,8 @@ function Client.CreateNavigator(name, arcWidth, arrowSize, withTitle)
             local distanceOk, distance = pcall(
                 dial.CreateFontString, dial, nil, "OVERLAY", "GameFontNormal")
             if distanceOk and distance then
-                BindDialFont(distance, "ReadoutFont",
-                    NAVIGATOR_LAYOUT.readoutHeight)
+                BindDialFont(distance, "ReadoutFont", textHeights
+                    and textHeights.readout or NAVIGATOR_LAYOUT.readoutHeight)
                 pcall(distance.SetPoint, distance, "TOP", arrow, "BOTTOM", 0,
                     -NAVIGATOR_LAYOUT.readoutGap)
                 if type(distance.SetWidth) == "function" then
@@ -24105,11 +24142,14 @@ function Client.CreateNavigator(name, arcWidth, arrowSize, withTitle)
             if titleOk and title then
                 -- The halved template read too small over the arc (user
                 -- request, 2026-11-27): the readout's own named-Font route.
-                BindDialFont(title, "CaptionFont", NAVIGATOR_LAYOUT.textHeight)
+                BindDialFont(title, "CaptionFont", textHeights
+                    and textHeights.title or NAVIGATOR_LAYOUT.textHeight)
                 pcall(title.SetPoint, title, "BOTTOM", arc, "TOP", 0,
                     NAVIGATOR_LAYOUT.captionGap)
                 if type(title.SetWidth) == "function" then
-                    pcall(title.SetWidth, title, arcWidth)
+                    -- Larger lettering needs the room for a long name.
+                    pcall(title.SetWidth, title,
+                        textHeights and arcWidth * 1.5 or arcWidth)
                 end
                 if type(title.SetJustifyH) == "function" then
                     pcall(title.SetJustifyH, title, "CENTER")
@@ -24173,26 +24213,50 @@ end
 -- Tints the arrow. Distance feedback is a colour and an alpha rather than a
 -- flash: the marker sits in the middle of the view and anything strobing there
 -- is unusable for the hours a levelling session lasts.
+-- The dial helpers below run on every navigator refresh (up to 20 Hz) and
+-- are the only writers of what they set, so a value already applied is not
+-- written again: every write first reads its method, which allocates
+-- (Client.ReaderMethod).
 function Client.SetNavigatorArrowTint(frame, red, green, blue, alpha)
     if not frame or not frame.unrealQuestArrow then
         return false
+    end
+    local tint = frame.unrealQuestArrowTint
+    if tint and tint[1] == red and tint[2] == green and tint[3] == blue
+        and tint[4] == alpha then
+        return true
     end
     local arrow = frame.unrealQuestArrow
     if type(arrow.SetVertexColor) ~= "function" then
         return false
     end
-    return pcall(arrow.SetVertexColor, arrow, red, green, blue, alpha) and true or false
+    if not pcall(arrow.SetVertexColor, arrow, red, green, blue, alpha) then
+        return false
+    end
+    if not tint then
+        tint = {}
+        frame.unrealQuestArrowTint = tint
+    end
+    tint[1], tint[2], tint[3], tint[4] = red, green, blue, alpha
+    return true
 end
 
 function Client.SetNavigatorArcAlpha(frame, alpha)
     if not frame or not frame.unrealQuestArc then
         return false
     end
+    if frame.unrealQuestArcAlpha ~= nil and frame.unrealQuestArcAlpha == alpha then
+        return true
+    end
     local arc = frame.unrealQuestArc
     if type(arc.SetAlpha) ~= "function" then
         return false
     end
-    return pcall(arc.SetAlpha, arc, alpha) and true or false
+    if not pcall(arc.SetAlpha, arc, alpha) then
+        return false
+    end
+    frame.unrealQuestArcAlpha = alpha
+    return true
 end
 
 function Client.RotateNavigatorArrow(frame, angle)
@@ -24204,6 +24268,14 @@ function Client.ShowNavigatorArrow(frame, shown)
         return false
     end
     local arrow = frame.unrealQuestArrow
+    -- Show and Hide change nothing on a texture already in that state.
+    local isShown = Client.ReaderMethod(arrow, "IsShown")
+    if isShown then
+        local ok, current = pcall(isShown, arrow)
+        if ok and (current and true or false) == (shown and true or false) then
+            return true
+        end
+    end
     local method = shown and arrow.Show or arrow.Hide
     if type(method) ~= "function" then
         return false
@@ -24213,12 +24285,17 @@ end
 
 function Client.SetNavigatorDistanceText(frame, text)
     local label = frame and frame.unrealQuestDistance
-    if not label or type(label.SetText) ~= "function" then
+    if not label then
         return false
     end
+    -- Compared before SetText is read: the value is recorded only after a
+    -- SetText that succeeded.
     local value = type(text) == "string" and text or ""
     if frame.unrealQuestDistanceValue == value then
         return true
+    end
+    if type(label.SetText) ~= "function" then
+        return false
     end
     if not pcall(label.SetText, label, value) then
         return false
@@ -24232,12 +24309,16 @@ end
 -- an unnamed target is a legitimate state there.
 function Client.SetNavigatorTitleText(frame, text)
     local label = frame and frame.unrealQuestTitle
-    if not label or type(label.SetText) ~= "function" then
+    if not label then
         return false
     end
+    -- As SetNavigatorDistanceText: compared before SetText is read.
     local value = type(text) == "string" and text or ""
     if frame.unrealQuestTitleValue == value then
         return true
+    end
+    if type(label.SetText) ~= "function" then
+        return false
     end
     if not pcall(label.SetText, label, value) then
         return false
@@ -24279,6 +24360,27 @@ end
 
 -- Takes the drag surface off a navigator whose position is fixed, so it cannot
 -- swallow a touch either.
+-- The same handle as a mobile hold target (HUD/HoldMove.lua): shown with the two
+-- scripts that tell a hold from a tap, else hidden and taking no touch.
+function Client.SetNavigatorHold(frame, enabled, onUp, onClick)
+    local handle = frame and frame.unrealQuestHandle
+    if not handle then
+        return false
+    end
+    if not enabled then
+        return Client.RemoveNavigatorDrag(frame)
+    end
+    Client.SetObjectScript(handle, "OnMouseUp", onUp)
+    Client.SetObjectScript(handle, "OnClick", onClick)
+    if type(handle.RegisterForClicks) == "function" then
+        pcall(handle.RegisterForClicks, handle, "LeftButtonUp")
+    end
+    if type(handle.EnableMouse) == "function" then
+        pcall(handle.EnableMouse, handle, true)
+    end
+    return pcall(handle.Show, handle) and true or false
+end
+
 function Client.RemoveNavigatorDrag(frame)
     local handle = frame and frame.unrealQuestHandle
     if not handle or type(handle.Hide) ~= "function" then
@@ -25117,6 +25219,43 @@ do
         return ok and entry ~= nil
     end
 
+    -- One slider in the anchor's own edit-mode panel, under unrealUI's
+    -- Scale (%) row (core/moverpanel.lua U.RegisterMoverPanel). options:
+    -- name, title, label (functions), get(), set(value).
+    function Client.RegisterUnrealUIMobileSliderPanel(id, options)
+        local host = MobileMoverHost()
+        if not host or type(host.RegisterMoverPanel) ~= "function"
+            or type(host.CreateSlider) ~= "function"
+            or type(host.MoverPanelPad) ~= "function" then
+            return false
+        end
+        local function Build(panel, top, width)
+            local slider = host.CreateSlider(panel, {
+                name = options.name,
+                text = options.label(),
+                width = width,
+                min = 0,
+                max = 100,
+                step = 1,
+                value = options.get(),
+                onInput = options.set,
+                onChange = options.set,
+            })
+            slider.SetPoint("TOPLEFT", panel, "TOPLEFT", host.MoverPanelPad(), top)
+            return { slider }, function() slider.SetValue(options.get()) end
+        end
+        local ok, registered = pcall(function()
+            return host.RegisterMoverPanel(id, {
+                name = options.name .. "Panel",
+                width = 220 + host.MoverPanelPad() * 2,
+                height = 70,
+                build = Build,
+                title = options.title,
+            })
+        end)
+        return ok and registered and true or false
+    end
+
     -- The stored { point, relativePoint, x, y } of `id`, or nil.
     function Client.GetUnrealUIMobileMoverPosition(id)
         local host = MobileMoverHost()
@@ -25363,10 +25502,12 @@ end
 -- HUD blink test (Quest/HudBlinkTest.lua) ------------------------------------
 -- Read-only probes for a player-run recording, plus one best-effort
 -- instrument: Show/Hide replaced on a frame's own table so a Lua caller is
--- named (debug.getinfo, lua.debug_library_count_hook_and_getinfo). Whether an
--- instance field shadows a widget method on this client is unverified; the
--- recording itself says so (a state change with no call logged beside it).
--- A call made from the client's C side never passes through the wrapper.
+-- named (debug.getinfo, lua.debug_library_count_hook_and_getinfo). An
+-- instance field does shadow a widget method on this client
+-- (widgets.method_read_allocates_closure, MuMu 2026-12-10), so every Lua
+-- caller that reads the method from the frame meets the wrapper; one holding
+-- a closure read earlier does not, and a call made from the client's C side
+-- never passes through it -- a state change with no call logged beside it.
 do
     -- "addon:file@line" for a Lua chunk; backslash-free, so it may be saved.
     local function Place(info)
@@ -34220,8 +34361,9 @@ function Client.ReadNameplateName(fonts)
     local total = table.getn(fonts)
     while index <= total do
         local region = fonts[index]
-        if type(region.GetText) == "function" then
-            local ok, text = pcall(region.GetText, region)
+        local getText = Client.ReaderMethod(region, "GetText")
+        if getText then
+            local ok, text = pcall(getText, region)
             if ok and type(text) == "string" and text ~= "" and not tonumber(text) then
                 return text
             end
@@ -34247,10 +34389,11 @@ end
 -- way, so a badge hung straight on a plate reads in UI units.
 function Client.GetUIParentScale()
     local parent = ResolveObject("UIParent")
-    if not parent or type(parent.GetScale) ~= "function" then
+    local getScale = parent and Client.ReaderMethod(parent, "GetScale")
+    if not getScale then
         return 1
     end
-    local ok, scale = pcall(parent.GetScale, parent)
+    local ok, scale = pcall(getScale, parent)
     if not ok or type(scale) ~= "number" or scale <= 0 then
         return 1
     end
@@ -34375,13 +34518,17 @@ function Client.DescribeNameplateQuestBadge(badge)
     if not badge then
         return "?"
     end
+    -- Held readers (Client.ReaderMethod): every shown badge is described on
+    -- every pass.
     local left, bottom = "?", "?"
-    if type(badge.GetLeft) == "function" then
-        local ok, value = pcall(badge.GetLeft, badge)
+    local getLeft = Client.ReaderMethod(badge, "GetLeft")
+    if getLeft then
+        local ok, value = pcall(getLeft, badge)
         if ok and type(value) == "number" then left = tostring(math.floor(value + 0.5)) end
     end
-    if type(badge.GetBottom) == "function" then
-        local ok, value = pcall(badge.GetBottom, badge)
+    local getBottom = Client.ReaderMethod(badge, "GetBottom")
+    if getBottom then
+        local ok, value = pcall(getBottom, badge)
         if ok and type(value) == "number" then bottom = tostring(math.floor(value + 0.5)) end
     end
     return tostring(Client.GetObjectName(badge) or "?")

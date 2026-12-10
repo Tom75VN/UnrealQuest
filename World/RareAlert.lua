@@ -870,7 +870,7 @@ function RareAlert:Poll()
         return
     end
 
-    local areaId, report, how = mapContext:GetCurrentZoneView()
+    local areaId, report, how = mapContext:GetCurrentZoneView(true)
     if not areaId then
         -- The map is on a continent or another zone, so the player cannot be
         -- projected and no distance here would be a real one.
@@ -983,7 +983,7 @@ function RareAlert:Test()
         return nil, "indexing"
     end
 
-    local areaId, report, how = mapContext:GetCurrentZoneView()
+    local areaId, report, how = mapContext:GetCurrentZoneView(true)
     if not areaId then
         return nil, how or "noZoneView"
     end

@@ -435,6 +435,12 @@ local function DetailScrolledAwayFromTop()
     return offset ~= nil and offset > FLAG_SCROLL_TOLERANCE
 end
 
+local flagSpec = {}
+
+local function OnFlagChanged()
+    QuestLogButtons:Refresh()
+end
+
 local function RefreshFlags(quest)
     local flags = UQ:GetModule("QuestLanguageFlags")
     if not flags then
@@ -444,23 +450,23 @@ local function RefreshFlags(quest)
         quest = nil
     end
     local header = Client.UsesModernWowQuestLog() and not Client.IsMobile()
-    flags:Refresh({
-        key = FLAG_ROW_KEY,
-        namePrefix = FLAG_NAME_PREFIX,
-        quest = quest,
-        anchor = header and Client.GetQuestLogHeaderAnchor()
-            or Client.GetQuestLogDetailAnchor(),
-        place = header and Client.PlaceQuestLogFlag or PlaceQuestLogFlag,
-        width = header and HEADER_FLAG_WIDTH or nil,
-        height = header and HEADER_FLAG_HEIGHT or nil,
-        gap = header and HEADER_FLAG_GAP or nil,
-        insetX = header and HEADER_FLAG_INSET_X or nil,
-        insetY = header and HEADER_FLAG_INSET_Y or nil,
-        translation = Translation(),
-        onChanged = function()
-            QuestLogButtons:Refresh()
-        end,
-    })
+    -- One spec, every field rewritten on each poll (as Quest/Dialogue.lua's):
+    -- the flag row reads it and keeps none of it but the two values it copies.
+    local spec = flagSpec
+    spec.key = FLAG_ROW_KEY
+    spec.namePrefix = FLAG_NAME_PREFIX
+    spec.quest = quest
+    spec.anchor = header and Client.GetQuestLogHeaderAnchor()
+        or Client.GetQuestLogDetailAnchor()
+    spec.place = header and Client.PlaceQuestLogFlag or PlaceQuestLogFlag
+    spec.width = header and HEADER_FLAG_WIDTH or nil
+    spec.height = header and HEADER_FLAG_HEIGHT or nil
+    spec.gap = header and HEADER_FLAG_GAP or nil
+    spec.insetX = header and HEADER_FLAG_INSET_X or nil
+    spec.insetY = header and HEADER_FLAG_INSET_Y or nil
+    spec.translation = Translation()
+    spec.onChanged = OnFlagChanged
+    flags:Refresh(spec)
 end
 
 -- Resolving the current quest ------------------------------------------------
@@ -500,28 +506,38 @@ function QuestLogButtons:Refresh()
     local skip = self.diagSkip or {}
 
     local modern = Client.HasModernQuestLog()
-    if modern and not skip.panelLayout then
-        Client.SetModernQuestLogPanelLayout()
-    end
-    if not skip.rowsFollowing then
-        SetRowsFollowing(modern)
-    end
-    -- SetRowsFollowing is where the modern row height is applied, so this is
-    -- where the taller rows have to be kept inside the host's list page: the
-    -- host sized its row count for the stock height, and the surplus belongs
-    -- on the scroll bar rather than over the footer buttons. Measured against
-    -- the live rows, so it is inert on a layout that already fits.
-    if not skip.fitRows then
-        Client.FitQuestLogRowsToList()
-    end
-    -- The client can leave the list slider at 0/0 while entries overflow the
-    -- page; only a header collapse used to bring the wheel back.
-    if not skip.scrollRange then
-        Client.RepairQuestLogScrollRange()
+    local logFrame = Client.GetNamedObject(PARENT_NAME)
+    local logShown = logFrame and Client.IsObjectShown(logFrame)
+    -- The row and list work below is only seen while the log is open. It ran on
+    -- every poll with the log closed too, and resolving every native row to a
+    -- quest was a tenth of the addon's idle Lua (MuMu, /uq perf arm,
+    -- 2026-12-10). Opening the log loses nothing: StandaloneQuestLog's
+    -- QuestLogFrame OnShow pass calls this Refresh with the log shown, before
+    -- its first frame, and this poll follows within POLL_INTERVAL otherwise.
+    if logShown then
+        if modern and not skip.panelLayout then
+            Client.SetModernQuestLogPanelLayout()
+        end
+        if not skip.rowsFollowing then
+            SetRowsFollowing(modern)
+        end
+        -- SetRowsFollowing is where the modern row height is applied, so this
+        -- is where the taller rows have to be kept inside the host's list page:
+        -- the host sized its row count for the stock height, and the surplus
+        -- belongs on the scroll bar rather than over the footer buttons.
+        -- Measured against the live rows, so it is inert on a layout that
+        -- already fits.
+        if not skip.fitRows then
+            Client.FitQuestLogRowsToList()
+        end
+        -- The client can leave the list slider at 0/0 while entries overflow
+        -- the page; only a header collapse used to bring the wheel back.
+        if not skip.scrollRange then
+            Client.RepairQuestLogScrollRange()
+        end
     end
 
-    local logFrame = Client.GetNamedObject(PARENT_NAME)
-    if not logFrame or not Client.IsObjectShown(logFrame) then
+    if not logShown then
         self.currentQuest = nil
         RefreshFlags(nil)
         Client.HideObject(buttons.show)

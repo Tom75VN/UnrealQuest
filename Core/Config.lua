@@ -421,6 +421,9 @@ local defaults = {
     -- Kept as 0-100 because that is the value the settings slider displays;
     -- TrackerFrame converts it to the texture's 0-1 alpha at the view edge.
     trackerBackgroundOpacity = 55,
+    -- The mobile client's own: the HUD panel and the map drawer, opaque until
+    -- the player lowers it. Ignored on desktop.
+    trackerMobileOpacity = 100,
 
     -- A maximum window height in pixels, or 0 for no ceiling. The corner grip
     -- writes a real height on its first drag, /uq tracker height sets it
@@ -626,6 +629,13 @@ local defaults = {
     mobNavigatorX = -170,
     mobNavigatorY = 76,
     mobNavigatorShowArc = true,
+
+    -- Where a held touch left each arrow on the mobile client, as shares of
+    -- the screen (HUD/HoldMove.lua); false keeps its default place.
+    navigatorMobileX = false,
+    navigatorMobileY = false,
+    mobNavigatorMobileX = false,
+    mobNavigatorMobileY = false,
 }
 
 local function IsSafeString(value)

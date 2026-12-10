@@ -706,6 +706,27 @@ end
 
 -- Rows ---------------------------------------------------------------------------
 
+local function FadeRow(row, percent)
+    Client.SetMobileTrackerSlicesOpacity(row.unrealQuestSlices, percent)
+    Client.SetMobileTrackerSlicesOpacity(row.unrealQuestGlow, percent)
+end
+
+-- The mobile tracker's background opacity (trackerMobileOpacity) on the
+-- drawer: its panel, header button and quest cards.
+function MapDrawer:ApplyBackgroundOpacity(percent)
+    percent = percent or Setting("trackerMobileOpacity") or 100
+    if self.panel then
+        Client.SetMobileTrackerSlicesOpacity(self.panel.unrealQuestSlices, percent)
+    end
+    if self.toggle then
+        Client.SetMobileTrackerSlicesOpacity(self.toggle.unrealQuestSlices, percent)
+    end
+    local index, row
+    for index, row in pairs(self.rows or {}) do
+        FadeRow(row, percent)
+    end
+end
+
 function MapDrawer:GetRow(index)
     local row = self.rows[index]
     if row then
@@ -1321,6 +1342,7 @@ function MapDrawer:Refresh(force)
         return
     end
     self.signature = signature
+    self:ApplyBackgroundOpacity()
     -- Header rows are not quests.
     self.count = count
 
@@ -1339,6 +1361,8 @@ function MapDrawer:Refresh(force)
             Color("action"), nil, false)
     end
     self:DrawList(entries, filtered)
+    -- Again: the draw creates the rows it needs.
+    self:ApplyBackgroundOpacity()
 end
 
 -- Selection -----------------------------------------------------------------------

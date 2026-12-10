@@ -151,10 +151,10 @@ STRINGS = {
     "/uq tracker mobile            紧凑的移动端追踪器，或完整窗口",
 ),
 "CMD_HELP_TRACKER_MOBILERESET": (
-    "/uq tracker mobilereset       put the mobile tracker back under the portrait",
-    "/uq tracker mobilereset       remettre le suivi mobile sous le portrait",
-    "/uq tracker mobilereset       вернуть мобильный трекер под портрет",
-    "/uq tracker mobilereset       将移动端追踪器放回头像下方",
+    "/uq tracker mobilereset       put the mobile tracker and arrows back in place",
+    "/uq tracker mobilereset       remettre le suivi et les fleches en place",
+    "/uq tracker mobilereset       вернуть трекер и стрелки на место",
+    "/uq tracker mobilereset       将移动端追踪器和箭头放回原位",
 ),
 "CMD_HELP_TRACKER_JOURNAL": (
     "/uq tracker journal           fullscreen mobile quest journal, or the standard quest log",

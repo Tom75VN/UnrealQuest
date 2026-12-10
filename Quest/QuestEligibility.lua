@@ -85,6 +85,7 @@ end
 function QuestEligibility:RefreshPlayer()
     local raceId = Client.GetPlayerRaceId()
     local classId = Client.GetPlayerClassId()
+    self.raceId = raceId
     self.raceBit = BitForId(raceId)
     self.classBit = BitForId(classId)
     self.level = Client.GetPlayerLevel()
@@ -190,6 +191,125 @@ function QuestEligibility:MatchesGiverFaction(giver)
         return true
     end
     return string.find(giverFaction, playerToken, 1, true) ~= nil
+end
+
+-- "A", "H" or nil when unknown. The race id comes first because it is measured
+-- on this client; UnitFactionGroup is only documented.
+local FACTION_BY_RACE = { "A", "H", "A", "A", "H", "H", "A", "H" }
+
+function QuestEligibility:PlayerFactionToken()
+    if not self.resolved then
+        self:RefreshPlayer()
+    end
+    local token = FACTION_BY_RACE[self.raceId or 0]
+    if token then
+        return token
+    end
+    if self.faction == "Alliance" then
+        return "A"
+    elseif self.faction == "Horde" then
+        return "H"
+    end
+    return nil
+end
+
+-- False only when the bundled data says this unit/object serves the other
+-- faction. A missing record or token allows it.
+local function EntityAllows(sourceType, sourceId, token)
+    local database = Database()
+    local entity
+    if database and sourceType == "U" then
+        entity = database:GetUnit(sourceId)
+    elseif database then
+        entity = database:GetObject(sourceId)
+    end
+    local faction = entity and entity.fac
+    if type(faction) ~= "string" or faction == "" then
+        return true
+    end
+    return string.find(faction, token, 1, true) ~= nil
+end
+
+-- True when every NPC and object in a start/end relation belongs to the other
+-- faction. An item or any other source is unknown, so it keeps the relation.
+local function RelationExcluded(relation, token)
+    if type(relation) ~= "table" or relation.I then
+        return false
+    end
+    local excluded = false
+    local sourceType, sources
+    for sourceType, sources in pairs(relation) do
+        if sourceType ~= "U" and sourceType ~= "O" then
+            return false
+        end
+        local _, sourceId
+        for _, sourceId in pairs(sources) do
+            if EntityAllows(sourceType, sourceId, token) then
+                return false
+            end
+            excluded = true
+        end
+    end
+    return excluded
+end
+
+-- False when the quest's givers or turn-in targets are all hostile to this
+-- character. Several quests carry no race mask at all, so this is the only
+-- thing that tells such a faction pair apart.
+function QuestEligibility:MatchesQuestFaction(record)
+    local token = self:PlayerFactionToken()
+    if not token or type(record) ~= "table" then
+        return true
+    end
+    return not (RelationExcluded(record["start"], token)
+        or RelationExcluded(record["end"], token))
+end
+
+-- A turn-in relation without the other faction's targets, so one quest handed
+-- in on both sides shows only the usable one. The relation is returned as is
+-- when nothing would be left: over-showing beats a missing turn-in.
+local filteredFinishers = {}
+
+function QuestEligibility:FilterFinishers(relation)
+    local token = self:PlayerFactionToken()
+    if not token or type(relation) ~= "table" then
+        return relation
+    end
+    local byToken = filteredFinishers[token]
+    if not byToken then
+        byToken = {}
+        filteredFinishers[token] = byToken
+    end
+    if byToken[relation] then
+        return byToken[relation]
+    end
+
+    local result = {}
+    local dropped, kept = false, false
+    local sourceType, sources
+    for sourceType, sources in pairs(relation) do
+        if sourceType == "U" or sourceType == "O" then
+            local list = {}
+            local _, sourceId
+            for _, sourceId in pairs(sources) do
+                if EntityAllows(sourceType, sourceId, token) then
+                    table.insert(list, sourceId)
+                    kept = true
+                else
+                    dropped = true
+                end
+            end
+            result[sourceType] = list
+        else
+            result[sourceType] = sources
+            kept = true
+        end
+    end
+    if not dropped or not kept then
+        result = relation
+    end
+    byToken[relation] = result
+    return result
 end
 
 -- Race/class exclusion only, without the level/event checks IsOfferable also

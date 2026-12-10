@@ -2685,7 +2685,14 @@ function WorldMapPins:OnAreaLeave(area)
     self:ReleaseHoverTooltip(area, grace)
 end
 
+-- Every follow a world-map or minimap pin or area can ask for comes through
+-- here. On mobile none of them follows: a stray touch changed the followed
+-- quest, so only the map's quest list and the quest log do (user request
+-- 2026-12-10).
 function WorldMapPins:FollowQuest(quest, origin)
+    if Client.IsMobile() then
+        return false
+    end
     if not quest or not quest.titleKey or not UQ:IsFeatureEnabled("mainQuestWaypoint") then
         return false
     end
@@ -2781,9 +2788,8 @@ function WorldMapPins:OnQuestMarkerLeave(pin)
 end
 
 -- On the mobile map the quest drawer (Quest/MapDrawer.lua) owns marker taps:
--- a tap opens the marker's card (the hover tooltip's stand-in). A quest
--- number is followed first, as the desktop click does (user request
--- 2026-11-29).
+-- a tap opens the marker's card (the hover tooltip's stand-in). The tap
+-- itself follows nothing (FollowQuest); the card's follow button does.
 function WorldMapPins:DrawerTakesTap(pin)
     local drawer = UQ:GetModule("MapDrawer")
     if not drawer or not drawer.IsActive or not drawer:IsActive() then
@@ -5424,7 +5430,11 @@ function WorldMapPins:Refresh()
     -- Westfall's quest markers. The minimap layer and the HUD waypoint still
     -- ask for the player's own zone -- both measure from the player's
     -- position, which a foreign view cannot supply. See MapContext.
-    local areaId, report, viewReason = mapContext:GetViewedZone()
+    -- The frame's shared snapshot (MapContext:Inspect) for the checks below:
+    -- nearly every pass ends at the reapply, and its own copy was a ~1 KB
+    -- table four times a second, map closed included. A rebuild takes the
+    -- stamped copy DatabaseToCurrentMap needs before it draws anything.
+    local areaId, report, viewReason = mapContext:GetViewedZone(true)
     if not areaId and viewReason == "continentView"
         and self:RefreshContinent(mapContext, questState, report) then
         return
@@ -5466,6 +5476,15 @@ function WorldMapPins:Refresh()
         and bagSignature == self.lastBagSignature then
         self:MarkPass("reapply:" .. tostring(self.areaVisibleCount or 0))
         self:ReapplyVisiblePools()
+        return
+    end
+    -- The same frame and view, so the same area: only the stamp is new.
+    areaId, report, viewReason = mapContext:GetViewedZone()
+    if not areaId then
+        HideAllPools()
+        self.dirty = true
+        self:MarkPass("skip:" .. tostring(viewReason))
+        RecordDiagnostic("viewUnavailable:" .. tostring(viewReason), nil, report)
         return
     end
     if UQ.traceNote then
@@ -5758,6 +5777,7 @@ function WorldMapPins:Refresh()
                             pin, questIndex, isMain)
                         -- Full size on a zone map, whatever a continent set.
                         Client.SetWorldMapPinUnzoomedScale(pin, nil)
+                        self:SetNumberPassThrough(pin, false)
                         if labeled and mapContext:PlaceOnWorldMap(pin, markerX, markerY) then
                             markerPin = pin
                             markerIndex = markerIndex + 1
@@ -6171,6 +6191,15 @@ function WorldMapPins:CollectReadyTurnIns(database, quests, areaId, config)
     return CollectTurnInPoints(database, quests, areaId, false, config)
 end
 
+-- On a mobile continent or world view a quest number takes no touch and has no
+-- card, so a tap on it opens the zone underneath (user request 2026-12-10).
+-- Zone views pass false: the pool is shared.
+function WorldMapPins:SetNumberPassThrough(pin, passThrough)
+    passThrough = passThrough and Client.IsMobile() and true or false
+    pin.unrealQuestPassThrough = passThrough or nil
+    Client.SetWorldMapPinMouseEnabled(pin, not passThrough)
+end
+
 -- Continent view (Map/ContinentPins.lua builds the scene): numbered POIs and
 -- ready "?" only, in the same pools as a zone map so hover, click-to-follow,
 -- focus and the followed ring behave identically. Returns false when there is
@@ -6226,6 +6255,7 @@ function WorldMapPins:RefreshContinent(mapContext, questState, report)
             -- Smaller while the map is not zoomed (user request 2026-12-07);
             -- the "?" keeps its size.
             Client.SetWorldMapPinUnzoomedScale(pin, continentPins.NUMBER_SCALE)
+            self:SetNumberPassThrough(pin, true)
             if labeled and mapContext:PlaceOnWorldMap(pin, entry.x, entry.y) then
                 markerIndex = markerIndex + 1
             else
@@ -6440,7 +6470,8 @@ function WorldMapPins:FindMarkerNear(x, y, radius)
         local index = 1
         while index <= (group[2] or 0) do
             local pin = group[1][index]
-            if PinOnScreen(pin) and pin[group[4]] and not pin.unrealQuestHoverOnly then
+            if PinOnScreen(pin) and pin[group[4]] and not pin.unrealQuestHoverOnly
+                and not pin.unrealQuestPassThrough then
                 local px, py = Client.MobileMapCanvasPixels(pin.unrealQuestMapX, pin.unrealQuestMapY)
                 if px then
                     local distance = (px - x) * (px - x) + (py - y) * (py - y)

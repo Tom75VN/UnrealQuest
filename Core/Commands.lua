@@ -1463,6 +1463,10 @@ local function ShowTracker(argument)
             config:Set("trackerMobileX", false)
             config:Set("trackerMobileY", false)
         end
+        local holdMove = UQ:GetModule("HoldMove")
+        if holdMove then
+            holdMove:ResetPositions()
+        end
         Line(UQ.L("CMD_TRACKER_MOBILE_RESET"))
         if not Client.IsMobile() then
             Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")

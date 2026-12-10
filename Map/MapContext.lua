@@ -352,7 +352,7 @@ function MapContext:GetStandingZone()
         return self.standingZoneName, self.standingZoneArea, "remembered"
     end
 
-    local report = self:InspectPrimed()
+    local report = self:InspectPrimed(true)
     if report and type(report.zoneIndex) == "number" and report.zoneIndex > 0
         and type(report.mapZoneName) == "string" and report.mapZoneName ~= "" then
         return report.mapZoneName, report.areaIdFromMapZone, "mapZone"
@@ -375,11 +375,31 @@ end
 -- Client.mapViewStamp, so a reuse never crosses a frame or a view change.
 -- Callers get their own copy because the zone resolvers stamp viewedAreaId
 -- onto it and DatabaseToCurrentMap reads that stamp back.
+--
+-- `shared` hands back the cached snapshot itself instead: no copy, which was
+-- the addon's largest source of garbage (one ~25-field table per call, several
+-- calls per pin-layer pass at 10 Hz; MuMu, 2026-12-10). The snapshot is never
+-- written after InspectFresh builds it -- a changed input builds a new one --
+-- so a shared reader sees exactly what a copy would hold. A shared report
+-- must only be read, and carries no viewedAreaId stamp.
+--
+-- A later frame keeps the snapshot too when every input InspectFresh reads is
+-- unchanged: the view and position above, the four zone texts, and whether
+-- the database answers (its tables are fixed once loaded). What InspectFresh
+-- builds from those is a pure function of them, so the kept snapshot is the
+-- one it would build. Rebuilding it on every frame a pin layer asked was ~16
+-- tables a second standing still (MuMu, 2026-12-10).
 local inspectCache = nil
 local inspectCacheAt = nil
 local inspectCacheStamp = nil
+local inspectCacheReady = nil
 
-function MapContext:Inspect()
+local function DatabaseReady()
+    local database = Database()
+    return database ~= nil and database.available == true
+end
+
+function MapContext:Inspect(shared)
     local now = Client.Now()
     local stamp = Client.mapViewStamp or 0
     local mapFile, tileHeight, tileWidth = Client.GetCurrentMapFile()
@@ -387,14 +407,30 @@ function MapContext:Inspect()
     local zoneIndex = Client.GetCurrentMapZone()
     local x, y = Client.GetPlayerMapPosition("player")
     local cache = inspectCache
-    if not cache or not now or now ~= inspectCacheAt or stamp ~= inspectCacheStamp
+    local fresh = not cache or not now or stamp ~= inspectCacheStamp
         or cache.mapFile ~= mapFile or cache.continent ~= continent
         or cache.zoneIndex ~= zoneIndex or cache.playerX ~= x or cache.playerY ~= y
-        or cache.tileHeight ~= tileHeight or cache.tileWidth ~= tileWidth then
+        or cache.tileHeight ~= tileHeight or cache.tileWidth ~= tileWidth
+    if not fresh and now ~= inspectCacheAt then
+        if DatabaseReady() ~= inspectCacheReady
+            or cache.mapZoneName ~= Client.GetMapZoneName(continent, zoneIndex)
+            or cache.zoneText ~= Client.GetZoneText()
+            or cache.realZoneText ~= Client.GetRealZoneText()
+            or cache.subZoneText ~= Client.GetSubZoneText() then
+            fresh = true
+        else
+            inspectCacheAt = now
+        end
+    end
+    if fresh then
         cache = self:InspectFresh(mapFile, tileHeight, tileWidth, continent, zoneIndex, x, y)
         inspectCache = cache
         inspectCacheAt = now
         inspectCacheStamp = stamp
+        inspectCacheReady = DatabaseReady()
+    end
+    if shared then
+        return cache
     end
     local copy = {}
     local key, value
@@ -489,8 +525,30 @@ local RECENTER_SECONDS = 2
 -- How long the map must read closed before a continent view is re-centred.
 local CLOSED_SETTLE = 0.5
 
-function MapContext:InspectPrimed()
-    local report = self:Inspect()
+-- The view was left on a zone the player has since walked out of: Stormwind's
+-- map stays selected after walking into Elwynn Forest, both arrows then read
+-- Stormwind's area and find nothing there (emulator, 2026-12-10, saved
+-- mapDiagnostics areaId 1519 with the player in Elwynn). Only a standing zone
+-- with a map of its own counts, so a mine or an inn never moves the view, and
+-- each one is followed once, so a client that keeps another view for it is not
+-- asked again.
+function MapContext:ViewLeftBehind(report)
+    local viewed = report.areaIdFromMapZone
+    local standing = report.areaIdFromRealZoneText
+    if not viewed or not standing then
+        return false
+    end
+    if viewed == standing then
+        self.followedArea = nil
+        return false
+    end
+    return self.followedArea ~= standing and self:HasOwnMap(standing) == true
+end
+
+-- `followPlayer`: the caller measures from the player, so a view left on
+-- another zone is brought home too, not only a continent view.
+function MapContext:InspectPrimed(shared, followPlayer)
+    local report = self:Inspect(shared)
     -- Never while a view this module parked is standing. SetMapToCurrentZone
     -- is precisely the call that would undo it, the cold signature is
     -- reachable from a deliberately moved view (a continent layer reports
@@ -502,7 +560,7 @@ function MapContext:InspectPrimed()
         and not self.primeAttempted and not self.parkedAreaId then
         self.primeAttempted = true
         if Client.SetMapToCurrentZone() then
-            report = self:Inspect()
+            report = self:Inspect(shared)
         end
     end
     -- A continent view left behind once the fullscreen map is CLOSED is nobody's
@@ -530,22 +588,32 @@ function MapContext:InspectPrimed()
     else
         self.mapClosedSince = nil
     end
-    if (not report.zoneIndex or report.zoneIndex == 0) and not self.parkedAreaId
+    local onContinent = not report.zoneIndex or report.zoneIndex == 0
+    local leftBehind = not onContinent and followPlayer
+        and self:ViewLeftBehind(report)
+    if (onContinent or leftBehind) and not self.parkedAreaId
         and mapOpen == false and now and self.mapClosedSince
         and now - self.mapClosedSince >= CLOSED_SETTLE then
         if now and (not self.recenteredAt or now - self.recenteredAt >= RECENTER_SECONDS) then
             self.recenteredAt = now
             self.recenters = (self.recenters or 0) + 1
+            if leftBehind then
+                self.followedArea = report.areaIdFromRealZoneText
+            end
             if Client.SetMapToCurrentZone() then
-                report = self:Inspect()
+                report = self:Inspect(shared)
             end
         end
     end
     return report
 end
 
-function MapContext:GetCurrentZoneView()
-    local report = self:InspectPrimed()
+-- `shared`: the report is the frame's read-only snapshot (see Inspect), with
+-- no viewedAreaId stamp. DatabaseToCurrentMap still reads it the same way: a
+-- report this returns with an area always projects the player, which is the
+-- case where it falls back to that same areaId.
+function MapContext:GetCurrentZoneView(shared)
+    local report = self:InspectPrimed(shared, true)
     if not report.zoneIndex or report.zoneIndex == 0 then
         return nil, report, "continentView"
     end
@@ -555,7 +623,9 @@ function MapContext:GetCurrentZoneView()
     if not report.areaId then
         return nil, report, report.areaIdHow or "areaUnresolved"
     end
-    report.viewedAreaId = report.areaId
+    if not shared then
+        report.viewedAreaId = report.areaId
+    end
     return report.areaId, report, report.areaIdHow
 end
 
@@ -582,14 +652,19 @@ end
 --
 -- A continent or world view is still refused: zoneIndex 0 means no individual
 -- zone is selected, so there is no area whose percentages could be converted.
-function MapContext:GetViewedZone()
-    local report = self:InspectPrimed()
+-- `shared`: as GetCurrentZoneView, a read-only snapshot without the stamp.
+-- Unlike there, the stamp can name an area that does not project the player,
+-- so a shared report from this must never be handed to DatabaseToCurrentMap.
+function MapContext:GetViewedZone(shared)
+    local report = self:InspectPrimed(shared)
     if not report.zoneIndex or report.zoneIndex == 0 then
         return nil, report, "continentView"
     end
     if report.areaIdFromMapZone then
-        report.viewedAreaId = report.areaIdFromMapZone
-        return report.viewedAreaId, report, report.areaIdFromMapZoneHow
+        if not shared then
+            report.viewedAreaId = report.areaIdFromMapZone
+        end
+        return report.areaIdFromMapZone, report, report.areaIdFromMapZoneHow
     end
     if not report.playerX or not report.playerY then
         return nil, report, "viewedZoneUnresolved"
@@ -597,7 +672,9 @@ function MapContext:GetViewedZone()
     if not report.areaId then
         return nil, report, report.areaIdHow or "areaUnresolved"
     end
-    report.viewedAreaId = report.areaId
+    if not shared then
+        report.viewedAreaId = report.areaId
+    end
     return report.areaId, report, report.areaIdHow
 end
 
@@ -608,7 +685,7 @@ end
 -- normalized names. nil for a zone view, the cosmic layer, or an unread list.
 -- Rebuilt only when the client hands back a new list.
 function MapContext:GetViewedContinent()
-    local report = self:InspectPrimed()
+    local report = self:InspectPrimed(true)
     if report.zoneIndex and report.zoneIndex ~= 0 then
         return nil
     end
@@ -722,7 +799,7 @@ function MapContext:ShowAreas(areaIds)
         return nil, "noAreas"
     end
 
-    local viewed = self:GetViewedZone()
+    local viewed = self:GetViewedZone(true)
     if viewed then
         local index = 1
         while index <= total do
@@ -774,7 +851,7 @@ function MapContext:ShowAreas(areaIds)
                     -- a map that never moved is worse than reporting that it
                     -- could not be opened, so the claim is measured before it
                     -- is made.
-                    if self:GetViewedZone() == areaIds[index] then
+                    if self:GetViewedZone(true) == areaIds[index] then
                         return areaIds[index], "switched"
                     end
                 end
@@ -879,7 +956,7 @@ function MapContext:ReleaseParkedView(force)
         -- is documented to come back empty at times -- and reading that as
         -- "the player took over" would abandon the parked view permanently,
         -- leaving the map on another zone with nothing left to hand it back.
-        local viewed = self:GetViewedZone()
+        local viewed = self:GetViewedZone(true)
         if viewed and viewed ~= self.parkedAreaId then
             ForgetParkedView(self)
             return false
@@ -926,7 +1003,7 @@ end
 -- Returns nil, not false, when the comparison cannot be made: without the
 -- map-zone route there is only one name and nothing to disagree with.
 function MapContext:IsInterior(report)
-    report = report or self:Inspect()
+    report = report or self:Inspect(true)
     if not report.areaIdFromMapZone or not report.areaIdFromZoneText then
         return nil
     end

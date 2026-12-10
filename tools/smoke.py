@@ -158,6 +158,11 @@ function frameMeta:SetTextInsets(left, right, top, bottom)
     self.textInsets = { left, right, top, bottom }
 end
 function frameMeta:SetAutoFocus(value) self.autoFocus = value and true or false end
+function frameMeta:SetFocus()
+    self.focused = true
+    if self.scripts.OnEditFocusGained then self.scripts.OnEditFocusGained() end
+end
+function frameMeta:SetMaxLetters(count) self.maxLetters = count end
 function frameMeta:ClearFocus() self.clearFocusCalls = (self.clearFocusCalls or 0) + 1 end
 function frameMeta:SetOwner(owner, anchor) self.owner = owner; self.anchor = anchor end
 function frameMeta:IsOwned(owner) return self.owner == owner end
@@ -2379,7 +2384,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.1'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.2'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -12535,6 +12540,9 @@ rt.execute("""
     UQ_TEST_MAP_FILE = "Westfall"
     UQ_TEST_MAP_ZONE_NAME = "Westfall"
     UQ_TEST_PLAYER_OFF_MAP = true
+    -- Browsed on the open map: a closed one is brought back to the player.
+    UQ_TEST_BROWSE_ISOPEN = UnrealQuest.Client.IsWorldMapOpen
+    UnrealQuest.Client.IsWorldMapOpen = function() return true end
     -- One service category on, so the NPC layer actually resolves zones
     -- instead of returning early on an empty selection.
     UQ_TEST_BROWSE_VENDOR = UnrealQuest:GetModule('Config'):Get('npcCategoryVendor')
@@ -12561,6 +12569,7 @@ check("service pins split: the map follows the view, the minimap the player", rt
         and pins.minimapVisible == 0
 end)()"""))
 rt.execute("""
+    UnrealQuest.Client.IsWorldMapOpen = UQ_TEST_BROWSE_ISOPEN
     UQ_TEST_MAP_FILE = UQ_TEST_BROWSE_SAVED[1]
     UQ_TEST_MAP_ZONE_NAME = UQ_TEST_BROWSE_SAVED[2]
     UQ_TEST_PLAYER_OFF_MAP = false
@@ -19256,6 +19265,50 @@ check("back among the spawns, the pin sits on its own position at full opacity",
         and pin:GetAlpha() == 1
 end)()"""))
 
+# The map left on the zone the player walked out of, with the map closed: the
+# arrows measure from the player, so the view is brought home.
+check("a closed map left on another zone follows the player", rt.eval("""(function()
+    local context = UnrealQuest:GetModule('MapContext')
+    local Client = UnrealQuest.Client
+    local open, set = Client.IsWorldMapOpen, Client.SetMapToCurrentZone
+    local saved = { UQ_TEST_MAP_FILE, UQ_TEST_MAP_ZONE_NAME }
+    local calls = 0
+    Client.IsWorldMapOpen = function() return false end
+    Client.SetMapToCurrentZone = function() calls = calls + 1 return set() end
+    UQ_TEST_MAP_FILE, UQ_TEST_MAP_ZONE_NAME = "Westfall", "Westfall"
+    context.mapClosedSince, context.recenteredAt, context.followedArea = nil, nil, nil
+    context:GetCurrentZoneView()
+    UQ_TEST_TICK(0.6, 1)
+    local area = context:GetCurrentZoneView()
+    Client.IsWorldMapOpen, Client.SetMapToCurrentZone = open, set
+    UQ_TEST_MAP_FILE, UQ_TEST_MAP_ZONE_NAME = saved[1], saved[2]
+    return calls >= 1 and area == 12
+end)()"""))
+
+check("a creature with no spawn here is pointed at in its own zone", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('NpcPins')
+    local mobnav = UnrealQuest:GetModule('MobNavigator')
+    local unitId, record
+    for id, unit in pairs(UnrealQuestData.units) do
+        local coords = unit.coords
+        local only = type(coords) == "table" and table.getn(coords) > 0
+        if only then
+            for _, c in ipairs(coords) do
+                if c[3] ~= 40 then only = false break end
+            end
+        end
+        if only and (not unitId or id < unitId) then unitId = id end
+    end
+    pins:SetMobTracked(unitId, true)
+    mobnav:Refresh()
+    local area, x, y = mobnav:GetTarget()
+    local ok = mobnav.shown == true and area == 40 and x >= 0 and x <= 100
+        and mobnav.context.areaId == 12 and mobnav.lastDistanceYards > 500
+    pins:SetMobTracked(6, true)
+    mobnav:Refresh()
+    return ok
+end)()"""))
+
 check("untracking takes the arrow and both rings with it", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('NpcPins')
     local mobnav = UnrealQuest:GetModule('MobNavigator')
@@ -22389,6 +22442,34 @@ check("a continent quest number is smaller unzoomed and full size zoomed",
     local multiplier = UnrealQuest.Client.WorldMapPinZoom(frame, 0.5, 0.5)
     return frame.scale == 0.75 and math.abs(multiplier - 1 / 0.75) < 0.0001
 end)()"""))
+check("on mobile, a continent quest number lets the tap through to its zone", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local continent = UnrealQuest:GetModule('ContinentPins')
+    local context = UnrealQuest:GetModule('MapContext')
+    local build, viewed = continent.BuildScene, context.GetViewedContinent
+    local android = IsAndroidClient
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol("IsAndroidClient")
+    local quest = { questId = 22, objectives = {}, titleKey = 'smoke22' }
+    continent.BuildScene = function()
+        return { { quest = quest, number = 1, x = 0.5, y = 0.5 } }, {}
+    end
+    context.GetViewedContinent = function() return { continent = 2, areaIds = { 12 } } end
+    pins.dirty = true
+    local drawn = pins:RefreshContinent(context,
+        UnrealQuest:GetModule('QuestState'), { continent = 2 })
+    local pin = pins:GetPin(1)
+    local through = drawn and pin.unrealQuestPassThrough == true
+        and pin.mouseEnabled == false
+    continent.BuildScene, context.GetViewedContinent = build, viewed
+    IsAndroidClient = android
+    Client.ForgetSymbol("IsAndroidClient")
+    pin.unrealQuestPassThrough = nil
+    pin:EnableMouse(true)
+    pins.dirty = true
+    return through and true or false
+end)()"""))
 # The world map may optionally draw a future "?" at the finisher of an active
 # quest. That display preference must not make the current-zone tracker call
 # the future turn-in actionable before the objective is complete.
@@ -23477,6 +23558,16 @@ rt.execute("""
         end,
         ReapplyMoverPosition = function(frame) return true end,
         IsUnlocked = function() return UQ_TEST_UUI_UNLOCKED end,
+        MoverPanelPad = function() return 10 end,
+        RegisterMoverPanel = function(id, spec)
+            UQ_TEST_UUI_PANELS = UQ_TEST_UUI_PANELS or {}
+            UQ_TEST_UUI_PANELS[id] = spec
+            return true
+        end,
+        CreateSlider = function(parent, options)
+            UQ_TEST_UUI_SLIDER = options
+            return { SetPoint = function() end, SetValue = function(value) options.value = value end }
+        end,
     }
     local mobile = UnrealQuest:GetModule('MobileTracker')
     mobile.followWaitUntil = nil
@@ -23491,6 +23582,24 @@ check("with the mobile unrealUI the tracker is a scalable edit-mode anchor", rt.
         and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.default.point == 'TOPLEFT'
         and UQ_TEST_UUI_MOVERS['unrealQuest.mobileTracker'].options.visible() == true
         and UnrealQuest:GetModule('MobileTracker'):GetReport().unrealUIAnchor == true
+"""))
+check("the unrealUI anchor panel's slider fades the mobile tracker background only", rt.eval("""
+(function()
+    local spec = UQ_TEST_UUI_PANELS and UQ_TEST_UUI_PANELS['unrealQuest.mobileTracker']
+    if not spec then return false end
+    local widgets, refresh = spec.build({}, -20, spec.width - 20)
+    local opaque = UQ_TEST_UUI_SLIDER.value == 100
+    local texture = UnrealQuestMobileTracker.unrealQuestSlices.C
+    local alpha = nil
+    local prior = texture.SetVertexColor
+    texture.SetVertexColor = function(_, r, g, b, a) alpha = a end
+    UQ_TEST_UUI_SLIDER.onInput(40)
+    local faded = alpha == 0.4 and UnrealQuestDB.trackerMobileOpacity == 40
+        and UnrealQuestDB.trackerBackgroundOpacity ~= 40
+    UQ_TEST_UUI_SLIDER.onChange(100)
+    texture.SetVertexColor = prior
+    return opaque and faded and alpha == 1 and refresh ~= nil
+end)()
 """))
 rt.execute("""
     local mobile = UnrealQuest:GetModule('MobileTracker')
@@ -24492,7 +24601,7 @@ rt.execute("""
     UQ_TEST_CURSOR_X = 820
     pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
     UQ_TEST_CLOSE_AGAIN = UnrealQuestMapDrawerCard:IsShown()
-        and UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+        and UnrealQuest:GetModule('MainQuest'):IsMain('koboldcampcleanup')
     drawer:CloseCard()
     pins.FindMarkerNear = function() return nil end
 """)
@@ -24508,29 +24617,21 @@ rt.execute("""
     pins.FindMarkerNear = function() return UQ_TEST_CARD_PIN, 'quest' end
     UnrealQuest:GetModule('MapDrawer'):Tap(600, 300)
 """)
-check("tapping a quest number on the map follows its quest, as the desktop click", rt.eval("""
-    UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
+check("on mobile, tapping a quest number opens its card and follows nothing", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):IsMain('koboldcampcleanup')
         and UnrealQuestMapDrawerCard:IsShown()
-        and UnrealQuestMapDrawerCardAction1.unrealQuestAction == 'journal'
-        and not UnrealQuestMapDrawerCardAction2:IsShown()
+        and UnrealQuestMapDrawerCardAction1.unrealQuestAction == 'follow'
 """))
-rt.execute("""
-    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
-    UnrealQuest:GetModule('WorldMapPins'):OnQuestMarkerClick(UQ_TEST_CARD_PIN)
-""")
-check("a quest number's own click follows it too, and again changes nothing", rt.eval("""(function()
-    local pins = UnrealQuest:GetModule('WorldMapPins')
-    local first = UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
-    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
-    return first and UnrealQuest:GetModule('MainQuest'):IsMain('wolvesacrosstheborder')
-        and UnrealQuestMapDrawerCard:IsShown()
-end)()"""))
-check("the area's click on release never unfollows the quest the tap just followed", rt.eval("""(function()
+check("on mobile, no map or minimap pin or area click follows a quest", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('WorldMapPins')
     local mainQuest = UnrealQuest:GetModule('MainQuest')
+    local quest = UQ_TEST_CARD_PIN.unrealQuestQuest
     UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 900, 500
-    pins:OnAreaClick({ unrealQuestQuest = UQ_TEST_CARD_PIN.unrealQuestQuest })
-    return mainQuest:IsMain('wolvesacrosstheborder') and not mainQuest:IsAutomatic()
+    pins:OnQuestMarkerClick(UQ_TEST_CARD_PIN)
+    pins:OnAreaClick({ unrealQuestQuest = quest })
+    return not pins:FollowQuest(quest, "minimapObjective")
+        and not pins:FollowQuest(quest, "minimapTurnIn")
+        and mainQuest:IsMain('koboldcampcleanup')
 end)()"""))
 check("a map area click under the drawer's card is the card's, not the map's", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('WorldMapPins')
@@ -25034,13 +25135,13 @@ check("the page starts on General with a horizontal Mob Tracking tab", rt.eval("
         and UnrealQuestSettingsTrackerCurrentZoneOnly:IsShown()
         and not UnrealQuestSettingsMobSearchInput:IsShown()
 end)()"""))
-# The mock unrealUI has no U.CreateSearchBox, so this is the compatibility
-# layer's port of the settings header's search field: addon-drawn, no EditBox.
-check("the mob name field is the header's addon-drawn search field, not an EditBox",
+# A real EditBox inside the header's search art, so any language can be typed.
+check("the mob name field holds a native EditBox that never steals focus",
       rt.eval("""(function()
     local field = UnrealQuestSettingsMobSearchInput
-    return field ~= nil and field:GetObjectType() == 'Frame'
-        and UnrealQuestSettingsMobSearchInputHit ~= nil
+    local text = UnrealQuestSettingsMobSearchInputText
+    return field ~= nil and text ~= nil and text:GetObjectType() == 'EditBox'
+        and text.autoFocus == false and text.maxLetters == 40
         and UnrealQuestSettingsMobSearchInputClear ~= nil
         and getglobal('UnrealQuestSettingsMobSearchSubmit') == nil
 end)()"""))
@@ -25050,34 +25151,26 @@ check("switching tabs hides General and shows the mob finder", rt.eval("""(funct
         and UnrealQuestSettingsMobTrackingTab.unrealQuestActive == true
         and not UnrealQuestSettingsTrackerCurrentZoneOnly:IsShown()
         and UnrealQuestSettingsMobSearchInput:IsShown()
-        and UnrealQuestSettingsMobSearchInputHit:IsShown()
+        and UnrealQuestSettingsMobSearchInputText:IsShown()
 end)()"""))
-# Types into the field the way the client does: a click opens typing mode, the
-# keyboard frame hears each key name (also in arg1), Enter closes it.
+# Types into the field the way the client does: a touch focuses the EditBox,
+# which holds the text; Enter leaves it.
 rt.execute("""
     function UQ_TEST_TYPE_SEARCH(text)
+        local box = UnrealQuestSettingsMobSearchInputText
         UnrealQuestSettingsMobSearchInputClear:GetScript('OnClick')()
-        UnrealQuestSettingsMobSearchInputHit:GetScript('OnClick')()
-        local handler = UnrealQuestSearchKeys:GetScript('OnKeyDown')
-        local index = 1
-        while index <= string.len(text) do
-            local char = string.sub(text, index, index)
-            local key = char == ' ' and 'SPACE' or string.upper(char)
-            setglobal('arg1', key)
-            handler(key)
-            index = index + 1
-        end
-        setglobal('arg1', 'ENTER')
-        handler('ENTER')
+        box:SetFocus()
+        box:SetText(text)
+        box:GetScript('OnTextChanged')()
+        box:GetScript('OnEnterPressed')()
     end
-    UnrealQuestSettingsMobSearchInputHit:GetScript('OnClick')()
+    UnrealQuestSettingsMobSearchInputText:SetFocus()
 """)
-check("a click on the field opens typing mode with the caret job running",
+check("focusing the field takes the typing keys, with the poll job running",
       rt.eval("""(function()
     if not UnrealQuest.Client.IsSearchFieldTyping() then return false end
-    if not UnrealQuestSearchKeys:IsShown() then return false end
     for _, job in ipairs(UnrealQuest:GetModule('Driver'):GetJobReport()) do
-        if job.name == 'settings.searchCaret' then return job.active == true end
+        if job.name == 'settings.searchPoll' then return job.active == true end
     end
     return false
 end)()"""))
@@ -25085,13 +25178,27 @@ rt.execute("UQ_TEST_TYPE_SEARCH('Kobold Vermin')")
 check("typing filters the database live and Enter hands the keyboard back",
       rt.eval("""(function()
     local row = UnrealQuestSettingsMobResult1
-    return UnrealQuest:GetModule('Settings').mobSearchQuery == 'kobold vermin'
+    return UnrealQuest:GetModule('Settings').mobSearchQuery == 'Kobold Vermin'
         and UnrealQuest.Client.GetSearchFieldText(UnrealQuest:GetModule('Settings').mobSearchField)
-            == 'kobold vermin'
+            == 'Kobold Vermin'
         and not UnrealQuest.Client.IsSearchFieldTyping()
-        and not UnrealQuestSearchKeys:IsShown()
         and row:IsShown()
         and string.find(row.unrealQuestLabel:GetText(), 'Kobold Vermin', 1, true) ~= nil
+end)()"""))
+check("the poll alone picks up non-Latin text, uncut",
+      rt.eval("""(function()
+    local box = UnrealQuestSettingsMobSearchInputText
+    local settings = UnrealQuest:GetModule('Settings')
+    local before = settings.mobSearchQuery
+    local chinese = string.rep('\\232\\137\\190', 20)
+    box:SetText(chinese)
+    UnrealQuest.Client.PollSearchFields()
+    local taken = settings.mobSearchQuery == chinese
+    UnrealQuest.Client.SetSearchFieldText(settings.mobSearchField, chinese)
+    local whole = box:GetText() == chinese
+    box:SetText(before)
+    UnrealQuest.Client.PollSearchFields()
+    return taken and whole and settings.mobSearchQuery == before
 end)()"""))
 
 check("each result row names the creature's zone in its own column",
@@ -25132,17 +25239,10 @@ end)()"""))
 rt.execute("""
     UQ_TEST_ZONE = UnrealQuest:GetModule('Database'):GetUnitZones(6)[1].name
     local typed = string.sub(UQ_TEST_ZONE, 1, string.len(UQ_TEST_ZONE) - 1)
-    UnrealQuestSettingsMobZoneInputHit:GetScript('OnClick')()
-    local handler = UnrealQuestSearchKeys:GetScript('OnKeyDown')
-    local names = { [' '] = 'SPACE', ["'"] = 'APOSTROPHE', ['-'] = 'MINUS' }
-    local index = 1
-    while index <= string.len(typed) do
-        local char = string.sub(typed, index, index)
-        local key = names[char] or string.upper(char)
-        setglobal('arg1', key)
-        handler(key)
-        index = index + 1
-    end
+    local box = UnrealQuestSettingsMobZoneInputText
+    box:SetFocus()
+    box:SetText(typed)
+    box:GetScript('OnTextChanged')()
 """)
 check("typing part of a zone name drops its completions under the zone field",
       rt.eval("""(function()
@@ -25155,10 +25255,7 @@ check("typing part of a zone name drops its completions under the zone field",
     return found and UnrealQuestSettingsMobZoneSuggestions:IsShown()
         and UnrealQuestSettingsMobZoneSuggestionsRow1:IsShown()
 end)()"""))
-rt.execute("""
-    setglobal('arg1', 'ENTER')
-    UnrealQuestSearchKeys:GetScript('OnKeyDown')('ENTER')
-""")
+rt.execute("UnrealQuestSettingsMobZoneInputText:GetScript('OnEnterPressed')()")
 check("Enter completes the zone and filters the creatures to it",
       rt.eval("""(function()
     local settings = UnrealQuest:GetModule('Settings')
@@ -27318,6 +27415,153 @@ rt.execute("""
 """)
 
 
+# Hold to move the arrows: mobile without unrealUI. A held touch is an
+# OnMouseUp no click follows; a tap is not.
+print("arrow hold to move")
+check("a held arrow moves and keeps its place, a tapped one does not",
+      rt.eval("""(function()
+    local priorAndroid, priorUI = IsAndroidClient, UnrealUI
+    IsAndroidClient, UnrealUI = function() return 1 end, nil
+    local Client = UnrealQuest.Client
+    Client.ForgetSymbol('IsAndroidClient')
+    Client.ForgetSymbol('UnrealUI')
+    local config = UnrealQuest:GetModule('Config')
+    local holdMove = UnrealQuest:GetModule('HoldMove')
+    local priorOpen, priorCursor = Client.IsWorldMapOpen, Client.GetCursorInObjectUnits
+    local priorOption = config:Get('trackerMobileHoldMove')
+    Client.IsWorldMapOpen = function() return false end
+    local cursorX, cursorY = 300, 300
+    Client.GetCursorInObjectUnits = function() return cursorX, cursorY end
+
+    local frame = Client.CreateNavigator('UnrealQuestHoldTest', 220, 130, true)
+    frame:Show()
+    local owner = { frame = frame, shown = true, dragging = false }
+    local targets = holdMove.targets
+    holdMove.targets = {}
+    holdMove:Register(owner, 'navigatorMobileX', 'navigatorMobileY',
+        'UnrealQuestHoldTestMover')
+    local handle = frame.unrealQuestHandle
+
+    config:Set('trackerMobileHoldMove', false)
+    holdMove:Watch()
+    local off = handle:IsShown() ~= true
+
+    config:Set('trackerMobileHoldMove', true)
+    holdMove:Watch()
+    local on = handle:IsShown() == true
+
+    -- A tap: release and click in one frame.
+    handle:GetScript('OnMouseUp')()
+    handle:GetScript('OnClick')()
+    UQ_TEST_TICK(0.1, 1)
+    holdMove:Watch()
+    local tapped = holdMove.move == nil
+
+    -- A hold: no click follows.
+    handle:GetScript('OnMouseUp')()
+    UQ_TEST_TICK(0.1, 1)
+    holdMove:Watch()
+    local held = holdMove.move ~= nil and owner.dragging == true
+    UQ_TEST_TICK(0.5, 1)
+    cursorX, cursorY = 320, 290
+    holdMove:Watch()                 -- a new touch sets the drag's origin
+    UQ_TEST_TICK(0.05, 1)
+    cursorX, cursorY = 360, 270
+    holdMove:Watch()
+    UQ_TEST_TICK(0.5, 1)
+    holdMove:OnMoverTap()
+    local x, y = config:Get('navigatorMobileX'), config:Get('navigatorMobileY')
+    local saved = holdMove.move == nil and owner.dragging == false
+        and type(x) == 'number' and type(y) == 'number'
+    local placedX = holdMove:SavedPlace(frame, 0.5, 'navigatorMobileX', 'navigatorMobileY')
+
+    holdMove:ResetPositions()
+    local reset = config:Get('navigatorMobileX') == false
+
+    config:Set('trackerMobileHoldMove', priorOption)
+    holdMove.targets = targets
+    Client.IsWorldMapOpen, Client.GetCursorInObjectUnits = priorOpen, priorCursor
+    IsAndroidClient, UnrealUI = priorAndroid, priorUI
+    Client.ForgetSymbol('IsAndroidClient')
+    Client.ForgetSymbol('UnrealUI')
+    return off and on and tapped and held and saved and placedX ~= nil and reset
+end)()"""))
+
+# The mobile page's one-shot widget scaling runs over every search constant,
+# and its text factor reaches the EditBox, which the label sweep cannot.
+check("mobile scaling of the settings widgets runs and sizes the search text",
+      rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local scale = Client.SETTINGS_TEXT.scale
+    Client.SetSettingsTextScale(2)
+    local scaled = Client.ScaleSettingsWidgets(2.2)
+    local field = Client.CreateSettingsSearchField(UIParent,
+        'UnrealQuestScaledSearchTest', 0, 0, 300, 'x', nil, nil)
+    Client.SetSettingsTextScale(scale)
+    return scaled and field ~= nil and field.editBox ~= nil
+        and field.editBox:GetHeight() == math.floor(12 * 2.2 + 0.5)
+        and field.editBox.unrealQuestFaceHeight == 20
+end)()"""))
+
+# The creature arrow shows the quest arrow's arrival time, from its own sample.
+check("the creature arrow estimates its own arrival time", rt.eval("""(function()
+    local mob = UnrealQuest:GetModule('MobNavigator')
+    local Client = UnrealQuest.Client
+    local target = UnrealQuest:GetModule('QuestTarget')
+    local context, position = mob.context, UQ_TEST_PLAYER_POSITION
+    local read = Client.GetPlayerMapPosition
+    local areaId = UnrealQuest:GetModule('Navigator').context
+    areaId = areaId and areaId.areaId or 12
+    local u = 0.42
+    Client.GetPlayerMapPosition = function() return u, 0.65 end
+    mob.context = { areaId = areaId, targetX = 60, targetY = 65 }
+    mob:ResetEtaSample()
+    mob:SeedEtaSample(areaId, u, 0.65)
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 3
+    u = 0.43
+    mob:RefreshETA()
+    local perPercent = target:ToYards(areaId, 1, 0)
+    local ok = mob.lastEtaSeconds ~= nil
+        and math.abs(mob.lastSpeedYardsPerSecond - perPercent / 3) < 0.001
+        and math.abs(mob.lastEtaSeconds - 17 * perPercent / (perPercent / 3)) < 0.01
+        and mob:DistanceText(100)
+            == UnrealQuest.L('NAV_DISTANCE_ETA', 100, mob.lastEtaText)
+    mob:ResetEtaSample()
+    mob.context, UQ_TEST_PLAYER_POSITION = context, position
+    Client.GetPlayerMapPosition = read
+    return ok
+end)()"""))
+
+# Larger lettering grows the dial's frame, so nothing is clipped at an edge.
+check("larger arrow lettering grows the drawn extent", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local above, below = Client.NavigatorDrawnExtent(220, 130, true)
+    local bigAbove, bigBelow = Client.NavigatorDrawnExtent(220, 130, true,
+        { title = 30, readout = 30 })
+    return bigAbove - above == 12 and bigBelow - below == 8
+end)()"""))
+
+# With unrealUI the creature arrow is an edit-mode anchor, like the quest one.
+check("the creature arrow registers an unrealUI anchor once", rt.eval("""(function()
+    local mob = UnrealQuest:GetModule('MobNavigator')
+    local Client = UnrealQuest.Client
+    local has, register = Client.HasUnrealUIMovers, Client.RegisterUnrealUIMover
+    local hostMover, tried = mob.hostMover, mob.hostMoverTried
+    local calls, id, frame = 0, nil, nil
+    Client.HasUnrealUIMovers = function() return true end
+    Client.RegisterUnrealUIMover = function(moverId, target)
+        calls, id, frame = calls + 1, moverId, target
+        return true
+    end
+    mob.hostMover, mob.hostMoverTried = false, false
+    mob:RegisterHostMover()
+    mob:RegisterHostMover()
+    local ok = calls == 1 and id == 'unrealquest.mobnavigator' and frame == mob.frame
+    Client.HasUnrealUIMovers, Client.RegisterUnrealUIMover = has, register
+    mob.hostMover, mob.hostMoverTried = hostMover, tried
+    return ok
+end)()"""))
+
 print("interface language")
 # Every catalog is already loaded (the TOC lists them), so this exercises the
 # lookup rather than the files: each language is activated in turn and asked
@@ -27516,6 +27760,41 @@ check("hud blink test records and cleans up", rt.eval("""
         and not test.active and UnrealQuest.hudTestNote == nil
 end)()
 """))
+
+print("a faction pair sharing one title (the yeti hides, ruRU)")
+rt.execute("""
+    local db = UnrealQuest:GetModule('Database')
+    db.titleIndex['uqtestyetihide'] = { 7735, 7738 }
+    UQ_TEST_YETI = function(race, raceId)
+        UQ_TEST_RACE = { race, race, raceId }
+        UnrealQuest:GetModule('QuestEligibility'):RefreshPlayer()
+        local match = UnrealQuest:GetModule('QuestMatch')
+        match:ClearCache()
+        return match:Resolve('uqtestyetihide', 48)
+    end
+""")
+check("each faction resolves to its own quest, not to both",
+      rt.eval("UQ_TEST_YETI('Human', 1) == 7735 and UQ_TEST_YETI('Orc', 2) == 7738"))
+check("a turn-in shared by both factions keeps only the usable side",
+      rt.eval("""(function()
+    local eligibility = UnrealQuest:GetModule('QuestEligibility')
+    local relation = { U = { 7852, 7854 } }
+    UQ_TEST_YETI('Human', 1)
+    local a = eligibility:FilterFinishers(relation)
+    UQ_TEST_YETI('Orc', 2)
+    local h = eligibility:FilterFinishers(relation)
+    local only = { U = { 7854 } }
+    UQ_TEST_YETI('Human', 1)
+    return table.getn(a.U) == 1 and a.U[1] == 7852
+        and table.getn(h.U) == 1 and h.U[1] == 7854
+        and eligibility:FilterFinishers(only) == only
+end)()"""))
+rt.execute("""
+    UnrealQuest:GetModule('Database').titleIndex['uqtestyetihide'] = nil
+    UQ_TEST_RACE = { "Human", "Human", 1 }
+    UnrealQuest:GetModule('QuestEligibility'):RefreshPlayer()
+    UnrealQuest:GetModule('QuestMatch'):ClearCache()
+""")
 
 print()
 print("chat output sample:")

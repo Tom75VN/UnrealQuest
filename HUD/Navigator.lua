@@ -253,6 +253,11 @@ function Navigator:GetFrame()
         UQ:Debug("navigator could not be created")
     elseif self:IsPinned() then
         Client.RemoveNavigatorDrag(self.frame)
+        local holdMove = UQ:GetModule("HoldMove")
+        if holdMove then
+            holdMove:Register(self, "navigatorMobileX", "navigatorMobileY",
+                "UnrealQuestNavigatorMover")
+        end
     elseif not Client.SetNavigatorDrag(self.frame, function()
         Navigator:StartDrag()
     end, function()
@@ -682,7 +687,7 @@ function Navigator:ComputeQuestDistances()
     if not mapContext or not questTarget then
         return nil, "noMapContext"
     end
-    local areaId, _, why = mapContext:GetCurrentZoneView()
+    local areaId, _, why = mapContext:GetCurrentZoneView(true)
     if not areaId then
         return nil, why or "noZoneView"
     end
@@ -782,7 +787,7 @@ function Navigator:RefreshContext()
     -- resolved player area, and a view that can project the player. Sharing it
     -- is what keeps the arrow and the map's blue tiles agreeing about when a
     -- quest is locatable at all.
-    local areaId, _, why = mapContext:GetCurrentZoneView()
+    local areaId, _, why = mapContext:GetCurrentZoneView(true)
     if not areaId then
         self.contextReason = why or "noZoneView"
         return
@@ -1085,7 +1090,11 @@ function Navigator:RefreshArrow()
     if frame.unrealQuestArc then
         local showArc = not config or config:Get("navigatorShowArc") ~= false
         if showArc then
-            Client.ShowObject(frame.unrealQuestArc)
+            -- Shown once: a Show read on every refresh allocated
+            -- (Client.ReaderMethod), and the arc is this addon's own texture.
+            if not Client.IsObjectShown(frame.unrealQuestArc) then
+                Client.ShowObject(frame.unrealQuestArc)
+            end
             Client.SetNavigatorArcAlpha(frame,
                 bearing and ARC_ALPHA or ARC_ALPHA_AT_TARGET)
         else
@@ -1162,7 +1171,16 @@ function Navigator:Placement()
         scale = 1
     end
     if self:IsPinned() then
-        return 0, -PINNED_TOP_GAP, scale * BASE_RENDER_SCALE * PINNED_SCALE, "TOP", "TOP"
+        local pinned = scale * BASE_RENDER_SCALE * PINNED_SCALE
+        local holdMove = UQ:GetModule("HoldMove")
+        if holdMove then
+            local x, y = holdMove:SavedPlace(self.frame, pinned,
+                "navigatorMobileX", "navigatorMobileY")
+            if x then
+                return x, y, pinned, "TOPLEFT", "BOTTOMLEFT"
+            end
+        end
+        return 0, -PINNED_TOP_GAP, pinned, "TOP", "TOP"
     end
     -- Offsets are in the dial's own units, so the sanity bound scales with it.
     local limitX, limitY = Client.GetNavigatorOffsetLimits(scale * BASE_RENDER_SCALE)

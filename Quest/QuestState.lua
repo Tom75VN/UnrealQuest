@@ -112,11 +112,18 @@ local function ParseProgress(text)
     return nil, nil
 end
 
+-- One read of a quest's objective lines, held here until it is known to
+-- differ from what the quest already carries. Objectives are re-read about
+-- twice a second (the round-robin slice, and every scan for a completed
+-- quest) and almost never move, so an unchanged read keeps the quest's
+-- objective tables instead of rebuilding equal ones. Those tables are never
+-- written after they are built, so keeping them is the same as replacing them.
+local readText, readType, readFinished, readHave, readNeed = {}, {}, {}, {}, {}
+
 local function ReadObjectives(quest)
     local count = Client.GetObjectiveCount(quest.index)
-    local objectives = {}
-    local changed = false
-    local targetsChanged = false
+    local previousList = quest.objectives
+    local same = previousList ~= nil and table.getn(previousList) == count
 
     local index = 1
     while index <= count do
@@ -129,15 +136,43 @@ local function ReadObjectives(quest)
             have = need
             text = string.gsub(text, "%d+(%s*/%s*%d+)", tostring(need) .. "%1", 1)
         end
+        -- The client's own finished flag stays false for an ordinary
+        -- (non quest-flagged) item held at or above the requirement, so a
+        -- counter that reads need/need is finished regardless of it.
+        local finished = (isFinished or (have and need and have >= need)) and true or false
+        readText[index], readType[index], readFinished[index] = text, objectiveType, finished
+        readHave[index], readNeed[index] = have, need
+        if same then
+            local previous = previousList[index]
+            if not previous or previous.text ~= text
+                or previous.objectiveType ~= objectiveType
+                or previous.finished ~= finished
+                or previous.have ~= have or previous.need ~= need then
+                same = false
+            end
+        end
+        index = index + 1
+    end
+
+    -- Every field equal and the same count: nothing below could report a
+    -- change, and the tables it would build are equal to these.
+    if same then
+        quest.objectiveCount = count
+        return false, false
+    end
+
+    local objectives = {}
+    local changed = false
+    local targetsChanged = false
+
+    index = 1
+    while index <= count do
         local objective = {
-            text = text,
-            objectiveType = objectiveType,
-            -- The client's own finished flag stays false for an ordinary
-            -- (non quest-flagged) item held at or above the requirement, so a
-            -- counter that reads need/need is finished regardless of it.
-            finished = (isFinished or (have and need and have >= need)) and true or false,
-            have = have,
-            need = need,
+            text = readText[index],
+            objectiveType = readType[index],
+            finished = readFinished[index],
+            have = readHave[index],
+            need = readNeed[index],
         }
 
         local previous = quest.objectives and quest.objectives[index]
@@ -236,6 +271,10 @@ local function RecheckIdentity(quest)
     return true
 end
 
+-- Scan's per-title row tables, kept from one scan to the next (the log is
+-- polled twice a second); a title no longer in the log drops its row.
+local scanRows = {}
+
 function QuestState:Scan()
     local total = Client.GetQuestLogCount()
     local recheck = self.recheckAmbiguous
@@ -283,7 +322,15 @@ function QuestState:Scan()
                     -- transitions and rebuilding every target scene forever.
                     local row = seen[titleKey]
                     if not row then
-                        row = { count = 0 }
+                        -- Every field below is written whenever the row is
+                        -- seen, so a row kept from an earlier scan carries
+                        -- nothing over once its count is reset.
+                        row = scanRows[titleKey]
+                        if not row then
+                            row = {}
+                            scanRows[titleKey] = row
+                        end
+                        row.count = 0
                         seen[titleKey] = row
                         table.insert(order, titleKey)
                     end
@@ -409,6 +456,13 @@ function QuestState:Scan()
         end
 
         orderIndex = orderIndex + 1
+    end
+
+    local rowKey
+    for rowKey in pairs(scanRows) do
+        if not seen[rowKey] then
+            scanRows[rowKey] = nil
+        end
     end
 
     self.scanCount = self.scanCount + 1

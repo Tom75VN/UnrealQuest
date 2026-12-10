@@ -787,10 +787,10 @@ STRINGS = {
     "компактный мобильный трекер: %s",
     "紧凑移动端追踪器：%s"),
 "CMD_TRACKER_MOBILE_RESET": (
-    "mobile tracker back under the player portrait",
-    "suivi mobile replace sous le portrait du joueur",
-    "мобильный трекер возвращён под портрет игрока",
-    "移动端追踪器已放回玩家头像下方"),
+    "mobile tracker and arrows back in place",
+    "suivi mobile et fleches replaces",
+    "мобильный трекер и стрелки на месте",
+    "移动端追踪器和箭头已放回原位"),
 "CMD_TRACKER_MOBILE_DESKTOP_NOTE": (
     "it only appears on the mobile client",
     "il n'apparaît que sur le client mobile",

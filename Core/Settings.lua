@@ -253,8 +253,8 @@ local MOB_ZONE_FIELD_WIDTH = 160
 -- Completions shown under the zone field at most.
 local MOB_ZONE_SUGGESTIONS = 6
 -- The search field's caret blink, a driver job only while typing.
-local SEARCH_CARET_BLINK = 0.5
-local SEARCH_CARET_JOB = "settings.searchCaret"
+local SEARCH_POLL_INTERVAL = 0.2
+local SEARCH_POLL_JOB = "settings.searchPoll"
 local SEARCH_HELD_SECTION = "searchHeldKeys"
 -- The tracked-creature band between the search field and the results: one
 -- accent line naming the creature, and the square that stops tracking it, on
@@ -887,25 +887,19 @@ local function NewPage(parent)
         return control
     end
 
-    -- The settings header's search field (user request, 2026-11-27): unrealUI's
-    -- own U.CreateSearchBox when that addon hosts the page, so the window has
-    -- one typing mode; the compatibility layer's port of it otherwise.
-    -- onChange(text) runs on every typed or cleared change; onTyping(typing),
-    -- when given, as typing mode opens and closes (the port only).
+    -- The settings header's search field (user request, 2026-11-27): the
+    -- compatibility layer's own on both hosts, a real EditBox so that any
+    -- language can be typed. onChange(text) runs on every typed or cleared
+    -- change; onTyping(typing), when given, as the field gains and loses focus.
     page.Search = function(key, width, placeholder, onChange, advance, left, onTyping)
-        local host = UnrealUI()
-        local control = host and Client.CreateHostSearchField(host, page.parent,
-            WidgetName(key), left or 0, page.y, width, placeholder, onChange)
-        if not control then
-            control = Client.CreateSettingsSearchField(page.parent,
-                WidgetName(key), left or 0, page.y, width, placeholder, onChange,
-                function(typing)
-                    Settings:OnSearchTyping(typing)
-                    if type(onTyping) == "function" then
-                        onTyping(typing)
-                    end
-                end)
-        end
+        local control = Client.CreateSettingsSearchField(page.parent,
+            WidgetName(key), left or 0, page.y, width, placeholder, onChange,
+            function(typing)
+                Settings:OnSearchTyping(typing)
+                if type(onTyping) == "function" then
+                    onTyping(typing)
+                end
+            end)
         page.Add(control)
         page.y = page.y - (type(advance) == "number" and advance or MOB_SEARCH_ADVANCE)
         return control
@@ -1108,8 +1102,19 @@ local function BuildGeneralSection(page)
     -- The sound kit remains on "/uq rare" because it has to be AUDITIONED: an
     -- unknown SoundEntries kit name is silent rather than an error here.
     local rowTop = page.y
-    page.Slider("trackerBackgroundOpacity", UQ.L("SETTINGS_TRACKER_OPACITY"), 0, 100, 1,
+    -- On mobile the same slider drives the compact panel and the map drawer,
+    -- which stand in for the window.
+    local mobileTracker = Client.IsMobile() and Setting("trackerMobileCompact") ~= false
+    page.Slider(mobileTracker and "trackerMobileOpacity" or "trackerBackgroundOpacity",
+        UQ.L("SETTINGS_TRACKER_OPACITY"), 0, 100, 1,
         function(value)
+            if mobileTracker then
+                local mobile = UQ:GetModule("MobileTracker")
+                if mobile then
+                    mobile:ApplyBackgroundOpacity(value)
+                end
+                return
+            end
             local tracker = UQ:GetModule("TrackerFrame")
             if tracker then
                 tracker:ApplyBackgroundOpacity(value)
@@ -2237,6 +2242,9 @@ end
 local HEADER_CLOSE_SIZE = 0
 local HEADER_CLOSE_OVERHANG = 12
 local FULL_SCREEN_CLOSE_INSET = -2
+-- Extra gap on the right of the full-screen window only: a phone's rounded
+-- screen corners clip a button flush with the edge (user report, 2026-12-09).
+local FULL_SCREEN_CLOSE_SIDE_INSET = 48
 local MOBILE_CLOSE_SIZE = 44
 if Client.IsMobile() then
     HEADER_CLOSE_SIZE = MOBILE_CLOSE_SIZE
@@ -2422,7 +2430,8 @@ function Settings:BuildWindow()
             HEADER_CLOSE_SIZE, CloseWindow)
         if cross then
             Client.AnchorObject(cross, "TOPRIGHT", window, "TOPRIGHT",
-                HEADER_CLOSE_OVERHANG, HEADER_CLOSE_OVERHANG)
+                fullScreen and (HEADER_CLOSE_OVERHANG - FULL_SCREEN_CLOSE_SIDE_INSET)
+                or HEADER_CLOSE_OVERHANG, HEADER_CLOSE_OVERHANG)
             self.cornerClose = cross
         end
     end
@@ -2578,8 +2587,7 @@ end
 -- Search field typing --------------------------------------------------------
 --
 -- Only the compatibility layer's own search field calls this (unrealUI's field
--- runs its own typing mode). While a field is typed in: the caret blinks on the
--- shared driver, which also ends typing in combat, and the bindings taken off
+-- runs its own typing mode). While a field is typed in, the bindings taken off
 -- the client are persisted so a disconnect mid-typing is repaired at the next
 -- login (RestoreSearchKeys).
 function Settings:OnSearchTyping(typing)
@@ -2592,17 +2600,6 @@ function Settings:OnSearchTyping(typing)
                 config:SetSectionEntry(SEARCH_HELD_SECTION, key, command)
             end
         end
-    end
-    local driver = UQ:GetModule("Driver")
-    if not driver then
-        return
-    end
-    if typing then
-        driver:Schedule(SEARCH_CARET_JOB, SEARCH_CARET_BLINK, function()
-            Client.TickSearchFieldCaret()
-        end)
-    else
-        driver:Unschedule(SEARCH_CARET_JOB)
     end
 end
 
@@ -2627,16 +2624,19 @@ function Settings:OnInit()
         .. "player is in the world, by polling for the UnrealUI global and type-checking its "
         .. "RegisterSettingsTab; this line is what it says before that poll has answered")
     UQ:DeclareCapability("settingsSearchTyping", "documented",
-        "the mob search field is addon-drawn: a click shows a keyboard-enabled Frame that reads "
-        .. "key names from OnKeyDown's arg1 (scripts.keyboard_frame_only_keydown_arg1, "
-        .. "scripts.keyboard_frame_captures_all_input, both USER_CONFIRMED_INGAME through "
-        .. "unrealUI), and the keys that type are unbound with SetBinding while typing and "
-        .. "restored after (KeyBinding API, DOCUMENTED_NOT_RUNTIME_VERIFIED; no UnrealQuest probe). "
-        .. "With unrealUI hosting the page, unrealUI's own field is used instead")
+        "the mob search fields are native EditBoxes (scripting one no longer crashes, user report "
+        .. "2026-12-10), and the keys that type are unbound with SetBinding while one has focus and "
+        .. "restored after (KeyBinding API, DOCUMENTED_NOT_RUNTIME_VERIFIED; no UnrealQuest probe)")
 end
 
 function Settings:OnEnable()
     self:RestoreSearchKeys()
+    local poll = UQ:GetModule("Driver")
+    if poll then
+        poll:Schedule(SEARCH_POLL_JOB, SEARCH_POLL_INTERVAL, function()
+            Client.PollSearchFields()
+        end)
+    end
     -- Accelerators only: the caret job's poll also ends typing in combat, and
     -- keys left off by leaving the world are put back at the next login.
     local events = UQ:GetModule("Events")

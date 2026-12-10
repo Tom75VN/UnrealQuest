@@ -398,6 +398,14 @@ end
 -- exactly zero.
 local FLAG_SCROLL_TOLERANCE = 1
 
+local function OnFlagChanged()
+    QuestGiverTranslation:Refresh()
+    local rewards = UQ:GetModule("QuestLogRewards")
+    if rewards then
+        rewards:Refresh()
+    end
+end
+
 local function RefreshFlags(surface, quest)
     local flags = UQ:GetModule("QuestLanguageFlags")
     if not flags then
@@ -416,24 +424,24 @@ local function RefreshFlags(surface, quest)
     if quest and offset ~= nil and offset > FLAG_SCROLL_TOLERANCE then
         quest = nil
     end
-    flags:Refresh({
-        key = surface.key,
-        namePrefix = surface.namePrefix,
-        quest = quest,
-        anchor = anchor,
-        -- One placer for both, because both panels live inside the same
-        -- QuestFrame and that is the frame Client.PlaceQuestGiverFlag parents
-        -- to; only the anchor differs.
-        place = Client.PlaceQuestGiverFlag,
-        translation = Translation(),
-        onChanged = function()
-            QuestGiverTranslation:Refresh()
-            local rewards = UQ:GetModule("QuestLogRewards")
-            if rewards then
-                rewards:Refresh()
-            end
-        end,
-    })
+    -- One spec per surface, every field rewritten on each poll: the flag row
+    -- reads it and keeps none of it but the two values it copies.
+    local spec = surface.flagSpec
+    if not spec then
+        spec = {}
+        surface.flagSpec = spec
+    end
+    spec.key = surface.key
+    spec.namePrefix = surface.namePrefix
+    spec.quest = quest
+    spec.anchor = anchor
+    -- One placer for both, because both panels live inside the same
+    -- QuestFrame and that is the frame Client.PlaceQuestGiverFlag parents
+    -- to; only the anchor differs.
+    spec.place = Client.PlaceQuestGiverFlag
+    spec.translation = Translation()
+    spec.onChanged = OnFlagChanged
+    flags:Refresh(spec)
 end
 
 local function RefreshSurface(surface)

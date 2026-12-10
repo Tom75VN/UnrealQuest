@@ -965,6 +965,10 @@ function Database:GetQuestFinishers(questId)
     if not record then
         return nil
     end
+    local eligibility = UQ:GetModule("QuestEligibility")
+    if eligibility then
+        return eligibility:FilterFinishers(record["end"])
+    end
     return record["end"]
 end
 
@@ -2852,7 +2856,11 @@ function Database:GetQuestLocations(questId, isComplete, areaId, limit)
     end
     -- See questLocationCache above: every input to the walk below is in this
     -- key, and none of the tables it reads can change while the session runs.
-    local cacheKey = questId .. ":" .. (isComplete and "1" or "0")
+    -- Turn-ins also depend on the player's faction (see GetQuestFinishers),
+    -- which can be unknown on the very first call.
+    local eligibility = isComplete and UQ:GetModule("QuestEligibility")
+    local faction = eligibility and eligibility:PlayerFactionToken() or ""
+    local cacheKey = questId .. ":" .. (isComplete and "1" or "0") .. faction
         .. ":" .. areaId .. ":" .. (limit and tostring(limit) or "all")
     local cached = questLocationCache[cacheKey]
     if cached then
@@ -3130,6 +3138,29 @@ function Database:GetEntityLocations(sourceType, sourceId, areaId, limit)
     end
 
     return locations
+end
+
+-- Every recorded spawn of one creature, whatever the area.
+function Database:GetUnitSpawns(unitId)
+    local spawns = {}
+    local record = type(unitId) == "number" and self:GetUnit(unitId)
+    local coords = record and record.coords
+    if type(coords) ~= "table" then
+        return spawns
+    end
+    local index = 1
+    local total = table.getn(coords)
+    while index <= total do
+        local coordinate = coords[index]
+        if type(coordinate) == "table" and type(coordinate[1]) == "number"
+            and type(coordinate[2]) == "number"
+            and type(coordinate[3]) == "number" then
+            table.insert(spawns, { x = coordinate[1], y = coordinate[2],
+                areaId = coordinate[3] })
+        end
+        index = index + 1
+    end
+    return spawns
 end
 
 -- Expands selected unit IDs into direct coordinates for one map area. The

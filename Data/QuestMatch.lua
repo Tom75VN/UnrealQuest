@@ -132,14 +132,19 @@ function Match:Resolve(title, level, questIndex, rawTitle)
     elseif table.getn(candidates) == 1 then
         result = { questId = candidates[1], confidence = "unique" }
     else
-        local open = self:DropServerCompleted(candidates, level)
+        -- Before anything else: the other faction's quest can never be in this
+        -- log, so history or level must not be able to pick it.
+        local own = self:DropOtherFaction(candidates)
+        local open = self:DropServerCompleted(own, level)
         if open then
             historyNarrowed = true
         end
         if open and table.getn(open) == 1 then
             result = { questId = open[1], confidence = "historyDisambiguated", candidates = candidates }
+        elseif table.getn(own) == 1 and self:LevelAllows(own[1], level) then
+            result = { questId = own[1], confidence = "eligibilityDisambiguated", candidates = candidates }
         else
-            local pool = open or candidates
+            local pool = open or own
             local eligibility = UQ:GetModule("QuestEligibility")
 
             -- Same-level candidates first (unchanged from before), then within
@@ -261,6 +266,38 @@ function Match:Resolve(title, level, questIndex, rawTitle)
         self.cache[cacheKey] = result
     end
     return result.questId, result.confidence, result.candidates, result.mapCandidates
+end
+
+-- The candidates this character's faction can do, or the list unchanged when
+-- that would leave none.
+function Match:DropOtherFaction(candidates)
+    local eligibility = UQ:GetModule("QuestEligibility")
+    local database = Database()
+    if not eligibility or not database then
+        return candidates
+    end
+    local own = {}
+    local index = 1
+    local total = table.getn(candidates)
+    while index <= total do
+        local questId = candidates[index]
+        if eligibility:MatchesQuestFaction(database:GetQuest(questId)) then
+            table.insert(own, questId)
+        end
+        index = index + 1
+    end
+    if table.getn(own) == 0 then
+        return candidates
+    end
+    return own
+end
+
+-- False only when both levels are known and they differ.
+function Match:LevelAllows(questId, level)
+    local database = Database()
+    local record = database and database:GetQuest(questId)
+    return not (type(level) == "number" and record and type(record.lvl) == "number"
+        and record.lvl ~= level)
 end
 
 -- The candidates the server has NOT listed as completed, or nil when the list

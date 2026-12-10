@@ -458,6 +458,12 @@ STRINGS.update({
     "Стрелка навигации",
     "导航箭头",
 ),
+"MOVER_LABEL_MOB_NAVIGATOR": (
+    "Creature Arrow",
+    "Fleche de creature",
+    "Стрелка к существу",
+    "生物箭头",
+),
 "MOBNAV_WARN_DRAG_FAILED": (
     "the mob navigator refused to move (StartMoving failed)",
     "le navigateur de creature a refuse de bouger (echec de StartMoving)",
@@ -1151,10 +1157,16 @@ STRINGS.update({
     "仅显示当前区域的任务",
 ),
 "SETTINGS_TRACKER_HOLD_MOVE": (
-    "Hold tracker to move it",
-    "Maintenir le suivi pour le deplacer",
-    "Удержание для перемещения трекера",
-    "按住追踪器以移动",
+    "Hold to move tracker and arrows",
+    "Maintenir : deplacer suivi/fleches",
+    "Удержание: трекер и стрелки",
+    "按住移动追踪器和箭头",
+),
+"HOLD_MOVE_ARROW_HINT": (
+    "Drag to move the arrow, tap to finish",
+    "Glissez pour deplacer la fleche, touchez pour terminer",
+    "Перетащите стрелку, нажмите для завершения",
+    "拖动以移动箭头，点击完成",
 ),
 "SETTINGS_HEADING_WORLD_MAP": ("World map", "Carte du monde", "Карта мира", "世界地图"),
 "SETTINGS_MAP_OBJECTIVE_STYLE": (

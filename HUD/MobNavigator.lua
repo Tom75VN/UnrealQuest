@@ -62,6 +62,14 @@ Nothing here rejects that: the scene is built from the whole list, so the arrow
 keeps working until the player next taps a row, which collapses the list to
 one.
 
+## Another zone
+
+With no recorded spawn in the player's zone, the arrow aims at the nearest one
+elsewhere on the same continent, in a straight line (walls and mountains are not
+considered). Zone percentages are converted through the world rectangles in
+`Map/ContinentPins.lua`; the map ring stays on the spawn's own zone. Nothing
+points across continents.
+
 ## Two cadences
 
 Same split, and the same reason, as the quest navigator: `mobnav.context` at
@@ -88,6 +96,11 @@ local ARC_ALPHA_AT_TARGET = 0.35
 
 local DIAL_WIDTH = 220
 local ARROW_SIZE = 130
+
+-- On the mobile client the creature's name and the readout are drawn larger
+-- (user request, 2026-12-10), about the size of the quest arrow's pinned
+-- readout.
+local MOBILE_TEXT = { title = 30, readout = 30 }
 
 -- The same ceiling Map/NpcPins.lua puts on its whole pin budget. A tracked
 -- creature with hundreds of recorded spawns in one zone -- Kobold Vermin has
@@ -116,6 +129,13 @@ MobNavigator.lastTargetName = nil
 MobNavigator.dragging = false
 MobNavigator.drags = 0
 MobNavigator.dragFailures = 0
+-- unrealUI's Move UI owns the dial's position (see RegisterHostMover).
+MobNavigator.hostMover = false
+MobNavigator.hostMoverTried = false
+MobNavigator.hostBaseScale = nil
+
+-- unrealUI's SavedVariables key for the dial's anchor: never rename.
+local MOVER_ID = "unrealquest.mobnavigator"
 
 local function Config()
     return UQ:GetModule("Config")
@@ -146,11 +166,30 @@ function MobNavigator:Hide(reason)
     if reason then
         self.hiddenCounts[reason] = (self.hiddenCounts[reason] or 0) + 1
     end
+    -- While unrealUI's edit mode is open the dial stays up as a preview, as
+    -- the quest dial does.
+    if self.frame and self.hostMover and reason ~= "disabledBySetting"
+        and (Client.IsUnrealUIEditMode() or Client.IsUnrealUIMobileEditMode()) then
+        if not self.shown then
+            Client.ShowObject(self.frame)
+            self.shown = true
+        end
+        return
+    end
     if self.frame and self.shown then
         Client.HideObject(self.frame)
         self.shown = false
     end
 end
+
+-- Arrival time: the quest arrow's own estimate (HUD/Navigator.lua, loaded
+-- first), run on this module's sample and target.
+local QuestNavigator = UQ:GetModule("Navigator")
+MobNavigator.etaRefreshes = 0
+MobNavigator.ResetEtaSample = QuestNavigator.ResetEtaSample
+MobNavigator.SeedEtaSample = QuestNavigator.SeedEtaSample
+MobNavigator.RefreshETA = QuestNavigator.RefreshETA
+MobNavigator.DistanceText = QuestNavigator.DistanceText
 
 function MobNavigator:GetFrame()
     if self.frame or self.createFailed then
@@ -159,10 +198,19 @@ function MobNavigator:GetFrame()
     -- No hyphen in the widget name: this client rewrites "-" in widget names
     -- into a filler string.
     self.frame = Client.CreateNavigator("UnrealQuestMobNavigator", DIAL_WIDTH,
-        ARROW_SIZE, true)
+        ARROW_SIZE, true, Client.IsMobile() and MOBILE_TEXT or nil)
     if not self.frame then
         self.createFailed = true
         UQ:Debug("mob navigator could not be created")
+    elseif Client.IsMobile() then
+        -- A moving touch fires no drag script: the arrow is moved by a held
+        -- one (HUD/HoldMove.lua), and takes no touch otherwise.
+        Client.RemoveNavigatorDrag(self.frame)
+        local holdMove = UQ:GetModule("HoldMove")
+        if holdMove then
+            holdMove:Register(self, "mobNavigatorMobileX", "mobNavigatorMobileY",
+                "UnrealQuestMobNavigatorMover")
+        end
     elseif not Client.SetNavigatorDrag(self.frame, function()
         MobNavigator:StartDrag()
     end, function()
@@ -206,7 +254,47 @@ function MobNavigator:CapturePosition()
         type(relativePoint) == "string" and relativePoint or point)
     config:Set("mobNavigatorX", x)
     config:Set("mobNavigatorY", y)
+    -- Under unrealUI the drop is its anchor's new position too.
+    if self.hostMover then
+        Client.SaveUnrealUIMoverPosition(MOVER_ID, self.frame, point,
+            type(relativePoint) == "string" and relativePoint or point, x, y)
+    end
     return true
+end
+
+-- unrealUI's Move UI ----------------------------------------------------------
+--
+-- Navigator:RegisterHostMover's counterpart ("Tracked Creature Arrow"): with
+-- unrealUI loaded, desktop or mobile, its edit mode moves and scales the dial
+-- and keeps the position. Tried once, from the context job, because unrealUI
+-- loads after this addon; where the dial stands now is the anchor's default.
+function MobNavigator:RegisterHostMover()
+    local mobile = Client.IsMobile()
+    local available = mobile and Client.HasUnrealUIMobileMovers
+        or Client.HasUnrealUIMovers
+    if self.hostMoverTried or self.createFailed or not available() then
+        return self.hostMover
+    end
+    local frame = self:GetFrame()
+    if not frame then
+        return false
+    end
+    self.hostMoverTried = true
+    local offsetX, offsetY, scale, point, relativePoint = self:Placement()
+    -- Scale first, as the quest dial: the offsets are in scaled units, and it
+    -- is the base unrealUI's "Scale (%)" multiplies.
+    Client.SetNavigatorScale(frame, scale)
+    self.hostBaseScale = scale
+    local register = mobile and Client.RegisterUnrealUIMobileMover
+        or Client.RegisterUnrealUIMover
+    self.hostMover = register(MOVER_ID, frame,
+        UQ.L("MOVER_LABEL_MOB_NAVIGATOR"),
+        { point = point, relativePoint = relativePoint, x = offsetX, y = offsetY },
+        function()
+            local config = Config()
+            return not config or config:Get("mobNavigatorEnabled") ~= false
+        end, not mobile or nil)
+    return self.hostMover
 end
 
 function MobNavigator:StopDrag()
@@ -219,6 +307,39 @@ function MobNavigator:StopDrag()
 end
 
 -- The slow half ---------------------------------------------------------------
+
+-- The recorded spawns outside `areaId`, rewritten as percentages of it so the
+-- distance and bearing math need no second path. `markArea`/`markX`/`markY`
+-- keep the spawn's own zone for the map ring.
+local function SpawnsElsewhere(database, areaId, unitIds)
+    local spawns = {}
+    local continentPins = UQ:GetModule("ContinentPins")
+    if not continentPins then
+        return spawns
+    end
+    local index = 1
+    local total = table.getn(unitIds)
+    while index <= total and table.getn(spawns) < MAX_SPAWNS do
+        local unitId = unitIds[index]
+        local name = database:GetUnitName(unitId)
+        local found = database:GetUnitSpawns(unitId)
+        local foundIndex = 1
+        local foundTotal = table.getn(found)
+        while foundIndex <= foundTotal and table.getn(spawns) < MAX_SPAWNS do
+            local spawn = found[foundIndex]
+            local x, y = continentPins:ToZonePercent(spawn.areaId,
+                spawn.x, spawn.y, areaId)
+            if x then
+                table.insert(spawns, { x = x, y = y, sourceId = unitId,
+                    name = type(name) == "string" and name or tostring(unitId),
+                    markArea = spawn.areaId, markX = spawn.x, markY = spawn.y })
+            end
+            foundIndex = foundIndex + 1
+        end
+        index = index + 1
+    end
+    return spawns
+end
 
 -- One string that changes exactly when the cached spawn scene would. The
 -- tracked set is a handful of IDs, so comparing it costs far less than the
@@ -241,6 +362,9 @@ function MobNavigator:BuildScene(areaId, unitIds, signature)
         return false, "databaseUnavailable"
     end
     local spawns = database:GetTrackedMobLocations(areaId, unitIds, MAX_SPAWNS)
+    if table.getn(spawns) == 0 then
+        spawns = SpawnsElsewhere(database, areaId, unitIds)
+    end
     self.scene = {
         areaId = areaId,
         spawns = spawns,
@@ -294,6 +418,7 @@ end
 
 function MobNavigator:RefreshContext()
     self.context = nil
+    self:RegisterHostMover()
 
     local config = Config()
     if config and config:Get("mobNavigatorEnabled") == false then
@@ -327,7 +452,7 @@ function MobNavigator:RefreshContext()
     end
     -- The same gate the map pins and the quest navigator use: a uniquely
     -- resolved player area, and a view that can project the player.
-    local areaId, _, why = mapContext:GetCurrentZoneView()
+    local areaId, _, why = mapContext:GetCurrentZoneView(true)
     if not areaId then
         self.contextReason = why or "noZoneView"
         return
@@ -375,6 +500,9 @@ function MobNavigator:RefreshContext()
         areaId = areaId,
         targetX = target.x,
         targetY = target.y,
+        markArea = target.markArea or areaId,
+        markX = target.markX or target.x,
+        markY = target.markY or target.y,
         unitId = target.sourceId,
         name = target.name,
     }
@@ -396,7 +524,7 @@ function MobNavigator:GetTarget()
     if not context then
         return nil
     end
-    return context.areaId, context.targetX, context.targetY, context.unitId,
+    return context.markArea, context.markX, context.markY, context.unitId,
         context.name
 end
 
@@ -437,6 +565,7 @@ function MobNavigator:RefreshArrow()
     if not playerU then
         return self:Hide("playerNotOnView")
     end
+    self:SeedEtaSample(context.areaId, playerU, playerV)
 
     local questTarget = QuestTarget()
     if not questTarget then
@@ -491,15 +620,17 @@ function MobNavigator:RefreshArrow()
     -- two dials are told apart by colour before either number is read.
     local accent = UQ.colors.accent
     Client.SetNavigatorArrowTint(frame, accent[1], accent[2], accent[3], alpha)
-    Client.SetNavigatorDistanceText(frame, UQ.L("NAV_DISTANCE",
-        math.floor(distanceYards + 0.5)))
+    Client.SetNavigatorDistanceText(frame, self:DistanceText(distanceYards))
     Client.SetNavigatorTitleText(frame,
         type(context.name) == "string" and context.name or "")
 
     if frame.unrealQuestArc then
         local showArc = not config or config:Get("mobNavigatorShowArc") ~= false
         if showArc then
-            Client.ShowObject(frame.unrealQuestArc)
+            -- Shown once (see HUD/Navigator.lua's arc).
+            if not Client.IsObjectShown(frame.unrealQuestArc) then
+                Client.ShowObject(frame.unrealQuestArc)
+            end
             Client.SetNavigatorArcAlpha(frame,
                 bearing and ARC_ALPHA or ARC_ALPHA_AT_TARGET)
         else
@@ -510,7 +641,22 @@ function MobNavigator:RefreshArrow()
     -- StartMoving owns the anchor while the mouse is down. Reapplying the
     -- stored point at 20Hz would pin the frame under the cursor and make a
     -- correctly wired drag look broken.
-    if not self.dragging then
+    if not self.dragging and self.hostMover then
+        -- unrealUI owns the position and the edit-mode Scale (%); a new
+        -- mobNavigatorScale becomes the base that percentage multiplies.
+        local _, _, scale = self:Placement()
+        if self.hostBaseScale ~= scale then
+            self.hostBaseScale = scale
+            if not Client.SetUnrealUIMoverBaseScale(frame, scale) then
+                Client.SetNavigatorScale(frame, scale)
+            end
+            Client.ReapplyUnrealUIMover(frame)
+        end
+        Client.ShowObject(frame)
+        self.placements = self.placements + 1
+        self.shown = true
+        self.hiddenReason = nil
+    elseif not self.dragging then
         local offsetX, offsetY, scale, point, relativePoint = self:Placement()
         local placed, placedX, placedY, moved = Client.PositionNavigator(frame,
             offsetX, offsetY, scale, point, relativePoint)
@@ -518,7 +664,9 @@ function MobNavigator:RefreshArrow()
             -- The saved anchor left the dial off screen (a position stored
             -- mirrored by an earlier release, or a smaller screen); keep the
             -- on-screen one it was pulled back to.
-            local store = moved and Config()
+            -- Not on mobile: its place is mobNavigatorMobileX/Y, and these
+            -- keys are the desktop's.
+            local store = moved and not Client.IsMobile() and Config()
             if store then
                 store:Set("mobNavigatorX", placedX)
                 store:Set("mobNavigatorY", placedY)
@@ -570,6 +718,14 @@ function MobNavigator:Placement()
     end
     if type(relativePoint) ~= "string" then
         relativePoint = "CENTER"
+    end
+    local holdMove = UQ:GetModule("HoldMove")
+    if holdMove then
+        local x, y = holdMove:SavedPlace(self.frame, scale * BASE_RENDER_SCALE,
+            "mobNavigatorMobileX", "mobNavigatorMobileY")
+        if x then
+            return x, y, scale * BASE_RENDER_SCALE, "TOPLEFT", "BOTTOMLEFT"
+        end
     end
     return offsetX, offsetY, scale * BASE_RENDER_SCALE, point, relativePoint
 end
@@ -686,6 +842,11 @@ function MobNavigator:OnEnable()
 
     driver:Schedule("mobnav.arrow", interval, function()
         MobNavigator:RefreshArrow()
+    end)
+
+    -- The quest arrow's cadence: its estimate needs a three-second window.
+    driver:Schedule("mobnav.eta", 3, function()
+        MobNavigator:RefreshETA()
     end)
 
     driver:Schedule("mobnav.diagnostics", 5, function()

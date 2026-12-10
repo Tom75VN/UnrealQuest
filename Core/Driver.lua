@@ -338,7 +338,9 @@ local function RecordAttribution(delta, now)
             if slow then
                 job.slowRuns = (job.slowRuns or 0) + 1
             end
-            ChargeLabel(job, slow)
+            if job.label then
+                ChargeLabel(job, slow)
+            end
         end
         index = index + 1
     end
@@ -618,45 +620,58 @@ local function OnUpdate()
     local resumeAt = nil
     Driver.heavyThisTick = nil
 
-    local total = table.getn(Driver.jobs)
+    -- This loop visits every job on every frame, so it was measured as the
+    -- addon's largest single Lua cost at idle (MuMu, /uq perf arm, 2026-12-10:
+    -- a quarter of UnrealQuest's instructions). A job that is not due yet --
+    -- nearly every job on nearly every frame -- now stops right after its
+    -- accumulator; the hold and budget tests below only ever applied to a due
+    -- job, so skipping them for one that is not changes nothing. Fields a job
+    -- can change while the loop runs (heavyThisTick, moveHold) are still read
+    -- per job, as before.
+    local jobs = Driver.jobs
+    local total = table.getn(jobs)
     if start > total then start = 1 end
+    local index = start - 1
     local step = 0
     while step < total do
-        local index = start + step
-        if index > total then index = index - total end
+        index = index + 1
+        if index > total then index = 1 end
         step = step + 1
-        local job = Driver.jobs[index]
+        local job = jobs[index]
         if job.active and not job.paused
             and not (job.moveHeld and Driver.moveHold) then
-            job.accumulated = job.accumulated + delta
-            local held = (job.readyTick and Driver.tickCount < job.readyTick)
-                or (job.wakeTick and Driver.tickCount < job.wakeTick)
-            if not held and job.accumulated >= job.interval and job.interval > 0
-                and not job.urgent and Driver.spreadEnabled
-                and (Driver.heavyThisTick or (budget and budget <= 0)) then
-                -- Due, but this tick's share is spent: first in line next tick.
-                held = true
-                if not resumeAt then resumeAt = index end
-            end
-            if not held and job.accumulated >= job.interval then
-                if budget and job.interval > 0 and not job.urgent then
-                    budget = budget - 1
+            local accumulated = job.accumulated + delta
+            job.accumulated = accumulated
+            local interval = job.interval
+            if accumulated >= interval then
+                local held = (job.readyTick and tick < job.readyTick)
+                    or (job.wakeTick and tick < job.wakeTick)
+                if not held and interval > 0
+                    and not job.urgent and Driver.spreadEnabled
+                    and (Driver.heavyThisTick or (budget and budget <= 0)) then
+                    -- Due, but this tick's share is spent: first in line next tick.
+                    held = true
+                    if not resumeAt then resumeAt = index end
                 end
-                job.readyTick = nil
-                job.wakeTick = nil
-                job.urgent = nil
-                local elapsed = job.accumulated
-                job.accumulated = 0
-                ranLastTickCount = ranLastTickCount + 1
-                ranLastTick[ranLastTickCount] = job.name
-                ranLastTickJobs[ranLastTickCount] = job
-                local ok, err = pcall(RunJob, job, elapsed)
-                if not ok then
-                    job.failures = job.failures + 1
-                    UQ:Debug("job " .. job.name .. " failed: " .. tostring(err))
-                    if job.failures >= 5 then
-                        job.active = false
-                        UQ:Warn(UQ.L("DRIVER_JOB_DISABLED", job.name))
+                if not held then
+                    if budget and interval > 0 and not job.urgent then
+                        budget = budget - 1
+                    end
+                    job.readyTick = nil
+                    job.wakeTick = nil
+                    job.urgent = nil
+                    job.accumulated = 0
+                    ranLastTickCount = ranLastTickCount + 1
+                    ranLastTick[ranLastTickCount] = job.name
+                    ranLastTickJobs[ranLastTickCount] = job
+                    local ok, err = pcall(RunJob, job, accumulated)
+                    if not ok then
+                        job.failures = job.failures + 1
+                        UQ:Debug("job " .. job.name .. " failed: " .. tostring(err))
+                        if job.failures >= 5 then
+                            job.active = false
+                            UQ:Warn(UQ.L("DRIVER_JOB_DISABLED", job.name))
+                        end
                     end
                 end
             end

@@ -196,7 +196,11 @@ local function HideRow(row)
             -- gets no OnLeave. Owner-guarded, so it only ever closes its own.
             button.unrealQuestHovered = nil
             Client.HideGameTooltip(button)
-            Client.HideObject(button)
+            -- Polled while the panel is closed: a flag already hidden is not
+            -- hidden again (reading Hide allocates, Client.ReaderMethod).
+            if Client.IsObjectShown(button) then
+                Client.HideObject(button)
+            end
         end
         index = index + 1
     end

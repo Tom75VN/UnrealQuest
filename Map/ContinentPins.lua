@@ -130,10 +130,36 @@ local function QuestTarget()
     return UQ:GetModule("QuestTarget")
 end
 
+-- The capitals' own 1.12 WorldMapArea rows, same layout as ZONES. Kept apart
+-- so continent views still use their landmarks; only ToZonePercent reads these.
+-- Each width and height matches Database/minimap.lua.
+local CITIES = {
+    [1497] = { 2, 873.19, 1877.95, 959.38, 640.11 },    -- Undercity
+    [1519] = { 2, 1380.97, -8278.85, 1344.27, 896.36 }, -- Stormwind City
+    [1537] = { 2, -713.59, -4569.24, 790.63, 527.61 },  -- Ironforge
+    [1637] = { 1, -3680.60, 2273.88, 1402.61, 935.42 }, -- Orgrimmar
+    [1638] = { 1, 516.67, -850, 1043.75, 695.83 },      -- Thunder Bluff
+    [1657] = { 1, 2938.36, 10238.32, 1058.33, 705.71 }, -- Darnassus
+}
+
 -- Zone percentage to world yards: world X runs north (+) to south (-), world
 -- Y west (+) to east (-).
 local function ToWorld(zone, x, y)
     return zone[3] - y / 100 * zone[5], zone[2] - x / 100 * zone[4]
+end
+
+-- A point of one zone map, written as percentages of another's (outside 0..100
+-- when it lies beyond that map), for measuring across a zone border. nil
+-- between continents or without a rectangle for either area.
+function ContinentPins:ToZonePercent(fromArea, x, y, toArea)
+    local from = ZONES[fromArea] or CITIES[fromArea]
+    local to = ZONES[toArea] or CITIES[toArea]
+    if not from or not to or from[1] ~= to[1]
+        or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    local worldX, worldY = ToWorld(from, x, y)
+    return (to[2] - worldY) / to[4] * 100, (to[3] - worldX) / to[5] * 100
 end
 
 -- Zone percentage (0..100) to map UV (0..1) on `continent` (1 or 2, or 0 for

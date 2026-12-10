@@ -1620,7 +1620,8 @@ function MinimapPins:Refresh()
     -- own zone, and every offset computed from it would be measured from the
     -- wrong origin. Hiding is the honest answer -- a frozen pin cloud would
     -- keep looking authoritative while the player walks away from it.
-    local areaId, report, viewReason = mapContext:GetCurrentZoneView()
+    -- The frame's shared snapshot (MapContext:Inspect): only read below.
+    local areaId, report, viewReason = mapContext:GetCurrentZoneView(true)
     if not areaId then
         self:HideAll()
         self:Record("viewUnavailable:" .. tostring(viewReason))

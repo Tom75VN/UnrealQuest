@@ -709,8 +709,9 @@ function QuestVendorPins:Refresh()
     -- Two zones, the same split Map/NpcPins.lua makes: the world map draws
     -- whichever zone is open, the minimap can only ever draw the one the
     -- player is standing in, and they are the same zone in the common case.
-    local viewedAreaId = mapContext:GetViewedZone()
-    local playerAreaId, report = mapContext:GetCurrentZoneView()
+    -- Shared snapshots (MapContext:Inspect): the report is only read below.
+    local viewedAreaId = mapContext:GetViewedZone(true)
+    local playerAreaId, report = mapContext:GetCurrentZoneView(true)
     if not viewedAreaId and not playerAreaId then
         self:HideAll()
         return

@@ -49,7 +49,8 @@ setting: unrealUI keeps the position and the scale, and a hold-move or
 The stored point is kept TOPLEFT so the panel grows downward.
 The hold-move exists only WITHOUT unrealUI (user request 2026-12-09: its edit
 mode has the anchor), and is OFF unless the player ticks "Hold tracker to move
-it" (trackerMobileHoldMove; it moved by accident). Its edit mode
+it" (trackerMobileHoldMove; it moved by accident; since 2026-12-10 "Hold to
+move tracker and arrows", HUD/HoldMove.lua doing the arrows). Its edit mode
 still moves the panel.
 ]]
 
@@ -583,6 +584,19 @@ function MobileTracker:Redraw(lines, width)
     Client.SetObjectSize(frame, width, top - spec.GAP + spec.PADDING)
 end
 
+-- The background opacity of the panel and of the map drawer, from the settings
+-- page or unrealUI's anchor panel.
+function MobileTracker:ApplyBackgroundOpacity(percent)
+    percent = percent or Setting("trackerMobileOpacity") or 100
+    if self.frame then
+        Client.SetMobileTrackerSlicesOpacity(self.frame.unrealQuestSlices, percent)
+    end
+    local drawer = UQ:GetModule("MapDrawer")
+    if drawer then
+        drawer:ApplyBackgroundOpacity(percent)
+    end
+end
+
 -- unrealUI's edit mode ----------------------------------------------------------
 
 -- Tried once the panel is placed, from Refresh: unrealUI loads after this
@@ -609,6 +623,18 @@ function MobileTracker:RegisterHostMover()
         function()
             MobileTracker.signature = nil
         end)
+    if self.hostMover then
+        Client.RegisterUnrealUIMobileSliderPanel(MOVER_ID, {
+            name = "UnrealQuestMobileTrackerOpacity",
+            title = function() return UQ.L("MOVER_LABEL_MOBILE_TRACKER") end,
+            label = function() return UQ.L("SETTINGS_TRACKER_OPACITY") end,
+            get = function() return Setting("trackerMobileOpacity") or 100 end,
+            set = function(value)
+                SetSetting("trackerMobileOpacity", value)
+                MobileTracker:ApplyBackgroundOpacity(value)
+            end,
+        })
+    end
     self.anchorTarget = nil
     self.anchorKey = self.hostMover and "unrealUI" or self.anchorKey
     return self.hostMover
@@ -890,13 +916,16 @@ function MobileTracker:Refresh()
         self.signature = signature
         local heavyDriver = UQ:GetModule("Driver")
         if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
-        -- The panel is always opaque: the desktop opacity option left it
-        -- see-through over the world (user report 2026-11-29).
         self:Redraw(lines, width)
         if type(frame.SetAlpha) == "function" then
             local dimmed = self.inCombat and (mode == "combat" or mode == "icon")
             pcall(frame.SetAlpha, frame, dimmed and spec.COMBAT_ALPHA or 1)
         end
+        -- After SetAlpha, which this client copies to child regions. Its own
+        -- setting, opaque by default: the desktop value left the panel
+        -- see-through over the world (user report 2026-11-29).
+        Client.SetMobileTrackerSlicesOpacity(frame.unrealQuestSlices,
+            Setting("trackerMobileOpacity") or 100)
     end
     self.mode = mode
     Client.ShowObject(frame)

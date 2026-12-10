@@ -652,7 +652,7 @@ local function ResolveZone()
     -- continent/world view there is no current zone, so fall through to the
     -- standing-zone answer instead of filtering on a guess.
     if Client.IsGameUIHidden() == true then
-        local viewedAreaId, report = mapContext:GetViewedZone()
+        local viewedAreaId, report = mapContext:GetViewedZone(true)
         local viewedName = report and report.mapZoneName
         if type(viewedAreaId) == "number" and type(viewedName) == "string"
             and viewedName ~= "" then
@@ -804,7 +804,7 @@ function TrackerFrame:GetZoneQuestTest()
     local mapContext = MapContext()
     local zoneKey, areaId, how, instanceMap, name = nil, nil, nil, nil, nil
     if mapContext then
-        local viewedAreaId, report = mapContext:GetViewedZone()
+        local viewedAreaId, report = mapContext:GetViewedZone(true)
         local viewedName = report and report.mapZoneName
         if type(viewedAreaId) == "number" and type(viewedName) == "string"
             and viewedName ~= "" then
@@ -2542,6 +2542,22 @@ function TrackerFrame:Refresh()
         Client.HideObject(self.mapWindow)
         self.mapDirty = true
         self.mapInitialized = false
+        return
+    end
+    -- On the mobile client both copies are stood in for -- the HUD window by
+    -- the compact panel (Quest/MobileTracker.lua), the map copy by the map
+    -- drawer (Quest/MapDrawer.lua) -- so a pass here only rebuilt two hidden
+    -- windows, one of the addon's larger sources of garbage there (MuMu,
+    -- 2026-12-10). Both stay hidden and dirty: once either stand-in goes away,
+    -- the next tick redraws in full.
+    local mobile = UQ:GetModule("MobileTracker")
+    local drawer = UQ:GetModule("MapDrawer")
+    if mobile and mobile:IsActive() and drawer and drawer.IsActive
+        and drawer:IsActive() then
+        Client.HideObject(window)
+        Client.HideObject(self.mapWindow)
+        self.dirty = true
+        self.mapDirty = true
         return
     end
 

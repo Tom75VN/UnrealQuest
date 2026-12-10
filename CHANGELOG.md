@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.8.2
+
+### Added
+
+- Tracked creature arrow: it now points to another zone of the same continent when the creature is not in yours.
+
+#### Mobile
+
+- With unrealUI, the tracked creature arrow can be moved and resized in its edit mode.
+- Tracked creature arrow: it shows the time to reach the creature while you move.
+- Without unrealUI, "Hold to move tracker and arrows" also moves the quest and tracked creature arrows.
+- Quest tracker and world map quest list: "Background opacity" setting, also in unrealUI's edit mode for the tracker.
+
+### Changed
+
+- Performance: steadier frame rate while you play; quests, maps and arrows do far less background work.
+
+#### Mobile
+
+- Tracked creature arrow: the creature's name and distance are larger.
+
+### Fixed
+
+- The creature finder's search boxes now accept Chinese and other non-Latin text.
+- Arrows could disappear after walking from a city into the next zone until a reload.
+- World map: some quests also showed the other faction's turn-in location.
+
+#### Mobile
+
+- World map and minimap: tapping a dot, area or quest marker no longer changes the followed quest; follow from the map's quest list or the quest log.
+- World map: on the continent and world views, tapping a quest number opens the zone under it instead of a quest card.
+- Settings: the close button moves left, clear of rounded phone corners.
+
 ## 0.8.1
 
 ### Added

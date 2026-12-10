@@ -464,7 +464,68 @@ function NpcPins:GetMapLayerSpecs()
     return specs
 end
 
+-- The last Selection result and the inputs it was built from. Refresh asks on
+-- every 10 Hz pass and the answer almost never changes, yet each build was a
+-- table, a sorted list and a string grown one character at a time (~1.4 KB a
+-- pass, MuMu 2026-12-10). The inputs are now compared in place and the same
+-- tables handed back while they match; nothing downstream writes to them
+-- (BuildTargets and the database only read), and a change builds new ones, so
+-- a table a caller kept is never altered.
+local selectionBits = {}
+local selectionLast = nil
+
+local function SelectionUnchanged(last)
+    if not last then
+        return false
+    end
+    local same = true
+    local index = 1
+    local total = table.getn(CATEGORIES)
+    while index <= total do
+        local enabled = Setting(CATEGORIES[index].setting) and true or false
+        if selectionBits[index] ~= enabled then
+            selectionBits[index] = enabled
+            same = false
+        end
+        index = index + 1
+    end
+    if not same then
+        return false
+    end
+    -- The tracked set: the same members as the list built last time.
+    local tracked = last.tracked
+    local trackedTotal = table.getn(tracked)
+    local found = 0
+    local config = Config()
+    local section = config and config:GetSection("trackedMobs")
+    if type(section) == "table" then
+        local unitId, enabled
+        for unitId, enabled in pairs(section) do
+            if type(unitId) == "number" and enabled then
+                found = found + 1
+                local member = false
+                local at = 1
+                while at <= trackedTotal do
+                    if tracked[at] == unitId then
+                        member = true
+                        break
+                    end
+                    at = at + 1
+                end
+                if not member then
+                    return false
+                end
+            end
+        end
+    end
+    return found == trackedTotal
+end
+
 function NpcPins:Selection()
+    local last = selectionLast
+    if SelectionUnchanged(last) then
+        return last.selected, last.count, last.signature, last.tracked
+    end
     local selected = {}
     local count = 0
     local signature = ""
@@ -474,6 +535,7 @@ function NpcPins:Selection()
         local category = CATEGORIES[index]
         local enabled = Setting(category.setting) and true or false
         selected[category.key] = enabled
+        selectionBits[index] = enabled
         signature = signature .. (enabled and "1" or "0")
         if enabled then count = count + 1 end
         index = index + 1
@@ -489,6 +551,10 @@ function NpcPins:Selection()
         selected.tracked = true
         count = count + 1
     end
+    -- What this was built from, for SelectionUnchanged (the category bits
+    -- were recorded above).
+    selectionLast = { selected = selected, count = count, signature = signature,
+        tracked = tracked }
     return selected, count, signature, tracked
 end
 
@@ -1677,8 +1743,9 @@ function NpcPins:Refresh()
     -- minimap places every pin by subtracting the player's own position, so it
     -- can only ever draw the zone the player is standing in. They are the same
     -- zone in the common case, and one target set then serves both.
-    local viewedAreaId = mapContext:GetViewedZone()
-    local playerAreaId, report = mapContext:GetCurrentZoneView()
+    -- Shared snapshots (MapContext:Inspect): the report is only read below.
+    local viewedAreaId = mapContext:GetViewedZone(true)
+    local playerAreaId, report = mapContext:GetCurrentZoneView(true)
     if not viewedAreaId and not playerAreaId then
         self:HideAll()
         return
