@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3
+
+### Added
+
+- Navigation arrow: it now points to another zone of the same continent when your quest is there.
+
 ## 0.8.2
 
 ### Added

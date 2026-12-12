@@ -162,6 +162,28 @@ function ContinentPins:ToZonePercent(fromArea, x, y, toArea)
     return (to[2] - worldY) / to[4] * 100, (to[3] - worldX) / to[5] * 100
 end
 
+-- The other areas with a rectangle on `areaId`'s continent, in a stable order;
+-- nil when `areaId` has none.
+function ContinentPins:GetSameContinentAreas(areaId)
+    local own = ZONES[areaId] or CITIES[areaId]
+    if not own then
+        return nil
+    end
+    local areaIds = {}
+    local function Add(rows)
+        local other, row
+        for other, row in pairs(rows) do
+            if other ~= areaId and row[1] == own[1] then
+                table.insert(areaIds, other)
+            end
+        end
+    end
+    Add(ZONES)
+    Add(CITIES)
+    table.sort(areaIds)
+    return areaIds
+end
+
 -- Zone percentage (0..100) to map UV (0..1) on `continent` (1 or 2, or 0 for
 -- the cosmic map), or nil when the area has no rectangle there or the point
 -- falls off the canvas.

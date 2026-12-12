@@ -41,6 +41,14 @@ this draws -- the same reason pfQuest's TomTom-derived arrow works well here
 while a world marker does not. Its arrow consumes exactly one number too:
 `atan2` of the x/y delta, minus the facing.
 
+## Another zone
+
+A node in the player's zone always wins. With none for the followed quest (or,
+while following automatically, for any quest), the arrow aims at the nearest one
+elsewhere on the same continent, in a straight line: walls and mountains are not
+considered. Zone percentages are converted through the world rectangles in
+`Map/ContinentPins.lua`. Nothing points across continents.
+
 ## The rotation
 
 There is no `Texture:SetRotation` here; the documented Texture surface is
@@ -114,6 +122,9 @@ local ARC_ALPHA_AT_TARGET = 0.35
 -- sub-half-yard-per-second result is indistinguishable from the map's measured
 -- one-yard position quantization, so it means "no trustworthy ETA".
 local ETA_INTERVAL = 3
+-- Other zones collected per context pass while looking outside the player's
+-- zone. Each is a database walk per quest, so a continent is spread over passes.
+local REMOTE_AREAS_PER_PASS = 4
 local ETA_MIN_SPEED = 0.5
 
 -- The dial pinned on the mobile client draws 35% larger (user request,
@@ -396,6 +407,10 @@ local function ConsiderTarget(best, point, quest, kind, complete,
         complete = complete and true or false,
         kind = kind,
         quest = quest,
+        -- A node outside the player's zone keeps its own zone's point.
+        markArea = point.markArea,
+        markX = point.markX,
+        markY = point.markY,
     }
 end
 
@@ -630,6 +645,183 @@ function Navigator:ScanNearestTarget(scene, playerU, playerV,
     return best
 end
 
+-- Other zones ------------------------------------------------------------------
+
+-- A node of `fromArea` rewritten as percentages of `areaId`, so the distance
+-- and bearing math need no second path.
+local function Rebase(continentPins, point, fromArea, areaId)
+    local x, y = continentPins:ToZonePercent(fromArea, point.x, point.y, areaId)
+    if not x then
+        return nil
+    end
+    return { x = x, y = y, quests = point.quests,
+        markArea = fromArea, markX = point.x, markY = point.y }
+end
+
+local function RebaseAll(continentPins, points, fromArea, areaId)
+    local rebased = {}
+    local index = 1
+    local total = table.getn(points)
+    while index <= total do
+        local point = Rebase(continentPins, points[index], fromArea, areaId)
+        if point then
+            table.insert(rebased, point)
+        end
+        index = index + 1
+    end
+    return rebased
+end
+
+-- The search state for one (scene build, zone, followed quest): the zones still
+-- to read, each with its rectangle in the player's zone percentages, and the
+-- nodes of those already read.
+function Navigator:RemoteSearch(continentPins, areaId, followingKey)
+    local search = self.remote
+    if search and search.builds == self.sceneBuilds and search.areaId == areaId
+        and search.followingKey == followingKey then
+        return search
+    end
+    local areaIds = continentPins:GetSameContinentAreas(areaId)
+    if not areaIds then
+        return nil
+    end
+    local quests = {}
+    local ordered = QuestState():GetOrderedQuests()
+    local index = 1
+    local total = table.getn(ordered)
+    while index <= total do
+        local quest = ordered[index]
+        if quest and (not followingKey or quest.titleKey == followingKey) then
+            table.insert(quests, quest)
+        end
+        index = index + 1
+    end
+    local pending = {}
+    index = 1
+    total = table.getn(areaIds)
+    while index <= total do
+        local other = areaIds[index]
+        local west, north = continentPins:ToZonePercent(other, 0, 0, areaId)
+        local east, south = continentPins:ToZonePercent(other, 100, 100, areaId)
+        if west and east then
+            table.insert(pending, { areaId = other, west = west, north = north,
+                east = east, south = south })
+        end
+        index = index + 1
+    end
+    search = {
+        builds = self.sceneBuilds,
+        areaId = areaId,
+        followingKey = followingKey,
+        quests = quests,
+        pending = pending,
+        scenes = {},
+    }
+    self.remote = search
+    return search
+end
+
+function Navigator:CollectRemoteScene(continentPins, search, otherAreaId)
+    local worldMap = WorldMapPins()
+    local config = Config()
+    local groups = {}
+    local index = 1
+    local total = table.getn(search.quests)
+    while index <= total do
+        local quest = search.quests[index]
+        local complete = quest.isComplete == 1
+        local locations = worldMap:CollectQuestLocations(
+            quest, otherAreaId, complete, config)
+        if table.getn(locations) > 0 then
+            table.insert(groups, { quest = quest, complete = complete,
+                locations = RebaseAll(continentPins, locations,
+                    otherAreaId, search.areaId) })
+        end
+        index = index + 1
+    end
+    local turnIns = worldMap:CollectReadyTurnIns(Database(), search.quests,
+        otherAreaId, config)
+    return {
+        groups = groups,
+        turnIns = RebaseAll(continentPins, turnIns, otherAreaId, search.areaId),
+        questCount = total,
+    }
+end
+
+-- The nearest node outside the player's zone. Zones are read closest rectangle
+-- first and only while one could still beat the best node found, so most
+-- searches stop at the neighbours. nil with "searchingOtherZones" while unread
+-- zones remain for a later pass; nil alone when there is nothing to point at.
+function Navigator:FindTargetElsewhere(areaId, playerU, playerV,
+    eastPerPercent, southPerPercent, followingKey)
+    local continentPins = UQ:GetModule("ContinentPins")
+    if not continentPins then
+        return nil
+    end
+    local search = self:RemoteSearch(continentPins, areaId, followingKey)
+    if not search then
+        return nil
+    end
+    -- A player standing still asks the same question four times a second.
+    if search.done and search.playerU == playerU and search.playerV == playerV then
+        return search.best
+    end
+
+    local best = nil
+    local function Scan(scene)
+        local found = self:ScanNearestTarget(scene, playerU, playerV,
+            eastPerPercent, southPerPercent, followingKey)
+        if found and (not best or found.distanceSquared < best.distanceSquared) then
+            best = found
+        end
+    end
+    local index = 1
+    local total = table.getn(search.scenes)
+    while index <= total do
+        Scan(search.scenes[index])
+        index = index + 1
+    end
+
+    local playerX = playerU * 100
+    local playerY = playerV * 100
+    local budget = REMOTE_AREAS_PER_PASS
+    while true do
+        local nextIndex, nextBound = nil, nil
+        index = 1
+        total = table.getn(search.pending)
+        while index <= total do
+            local zone = search.pending[index]
+            local east = (math.max(zone.west, math.min(playerX, zone.east))
+                - playerX) * eastPerPercent
+            local south = (math.max(zone.north, math.min(playerY, zone.south))
+                - playerY) * southPerPercent
+            local bound = east * east + south * south
+            if not nextBound or bound < nextBound then
+                nextIndex, nextBound = index, bound
+            end
+            index = index + 1
+        end
+        if not nextIndex or (best and nextBound >= best.distanceSquared) then
+            break
+        end
+        if budget == 0 then
+            return nil, "searchingOtherZones"
+        end
+        budget = budget - 1
+        local driver = UQ:GetModule("Driver")
+        if driver and driver.MarkHeavy then driver:MarkHeavy() end
+        local zone = table.remove(search.pending, nextIndex)
+        local scene = self:CollectRemoteScene(continentPins, search, zone.areaId)
+        table.insert(search.scenes, scene)
+        Scan(scene)
+    end
+
+    search.done = true
+    search.playerU, search.playerV = playerU, playerV
+    search.best = best
+    return best
+end
+
 -- Candidate collection is the expensive half. Rebuild only when one of its
 -- exact inputs changes; choosing the nearest cached coordinate still runs at
 -- the full 0.25s context cadence. Shared by the arrow and by the tracker's
@@ -828,6 +1020,13 @@ function Navigator:RefreshContext()
     end
     local target, targetWhy = self:FindNearestTarget(areaId, playerU, playerV,
         eastPerPercent, southPerPercent, targetFollowingKey)
+    if not target and (targetWhy == "noQuestNodesInArea"
+        or targetWhy == "noFollowingQuestNodesInArea") then
+        local elsewhere, searchWhy = self:FindTargetElsewhere(areaId, playerU,
+            playerV, eastPerPercent, southPerPercent, targetFollowingKey)
+        target = elsewhere
+        targetWhy = searchWhy or targetWhy
+    end
     if not target then
         self.contextReason = targetWhy or "noTarget"
         return
@@ -856,6 +1055,9 @@ function Navigator:RefreshContext()
         areaId = areaId,
         targetX = target.x,
         targetY = target.y,
+        markArea = target.markArea or areaId,
+        markX = target.markX or target.x,
+        markY = target.markY or target.y,
         complete = target.complete,
         targetKind = target.kind,
         targetTitle = target.quest and target.quest.title,
@@ -1222,8 +1424,8 @@ function Navigator:ShowDebugMapTarget()
         worldMap:SetNavigatorDebugTarget(nil)
         return false
     end
-    return worldMap:SetNavigatorDebugTarget(context.areaId,
-        context.targetX, context.targetY, context.targetKind,
+    return worldMap:SetNavigatorDebugTarget(context.markArea,
+        context.markX, context.markY, context.targetKind,
         context.targetTitle)
 end
 

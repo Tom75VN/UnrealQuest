@@ -2384,7 +2384,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.2'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.3'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -18582,6 +18582,49 @@ check("the navigator rebuilds for a relevant bag item but ignores ordinary loot"
     return ignored and rebuilt
 end)()"""),
 "the command-1 residual came from the navigator's independent scene collector")
+
+rt.execute("""
+-- Records `area` as the only one holding a quest node, then runs the context
+-- job until the spread search ends.
+function UQ_TEST_ELSEWHERE(area)
+    local nav = UnrealQuest:GetModule('Navigator')
+    local worldMap = UnrealQuest:GetModule('WorldMapPins')
+    local saved = { worldMap.CollectQuestLocations, worldMap.CollectTurnIns,
+        worldMap.CollectReadyTurnIns }
+    worldMap.CollectQuestLocations = function(_, _, areaId)
+        if areaId == area then return { { x = 50, y = 50 } }, 0, 1 end
+        return {}, 0, 0
+    end
+    worldMap.CollectTurnIns = function() return {} end
+    worldMap.CollectReadyTurnIns = function() return {} end
+    UQ_TEST_PLAYER_POSITION = { 0.42, 0.65 }
+    nav.sceneDirty, nav.remote = true, nil
+    local passes = 0
+    repeat
+        nav:RefreshContext()
+        passes = passes + 1
+    until nav.contextReason ~= "searchingOtherZones" or passes > 20
+    local context, why = nav.context, nav.contextReason
+    worldMap.CollectQuestLocations, worldMap.CollectTurnIns,
+        worldMap.CollectReadyTurnIns = saved[1], saved[2], saved[3]
+    nav.sceneDirty, nav.remote = true, nil
+    return context, why
+end
+""")
+
+check("with no node in this zone the arrow aims at another zone of the continent", rt.eval("""(function()
+    local x, y = UnrealQuest:GetModule('ContinentPins'):ToZonePercent(40, 50, 50, 12)
+    local context = UQ_TEST_ELSEWHERE(40)
+    return context ~= nil and y > 100 and context.areaId == 12
+        and math.abs(context.targetX - x) < 0.001
+        and math.abs(context.targetY - y) < 0.001
+        and context.markArea == 40 and context.markX == 50
+end)()"""))
+
+check("the arrow never aims across continents", rt.eval("""(function()
+    local context, why = UQ_TEST_ELSEWHERE(14)
+    return context == nil and string.find(why, "NodesInArea", 1, true) ~= nil
+end)()"""))
 
 # Regression from Totom's Wanted: "Hogger" report. Marshal Dughan at
 # 42.1/65.9 is the recorded ender, while Hogger's five objective spawns are in
