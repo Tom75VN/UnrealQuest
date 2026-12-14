@@ -142,7 +142,8 @@ function QuestLogTracking:InstallRow(rowIndex)
             Client.SetNativeObjectText(row, savedText)
         end
         savedText, linkTitle = nil, nil
-        if Client.IsShiftKeyDown() then
+        -- With the chat input open, Shift-click only links the quest.
+        if Client.IsShiftKeyDown() and not Client.IsChatInputOpen() then
             local quest = QuestFromRow(row, rowIndex)
             local tracker = Tracker()
             if quest and tracker then
@@ -166,7 +167,9 @@ function QuestLogTracking:InstallRow(rowIndex)
             return
         end
         local quest = QuestFromRow(row, rowIndex)
-        local title = quest and UQ.GetQuestDisplayTitle(quest)
+        -- The server's own title, in brackets: what QuestChatLinks turns
+        -- into a clickable link for the reader.
+        local title = quest and quest.title and ("[" .. quest.title .. "]")
         local text = Client.GetObjectText(row)
         -- USER_CONFIRMED_INGAME 2026-09-04: the native chat link includes
         -- the row's party count and level. Expose only the quest name during

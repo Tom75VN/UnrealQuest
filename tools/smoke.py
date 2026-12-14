@@ -2384,7 +2384,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.3'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.4'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -7416,7 +7416,7 @@ rt.execute("""
 check("translated row text remains a safe identity fallback when its ID is absent", rt.eval(
     "UnrealQuest:GetModule('Tracker'):IsTracked(UQ_TEST_TRANSLATION_QUEST)"))
 check("the native shift-click receives the translated quest name without its level", rt.eval(
-    "UQ_TEST_LOG_LINK_TEXT == UQ_TEST_TRANSLATION_TITLE"))
+    "UQ_TEST_LOG_LINK_TEXT == '[' .. UQ_TEST_TRANSLATION_QUEST.title .. ']'"))
 rt.execute("""
     UnrealQuest:GetModule('Tracker'):Untrack(UQ_TEST_TRANSLATION_QUEST)
     RemoveQuestWatch(0)
@@ -10795,6 +10795,43 @@ check("minimap draws a dot for every quest-creature spawn", rt.eval("""(function
     pins:Refresh()
     return valid
 end)()"""))
+check("a minimap projection reads only the dots around the player", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('MinimapPins')
+    local kept = pins.targets
+    local x, y = 0.42 * 3470, 0.65 * 2314
+    pins.targets = {
+        { kind = 'objective', yardX = x + 60, yardY = y },
+        { kind = 'objective', yardX = x + 900, yardY = y },
+        { kind = 'objective', yardX = x, yardY = y - 700 },
+    }
+    pins:Project(0.42, 0.65, 3470, 2314, 466.6, 140, 140)
+    local valid = pins.nearbyCount == 1 and pins.objectiveVisible == 1
+    pins.targets = kept
+    pins.dirty = true
+    pins:Refresh()
+    return valid
+end)()"""))
+check("mobile turns world-map dots off once, and keeps a later choice", rt.eval("""(function()
+    local config = UnrealQuest:GetModule('Config')
+    local Client = UnrealQuest.Client
+    local prior = IsAndroidClient
+    local dots, areas = config:Get('mapObjectiveDots'), config:Get('mapObjectiveAreas')
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol('IsAndroidClient')
+    UnrealQuestDB.mobileMapDotsVersion = nil
+    config:OnInit()
+    local first = config:Get('mapObjectiveDots') == false
+        and config:Get('mapObjectiveAreas') == true
+    config:Set('mapObjectiveDots', true)
+    config:OnInit()
+    local kept = config:Get('mapObjectiveDots') == true
+    IsAndroidClient = prior
+    Client.ForgetSymbol('IsAndroidClient')
+    UnrealQuestDB.mobileMapDotsVersion = nil
+    config:Set('mapObjectiveDots', dots)
+    config:Set('mapObjectiveAreas', areas)
+    return first and kept
+end)()"""))
 check("a minimap refresh with nothing moved re-places no pin", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('MinimapPins')
     pins.dirty = true
@@ -11268,6 +11305,16 @@ check("the minimap shape is read from GetMinimapShape, then unrealUI, else round
     UnrealUIMobile = { minimap = { maskOk = true } }
     shape, source = Client.GetMinimapShape()
     local mobile = shape == 'square' and source == 'unrealUI mobile'
+    -- The mask that skin shows outranks what another addon declares.
+    UnrealUIMobile = { minimap = { maskOk = true, shapeShown = 'round' } }
+    GetMinimapShape = function() return 'SQUARE' end
+    UnrealUI = { MinimapIsSquare = function() return true end }
+    shape, source = Client.GetMinimapShape()
+    mobile = mobile and shape == 'round' and source == 'unrealUI mobile'
+    UnrealUIMobile = { minimap = { maskOk = true, shapeShown = 'square' } }
+    mobile = mobile and Client.GetMinimapShape() == 'square'
+    GetMinimapShape = nil
+    UnrealUI = nil
     UnrealUIMobile = { minimap = { maskOk = false } }
     mobile = mobile and Client.GetMinimapShape() == 'round'
     UnrealUIMobile = savedMobile
@@ -16553,7 +16600,7 @@ check("chat linking strips party and level prefixes while preserving quest-log r
         for attempt = 1, 2 do
             UQ_TEST_LINK_ERROR = attempt == 2
             row:GetScript('OnClick')()
-            passed = passed and UQ_TEST_LOG_LINK_TEXT == 'Tracked One'
+            passed = passed and UQ_TEST_LOG_LINK_TEXT == '[Tracked One]'
                 and row:GetText() == decorated
         end
         UQ_TEST_LINK_ERROR = false
@@ -24132,7 +24179,7 @@ end)()"""))
 rt.execute("""
     UnrealQuestMobileJournalMenuItem1:GetScript('OnClick')()
 """)
-check("Link in Chat closes the journal and inserts the quest title", rt.eval(
+check("Link the Quest closes the journal and inserts the quest title", rt.eval(
     "UQ_TEST_CHAT == '[Wolves Across the Border]' and not UnrealQuestMobileJournal:IsShown()"))
 rt.execute("""
     UnrealQuest:GetModule('MobileJournal'):Open()
@@ -27546,6 +27593,95 @@ check("mobile scaling of the settings widgets runs and sizes the search text",
         and field.editBox.unrealQuestFaceHeight == 20
 end)()"""))
 
+# Hold the quest timer panel's title to move it: both clients, no option.
+print("quest timer hold to move")
+check("a held quest timer title moves the native panel and keeps its place",
+      rt.eval("""(function()
+    local priorAndroid, priorUI = IsAndroidClient, UnrealUI
+    local priorDown = IsMouseButtonDown
+    local Client = UnrealQuest.Client
+    local config = UnrealQuest:GetModule('Config')
+    local holdMove = UnrealQuest:GetModule('HoldMove')
+    local timer = UnrealQuest:GetModule('QuestTimer')
+    local priorOpen, priorCursor = Client.IsWorldMapOpen, Client.GetCursorInObjectUnits
+    UnrealUI = nil
+    IsMouseButtonDown = nil
+    Client.ForgetSymbol('IsMouseButtonDown')
+    Client.ForgetSymbol('UnrealUI')
+    Client.IsWorldMapOpen = function() return false end
+    local cursorX, cursorY = 300, 300
+    Client.GetCursorInObjectUnits = function() return cursorX, cursorY end
+
+    QuestTimerFrame = CreateFrame('Frame', 'QuestTimerFrame', UIParent)
+    QuestTimerFrame:SetWidth(158)
+    QuestTimerFrame:SetHeight(72)
+    QuestTimerFrame:SetPoint('TOPLEFT', UIParent, 'BOTTOMLEFT', 600, 500)
+    QuestTimerFrame:Show()
+
+    local result = true
+    local function Run(mobile)
+        IsAndroidClient = function() return mobile and 1 or nil end
+        Client.ForgetSymbol('IsAndroidClient')
+        QuestTimerFrame.unrealQuestHandle = nil
+        config:Set('questTimerX', false)
+        config:Set('questTimerY', false)
+        for _, target in ipairs(holdMove.targets) do target.handleOn = nil end
+        timer.frame, timer.homeX, timer.homeY = nil, nil, nil
+        timer:Refresh()
+        holdMove:Watch()
+        local handle = QuestTimerFrame.unrealQuestHandle
+        if not handle or handle:IsShown() ~= true then return false end
+        if mobile then
+            handle:GetScript('OnMouseUp')()
+            UQ_TEST_TICK(0.1, 1)
+        else
+            -- A click is not a hold.
+            handle:GetScript('OnMouseDown')()
+            handle:GetScript('OnMouseUp')()
+            UQ_TEST_TICK(0.5, 1)
+            holdMove:Watch()
+            if holdMove.move then return false end
+            handle:GetScript('OnMouseDown')()
+            UQ_TEST_TICK(0.5, 1)
+        end
+        holdMove:Watch()
+        if not holdMove.move or timer.dragging ~= true then return false end
+        UQ_TEST_TICK(0.5, 1)
+        cursorX, cursorY = 320, 290
+        holdMove:Watch()
+        UQ_TEST_TICK(0.05, 1)
+        cursorX, cursorY = 360, 270
+        holdMove:Watch()
+        UQ_TEST_TICK(0.5, 1)
+        if mobile then
+            holdMove:OnMoverTap()
+        else
+            handle:GetScript('OnMouseUp')()
+        end
+        cursorX, cursorY = 300, 300
+        return holdMove.move == nil and timer.dragging == false
+            and type(config:Get('questTimerX')) == 'number'
+            and type(config:Get('questTimerY')) == 'number'
+    end
+    result = Run(false) and Run(true)
+
+    timer:ResetPosition()
+    result = result and config:Get('questTimerX') == false
+    timer:Refresh()
+
+    QuestTimerFrame:Hide()
+    timer:Refresh()
+    holdMove:Watch()
+    QuestTimerFrame, timer.frame, timer.shown = nil, nil, false
+    timer.homeX, timer.homeY = nil, nil
+    Client.IsWorldMapOpen, Client.GetCursorInObjectUnits = priorOpen, priorCursor
+    IsAndroidClient, UnrealUI, IsMouseButtonDown = priorAndroid, priorUI, priorDown
+    Client.ForgetSymbol('IsAndroidClient')
+    Client.ForgetSymbol('IsMouseButtonDown')
+    Client.ForgetSymbol('UnrealUI')
+    return result
+end)()"""))
+
 # The creature arrow shows the quest arrow's arrival time, from its own sample.
 check("the creature arrow estimates its own arrival time", rt.eval("""(function()
     local mob = UnrealQuest:GetModule('MobNavigator')
@@ -27837,6 +27973,31 @@ rt.execute("""
     UQ_TEST_RACE = { "Human", "Human", 1 }
     UnrealQuest:GetModule('QuestEligibility'):RefreshPlayer()
     UnrealQuest:GetModule('QuestMatch'):ClearCache()
+""")
+
+print()
+print("quest links in chat")
+rt.execute("""
+    UnrealQuest:GetModule('Database').titleIndex['uqlinkedquest'] = { 783 }
+    UQ_TEST_LINKS = UnrealQuest:GetModule('QuestChatLinks')
+    UQ_TEST_ITEMREF_WAS = ItemRefTooltip
+    UQ_TEST_LINK_LINES = {}
+    ItemRefTooltip = { SetOwner = function() end, Hide = function() end, Show = function() end,
+        ClearLines = function() UQ_TEST_LINK_LINES = {} end,
+        AddLine = function(_, text) table.insert(UQ_TEST_LINK_LINES, text) end }
+""")
+check("a bracketed quest title becomes a link and other links stay as they were", rt.eval("""(function()
+    local line = "|Hplayer:Uq linked quest|h[Uq linked quest]|h: [Uq Linked Quest] [no such thing]"
+    return UQ_TEST_LINKS:Transform(line) == "|Hplayer:Uq linked quest|h[Uq linked quest]|h: "
+        .. "|cffffff00|Huqquest:783|h[Uq Linked Quest]|h|r [no such thing]"
+end)()"""))
+check("clicking a quest link fills the link tooltip with the quest", rt.eval("""(function()
+    UQ_TEST_LINKS:OnLinkClick("783", "|Huqquest:783|h[Uq Linked Quest]|h")
+    return table.getn(UQ_TEST_LINK_LINES) >= 2
+end)()"""))
+rt.execute("""
+    UnrealQuest:GetModule('Database').titleIndex['uqlinkedquest'] = nil
+    ItemRefTooltip = UQ_TEST_ITEMREF_WAS
 """)
 
 print()

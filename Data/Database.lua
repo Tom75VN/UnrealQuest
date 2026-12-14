@@ -915,6 +915,12 @@ function Database:GetQuestDisplayText(questOrId, field, fallbackText)
     return liveText
 end
 
+-- A client-locale quest text field with its $N/$C tokens expanded, or nil.
+function Database:GetQuestFormattedText(questId, field)
+    local text = self:GetQuestText(questId)
+    return text and FormatQuestText(text[field]) or nil
+end
+
 -- The one title policy used by every addon-owned presentation. `questOrId`
 -- may be a live QuestState row or a numeric database ID (available-quest
 -- markers have no live row yet). The live title always wins when translation

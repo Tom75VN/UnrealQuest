@@ -6185,20 +6185,22 @@ end
 -- (DOCUMENTED_NOT_RUNTIME_VERIFIED) but has no getter, so the mask in force is
 -- unreadable. The answer is read from whoever reshaped the minimap instead,
 -- the same on desktop and mobile (the platform says nothing about the shape):
+--   0. UnrealUIMobile.minimap, once its mask was accepted (maskOk,
+--      minimap.mobile_square_is_addon_skin): shapeShown is the mask that skin
+--      put on screen, "round" or "square", so it outranks every other source.
+--      Its desktop MinimapIsSquare does not cover that skin. A version with no
+--      shapeShown only had the square.
 --   1. GetMinimapShape() -- the global minimap-reshaping addons define by
 --      convention (pfUI, SexyMap; the sibling Questline reads it too). Not a
 --      client API: it is absent unless an addon declares a shape.
 --   2. UnrealUI.MinimapIsSquare() -- the sibling skin's square mode, which
 --      does not define the global.
---   3. UnrealUIMobile.minimap.maskOk -- the sibling's mobile skin sets it once
---      its square mask was accepted (minimap.mobile_square_is_addon_skin); its
---      desktop MinimapIsSquare does not cover that skin.
---   4. "round" -- the client's stock mask.
+--   3. "round" -- the client's stock mask.
 -- Only "SQUARE" counts as square. The corner and side shapes of the same
 -- convention stay "round": the inscribed circle lies inside each of them, so
--- round is the shape every pin is guaranteed to fit. Any source answering
--- square wins, so two addons disagreeing cannot hide the corners of a map
--- that is visibly square.
+-- round is the shape every pin is guaranteed to fit. Between sources 1 and 2
+-- either answering square wins, so they cannot hide the corners of a map that
+-- is visibly square.
 --
 -- Read on every call and never cached (not even through Resolve, which caches
 -- absence): both sources flip at runtime when the player changes the shape in
@@ -6206,25 +6208,34 @@ end
 -- The last answer lives on Client rather than in a file local: this file sits
 -- at the 200-local limit of a Lua main chunk.
 --
--- Source 3 is read through this one function, pcall'd: it errors when the
+-- Source 0 is read through this one function, pcall'd: it errors when the
 -- sibling is absent. Defined once, where an inline closure was a new one on
 -- every call (three minimap layers ask each pass).
 function Client.ReadUnrealUIMobileMask()
-    return getglobal("UnrealUIMobile").minimap.maskOk == true
+    local skin = getglobal("UnrealUIMobile").minimap
+    if skin.maskOk == true then
+        return skin.shapeShown == "round" and "round" or "square"
+    end
+    return nil
 end
 
 function Client.GetMinimapShape()
     local answered = nil
     local square = false
+    local skinOk, skinned = pcall(Client.ReadUnrealUIMobileMask)
+    if skinOk and skinned then
+        answered = "unrealUI mobile"
+        square = skinned == "square"
+    end
     local ok, get = pcall(getglobal, "GetMinimapShape")
-    if ok and type(get) == "function" then
+    if not answered and ok and type(get) == "function" then
         local shapeOk, shape = pcall(get)
         if shapeOk and type(shape) == "string" then
             answered = "GetMinimapShape"
             square = string.upper(shape) == "SQUARE"
         end
     end
-    if not square then
+    if not square and answered ~= "unrealUI mobile" then
         local host = Client.ResolveUnrealUIHost()
         if host and type(host.MinimapIsSquare) == "function" then
             local squareOk, value = pcall(host.MinimapIsSquare)
@@ -6236,13 +6247,6 @@ function Client.GetMinimapShape()
                     answered = "unrealUI"
                 end
             end
-        end
-    end
-    if not square then
-        local skinOk, skinned = pcall(Client.ReadUnrealUIMobileMask)
-        if skinOk and skinned then
-            answered = "unrealUI mobile"
-            square = true
         end
     end
     local source = answered or "default"
@@ -18018,6 +18022,100 @@ function Client.InsertChatText(text)
     return ok and true or false
 end
 
+-- Quest links in chat (Quest/QuestChatLinks.lua). The client has no quest
+-- hyperlink, so the link is drawn by the receiving addon: `transform` rewrites
+-- each line given to the stock chat frames. ScrollingMessageFrame:AddMessage is
+-- documented; replacing it on a chat frame is what unrealUI does, not probed
+-- here (capability questChatLinks). Returns how many frames carry it.
+-- No file-level locals here: the main chunk is at Lua's limit of 200.
+function Client.WrapChatAddMessage(frame, transform)
+    local original = frame.AddMessage
+    frame.AddMessage = function(self, text, r, g, b, id, hold)
+        if type(text) == "string" then
+            local ok, changed = pcall(transform, text)
+            if ok and type(changed) == "string" then
+                text = changed
+            end
+        end
+        -- Omitted arguments stay omitted rather than becoming explicit nils.
+        if r == nil then return original(self, text) end
+        if id == nil then return original(self, text, r, g, b) end
+        if hold == nil then return original(self, text, r, g, b, id) end
+        return original(self, text, r, g, b, id, hold)
+    end
+    frame.unrealQuestChatTransform = true
+end
+
+function Client.InstallChatTransform(transform)
+    local installed = 0
+    local index = 1
+    while index <= 7 do
+        local frame = ResolveObject("ChatFrame" .. index)
+        if frame and type(frame.AddMessage) == "function" then
+            if not frame.unrealQuestChatTransform then
+                Client.WrapChatAddMessage(frame, transform)
+            end
+            installed = installed + 1
+        end
+        index = index + 1
+    end
+    return installed
+end
+
+-- Clicks on a |H<linkType>:...|h chat link. The global SetItemRef (present in
+-- the client's ItemRef.lua, addoncpu.global_chunks.v1) is replaced: links of
+-- this type go to `handler(payload, text)`, every other one to the original.
+-- That a click on an addon-made link type reaches it is not probed.
+function Client.InstallChatLinkHandler(linkType, handler)
+    if Client.chatLinkHandlerInstalled then
+        return true
+    end
+    local original = Resolve("SetItemRef")
+    if not original then
+        return false
+    end
+    local prefix = linkType .. ":"
+    local ok = pcall(setglobal, "SetItemRef", function(link, text, button, chatFrame)
+        if type(link) == "string" and string.sub(link, 1, string.len(prefix)) == prefix then
+            pcall(handler, string.sub(link, string.len(prefix) + 1), text)
+            return
+        end
+        return original(link, text, button, chatFrame)
+    end)
+    Client.chatLinkHandlerInstalled = ok and true or false
+    return Client.chatLinkHandlerInstalled
+end
+
+-- Fills and shows ItemRefTooltip, the client's own clicked-link tooltip
+-- (documented as a GameTooltip), which keeps its anchor and close button.
+-- lines: { { text, r, g, b, wrap }, ... }.
+function Client.ShowChatLinkTooltip(lines)
+    local tooltip = ResolveObject("ItemRefTooltip")
+    local owner = ResolveObject("UIParent")
+    if not tooltip or not owner or type(tooltip.SetOwner) ~= "function"
+            or type(tooltip.AddLine) ~= "function" then
+        return false
+    end
+    pcall(tooltip.Hide, tooltip)
+    if not pcall(tooltip.SetOwner, tooltip, owner, "ANCHOR_PRESERVE") then
+        return false
+    end
+    if type(tooltip.ClearLines) == "function" then
+        pcall(tooltip.ClearLines, tooltip)
+    end
+    local index = 1
+    while index <= table.getn(lines) do
+        local line = lines[index]
+        if line.wrap then
+            pcall(tooltip.AddLine, tooltip, line.text, line.r, line.g, line.b, 1)
+        else
+            pcall(tooltip.AddLine, tooltip, line.text, line.r, line.g, line.b)
+        end
+        index = index + 1
+    end
+    return pcall(tooltip.Show, tooltip) and true or false
+end
+
 -- Brings the shown journal above anything else in its strata (Frame:Raise,
 -- documented; child levels move with it).
 function Client.RaiseMobileJournal(frame)
@@ -24356,6 +24454,51 @@ function Client.SetNavigatorScale(frame, scale)
         return false
     end
     return pcall(frame.SetScale, frame, scale) and true or false
+end
+
+-- The client's own quest timer panel, or nil. The name rests on the client's
+-- QuestTimerFrame_* functions (both FrameXML trees, addoncpu.global_chunks.v1);
+-- GetQuestTimers is documented. The frame itself has not been probed.
+function Client.GetQuestTimerFrame()
+    local frame = ResolveObject("QuestTimerFrame")
+    if not frame or type(frame.SetPoint) ~= "function" then
+        return nil
+    end
+    return frame
+end
+
+-- A clear Button over the panel's title only, so the timer rows under it keep
+-- their click. 12 above the top edge is where the stock header art sits, and
+-- the first row starts about 30 below it (unprobed here). A child, so it shows
+-- and hides with the panel; wired by Client.SetNavigatorHold.
+function Client.CreateQuestTimerHandle(frame)
+    if not frame then
+        return nil
+    end
+    if frame.unrealQuestHandle then
+        return frame.unrealQuestHandle
+    end
+    local create = Resolve("CreateFrame")
+    if not create then
+        return nil
+    end
+    local ok, handle = pcall(create, "Button", "UnrealQuestQuestTimerDrag", frame)
+    if not ok or not handle then
+        return nil
+    end
+    if type(frame.GetFrameLevel) == "function" and type(handle.SetFrameLevel) == "function" then
+        local levelOk, level = pcall(frame.GetFrameLevel, frame)
+        if levelOk and type(level) == "number" then
+            pcall(handle.SetFrameLevel, handle, level + 1)
+        end
+    end
+    pcall(handle.SetPoint, handle, "TOPLEFT", frame, "TOPLEFT", 0, 12)
+    pcall(handle.SetPoint, handle, "TOPRIGHT", frame, "TOPRIGHT", 0, 12)
+    if type(handle.SetHeight) == "function" then
+        pcall(handle.SetHeight, handle, 40)
+    end
+    frame.unrealQuestHandle = handle
+    return handle
 end
 
 -- Takes the drag surface off a navigator whose position is fixed, so it cannot

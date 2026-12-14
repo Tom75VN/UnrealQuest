@@ -321,11 +321,24 @@ STRINGS.update({
     "停止导航",
 ),
 "MOBILE_JOURNAL_LINK_CHAT": (
-    "Link in Chat",
-    "Lier dans la discussion",
-    "Ссылка в чат",
-    "发送到聊天",
+    "Link the Quest",
+    "Lier la quête",
+    "Ссылка на задание",
+    "链接任务",
 ),
+"QUEST_LINK_SHARED_NAME": (
+    "Several quests share this name",
+    "Plusieurs quêtes portent ce nom",
+    "Это название носят несколько заданий",
+    "有多个同名任务",
+),
+"QUEST_LINK_ON_LOG": (
+    "In your quest log",
+    "Dans votre journal de quêtes",
+    "В вашем журнале заданий",
+    "在你的任务日志中",
+),
+"QUEST_LINK_COMPLETE": ("Complete", "Terminée", "Выполнено", "已完成"),
 "MOBILE_JOURNAL_SHARE": (
     "Share Quest",
     "Partager la quête",
@@ -1167,6 +1180,12 @@ STRINGS.update({
     "Glissez pour deplacer la fleche, touchez pour terminer",
     "Перетащите стрелку, нажмите для завершения",
     "拖动以移动箭头，点击完成",
+),
+"HOLD_MOVE_TIMER_HINT": (
+    "Drag to move the quest timer, tap to finish",
+    "Glissez pour deplacer le chrono, touchez pour terminer",
+    "Перетащите таймер, нажмите для завершения",
+    "拖动以移动任务计时器，点击完成",
 ),
 "SETTINGS_HEADING_WORLD_MAP": ("World map", "Carte du monde", "Карта мира", "世界地图"),
 "SETTINGS_MAP_OBJECTIVE_STYLE": (

@@ -93,6 +93,17 @@ local REFRESH_INTERVAL = 0.1
 -- re-derived, every five seconds forever, a list that could not have changed.
 local REBUILD_INTERVAL = 5
 
+-- Side of one cell of the objective-dot grid, in yards. A projection reads
+-- only the cells the minimap view overlaps, so its cost follows the dots
+-- around the player rather than every dot in the zone.
+local DOT_CELL_YARDS = 100
+local DOT_CELL_STRIDE = 4096
+-- The followed quest's nearest point is searched again after the player has
+-- moved this far; in between the arrow keeps pointing at the same one.
+local FOLLOW_RESEARCH_YARDS = 15
+-- Mobile only: movement smaller than this on screen re-places nothing.
+local MOBILE_MIN_MOVE_PIXELS = 0.5
+
 local MAX_GIVER_PINS = 16
 local MAX_TURNIN_PINS = 16
 
@@ -319,9 +330,14 @@ end
 
 -- Pools ---------------------------------------------------------------------
 
-local function HidePoolFrom(pool, first)
+-- `last` bounds the walk to what the previous pass showed; everything past it
+-- is hidden already.
+local function HidePoolFrom(pool, first, last)
     local index = first
     local total = table.getn(pool)
+    if last and last < total then
+        total = last
+    end
     while index <= total do
         if pool[index] == MinimapPins.hoverPin then
             Client.HideGameTooltip(pool[index])
@@ -817,6 +833,7 @@ function MinimapPins:GetObjectivePin(index)
         OBJECTIVE_RED, OBJECTIVE_GREEN, OBJECTIVE_BLUE)
     if pin then
         self.objectivePool[index] = pin
+        Client.HideObject(pin)
         Client.SetMinimapPinTexture(pin, Client.MINIMAP_OBJECTIVE_TEXTURE)
         self:SetPinHandlers(pin)
     end
@@ -837,6 +854,7 @@ function MinimapPins:GetObjectiveBorder(index)
         GOLD_BORDER_RED, GOLD_BORDER_GREEN, GOLD_BORDER_BLUE)
     if border then
         self.objectiveBorderPool[index] = border
+        Client.HideObject(border)
         Client.SetMinimapPinTexture(border, Client.FOLLOWED_QUEST_DOT_BORDER_TEXTURE)
         Client.SetMinimapPinColor(border,
             GOLD_BORDER_RED, GOLD_BORDER_GREEN, GOLD_BORDER_BLUE)
@@ -854,6 +872,7 @@ function MinimapPins:GetGiverPin(index)
     pin = Client.CreateMinimapPin("Giver" .. tostring(index), GIVER_ICON_HEIGHT, 1, 1, 1)
     if pin then
         self.giverPool[index] = pin
+        Client.HideObject(pin)
         Client.SetMinimapPinTexture(pin, Client.AVAILABLE_QUEST_TEXTURE)
         Client.SetMinimapPinSize(pin, GIVER_ICON_WIDTH, GIVER_ICON_HEIGHT)
         self:SetPinHandlers(pin)
@@ -869,6 +888,7 @@ function MinimapPins:GetTurnInPin(index)
     pin = Client.CreateMinimapPin("TurnIn" .. tostring(index), TURNIN_ICON_HEIGHT, 1, 1, 1)
     if pin then
         self.turnInPool[index] = pin
+        Client.HideObject(pin)
         Client.SetMinimapPinTexture(pin, Client.ACTIVE_QUEST_TEXTURE)
         Client.SetMinimapPinSize(pin, TURNIN_ICON_WIDTH, TURNIN_ICON_HEIGHT)
         self:SetPinHandlers(pin)
@@ -1013,10 +1033,12 @@ function MinimapPins:BuildTargets(areaId, widthYards, heightYards, config)
     -- retains the raw positions rather than rebuilding that shape or choosing
     -- a representative centre. Completed quests use their existing turn-in
     -- "?" and therefore contribute no objective dots.
-    -- The minimap follows the world map's two switches: dots only while
-    -- mapObjectiveDots is on, areas (Map/MinimapAreas.lua) only while
-    -- mapObjectiveAreas is.
-    local dotsOn = not config or config:Get("mapObjectiveDots") and true or false
+    -- Desktop: the minimap follows the world map's two switches, dots only
+    -- while mapObjectiveDots is on, areas (Map/MinimapAreas.lua) only while
+    -- mapObjectiveAreas is. Mobile: mapObjectiveDots is the world map's alone
+    -- and the minimap always draws its dots.
+    local dotsOn = (Client.IsMobile() or not config
+        or config:Get("mapObjectiveDots")) and true or false
     local questIndex = 1
     local questTotal = table.getn(quests)
     local objectiveSeen = {}
@@ -1211,6 +1233,38 @@ function MinimapPins:HideFollowArrow()
     self.followArrowVisible = false
 end
 
+function MinimapPins:NearestFollowTarget(follow, playerYardX, playerYardY)
+    local cache = self.nearestCache
+    if not cache then
+        cache = {}
+        self.nearestCache = cache
+    end
+    local total = table.getn(follow)
+    if cache.best and cache.follow == follow and cache.total == total then
+        local east = playerYardX - cache.x
+        local south = playerYardY - cache.y
+        if east * east + south * south < FOLLOW_RESEARCH_YARDS * FOLLOW_RESEARCH_YARDS then
+            return cache.best
+        end
+    end
+    local best, bestDistance
+    local index = 1
+    while index <= total do
+        local target = follow[index]
+        local east = target.yardX - playerYardX
+        local south = target.yardY - playerYardY
+        local distance = east * east + south * south
+        if not bestDistance or distance < bestDistance then
+            best = target
+            bestDistance = distance
+        end
+        index = index + 1
+    end
+    cache.follow, cache.total, cache.best = follow, total, best
+    cache.x, cache.y = playerYardX, playerYardY
+    return best
+end
+
 -- The arrow on the rim: the followed quest's nearest point in this zone, when
 -- that point lies outside the minimap view. Inside the view the point is
 -- already drawn (the gold-rimmed dot, or the "?"), and an arrow beside it
@@ -1234,20 +1288,7 @@ function MinimapPins:ProjectFollowArrow(playerYardX, playerYardY, pixelsPerYard,
         return nil
     end
 
-    local best, bestDistance
-    local index = 1
-    local total = table.getn(follow)
-    while index <= total do
-        local target = follow[index]
-        local east = target.yardX - playerYardX
-        local south = target.yardY - playerYardY
-        local distance = east * east + south * south
-        if not bestDistance or distance < bestDistance then
-            best = target
-            bestDistance = distance
-        end
-        index = index + 1
-    end
+    local best = self:NearestFollowTarget(follow, playerYardX, playerYardY)
     if not best then
         self:HideFollowArrow()
         return nil
@@ -1290,6 +1331,91 @@ function MinimapPins:ProjectFollowArrow(playerYardX, playerYardY, pixelsPerYard,
     return best
 end
 
+-- Nearby targets -------------------------------------------------------------
+
+-- Splits a target list once: givers and turn-ins (a handful, and clamped to
+-- the rim from any distance) stay a plain list, objective dots go into a grid.
+function MinimapPins:IndexTargets(targets)
+    local points, grid = {}, {}
+    local index = 1
+    local total = table.getn(targets)
+    while index <= total do
+        local target = targets[index]
+        if target.kind == "objective" then
+            local key = math.floor(target.yardX / DOT_CELL_YARDS) * DOT_CELL_STRIDE
+                + math.floor(target.yardY / DOT_CELL_YARDS)
+            local cell = grid[key]
+            if not cell then
+                cell = {}
+                grid[key] = cell
+            end
+            table.insert(cell, target)
+        else
+            table.insert(points, target)
+        end
+        index = index + 1
+    end
+    self.pointTargets, self.dotGrid = points, grid
+    self.indexedTargets = targets
+end
+
+-- What one projection has to look at: every giver and turn-in, and the dots
+-- inside the box the minimap view covers. Returns a reused list and its length.
+function MinimapPins:CollectNearbyTargets(playerYardX, playerYardY, halfX, halfY)
+    if self.indexedTargets ~= self.targets then
+        self:IndexTargets(self.targets)
+    end
+    local nearby = self.nearbyTargets
+    if not nearby then
+        nearby = {}
+        self.nearbyTargets = nearby
+    end
+    local count = 0
+    local points = self.pointTargets
+    local index = 1
+    local total = table.getn(points)
+    while index <= total do
+        count = count + 1
+        nearby[count] = points[index]
+        index = index + 1
+    end
+
+    local grid = self.dotGrid
+    local lastX = math.floor((playerYardX + halfX) / DOT_CELL_YARDS)
+    local lastY = math.floor((playerYardY + halfY) / DOT_CELL_YARDS)
+    local cellX = math.floor((playerYardX - halfX) / DOT_CELL_YARDS)
+    while cellX <= lastX do
+        local cellY = math.floor((playerYardY - halfY) / DOT_CELL_YARDS)
+        while cellY <= lastY do
+            local cell = grid[cellX * DOT_CELL_STRIDE + cellY]
+            if cell then
+                index = 1
+                total = table.getn(cell)
+                while index <= total do
+                    local target = cell[index]
+                    if math.abs(target.yardX - playerYardX) <= halfX
+                        and math.abs(target.yardY - playerYardY) <= halfY then
+                        count = count + 1
+                        nearby[count] = target
+                    end
+                    index = index + 1
+                end
+            end
+            cellY = cellY + 1
+        end
+        cellX = cellX + 1
+    end
+
+    -- Drop what a longer previous pass left behind.
+    index = count + 1
+    while nearby[index] do
+        nearby[index] = nil
+        index = index + 1
+    end
+    self.nearbyCount = count
+    return nearby, count
+end
+
 -- Projection ----------------------------------------------------------------
 
 -- Places every target relative to the player.
@@ -1329,10 +1455,11 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
     local arrowTarget = self:ProjectFollowArrow(playerYardX, playerYardY, pixelsPerYard,
         width, height, shape, mainQuest, objectiveDotSize)
 
+    local nearby, total = self:CollectNearbyTargets(playerYardX, playerYardY,
+        width / 2 / pixelsPerYard, height / 2 / pixelsPerYard)
     local index = 1
-    local total = table.getn(self.targets)
     while index <= total do
-        local target = self.targets[index]
+        local target = nearby[index]
         local offsetX = (target.yardX - playerYardX) * pixelsPerYard
         local offsetY = -(target.yardY - playerYardY) * pixelsPerYard
 
@@ -1342,12 +1469,6 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
         -- dot's hovered size and not only the configured one.
         local borderSize
         if target.kind == "objective" then
-            local highlighted = self:IsTargetHighlighted(target)
-            local targetDotSize = objectiveDotSize
-            if highlighted then
-                targetDotSize = self:GetObjectiveDotSize(true)
-            end
-            half = targetDotSize / 2
             -- Visibility is decided from the configured resting size. A dot
             -- already visible at the edge must not disappear merely because
             -- the player hovered its tracker row and made it larger.
@@ -1359,6 +1480,12 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
                     objectiveDotSize / 2 + CLAMP_MARGIN, shape) <= 1 then
                 pin = self:GetObjectivePin(objectiveIndex)
                 if pin then
+                    local highlighted = self:IsTargetHighlighted(target)
+                    local targetDotSize = objectiveDotSize
+                    if highlighted then
+                        targetDotSize = self:GetObjectiveDotSize(true)
+                    end
+                    half = targetDotSize / 2
                     Client.SetMinimapPinSize(pin, targetDotSize, targetDotSize)
                     pin.unrealQuestObjectiveQuests = target.quests
                     pin.unrealQuestGiver = nil
@@ -1473,11 +1600,12 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
         index = index + 1
     end
 
-    self.objectiveVisible = HidePoolFrom(self.objectivePool, objectiveIndex)
-    self.objectiveBorderVisible = HidePoolFrom(
-        self.objectiveBorderPool, objectiveBorderIndex)
-    self.giverVisible = HidePoolFrom(self.giverPool, giverIndex)
-    self.turnInVisible = HidePoolFrom(self.turnInPool, turnInIndex)
+    self.objectiveVisible = HidePoolFrom(self.objectivePool, objectiveIndex,
+        self.objectiveVisible)
+    self.objectiveBorderVisible = HidePoolFrom(self.objectiveBorderPool,
+        objectiveBorderIndex, self.objectiveBorderVisible)
+    self.giverVisible = HidePoolFrom(self.giverPool, giverIndex, self.giverVisible)
+    self.turnInVisible = HidePoolFrom(self.turnInPool, turnInIndex, self.turnInVisible)
     self.poolsHidden = false
     self.clampedCount = clamped
     self.pinFailures = failures
@@ -1511,7 +1639,7 @@ local PROJECTION_RECHECK = 1
 -- with every quest shown (ROADMAP, performance). Records the inputs when it
 -- answers false, since the caller then projects.
 function MinimapPins:ProjectionUnchanged(playerX, playerY, width, height, span,
-    clampEdge, shape, followKey, config, now)
+    clampEdge, shape, followKey, config, now, pixelsPerUnitX, pixelsPerUnitY)
     local last = self.projected
     if not last then
         last = {}
@@ -1523,10 +1651,17 @@ function MinimapPins:ProjectionUnchanged(playerX, playerY, width, height, span,
     local dotScale = config and config:Get("minimapObjectiveDotScale")
     local followArrow = config and config:Get("minimapFollowArrow")
     local showAll = config and config:Get("mapShowAllAreas") and true or false
+    local samePosition = last.playerX == playerX and last.playerY == playerY
+    if not samePosition and pixelsPerUnitX and last.playerX and Client.IsMobile() then
+        local moveX = (playerX - last.playerX) * pixelsPerUnitX
+        local moveY = (playerY - last.playerY) * pixelsPerUnitY
+        samePosition = moveX * moveX + moveY * moveY
+            < MOBILE_MIN_MOVE_PIXELS * MOBILE_MIN_MOVE_PIXELS
+    end
     if not self.poolsHidden and not areasPending
         and type(now) == "number" and type(last.at) == "number"
         and now - last.at < PROJECTION_RECHECK
-        and last.playerX == playerX and last.playerY == playerY
+        and samePosition
         and last.width == width and last.height == height and last.span == span
         and last.clampEdge == clampEdge and last.shape == shape
         and last.targets == self.targets and last.followKey == followKey
@@ -1755,7 +1890,8 @@ function MinimapPins:Refresh()
     local clampEdge = not config or config:Get("minimapPinsClampEdge") ~= false
     local shape = Client.GetMinimapShape()
     if not self:ProjectionUnchanged(report.playerX, report.playerY, width, height,
-            span, clampEdge, shape, followKey, config, now) then
+            span, clampEdge, shape, followKey, config, now,
+            yards[1] * width / span, yards[2] * width / span) then
         self:Project(report.playerX, report.playerY, yards[1], yards[2], span, width, height,
             clampEdge, shape)
     end

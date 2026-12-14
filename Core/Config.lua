@@ -636,6 +636,12 @@ local defaults = {
     navigatorMobileY = false,
     mobNavigatorMobileX = false,
     mobNavigatorMobileY = false,
+
+    -- Where the player left the client's quest timer panel after holding its
+    -- title, as shares of the screen (HUD/QuestTimer.lua); false leaves it to
+    -- the client.
+    questTimerX = false,
+    questTimerY = false,
 }
 
 local function IsSafeString(value)
@@ -807,6 +813,17 @@ function Config:OnInit()
             UnrealQuestDB.mapObjectiveAreas = true
         end
         UnrealQuestDB.mapObjectiveStyleVersion = 1
+    end
+
+    -- On the mobile client the world map shows areas only by default; the
+    -- dots stay on the minimap (Map/MinimapPins.lua). Applied exactly once,
+    -- over the true an earlier version stored as its own default, so ticking
+    -- Dots again afterwards sticks.
+    if UQ.Client.IsMobile() and (type(UnrealQuestDB.mobileMapDotsVersion) ~= "number"
+        or UnrealQuestDB.mobileMapDotsVersion < 1) then
+        UnrealQuestDB.mapObjectiveDots = false
+        UnrealQuestDB.mapObjectiveAreas = true
+        UnrealQuestDB.mobileMapDotsVersion = 1
     end
 
     -- The alert's single on/off switch became one key per rank. A player who

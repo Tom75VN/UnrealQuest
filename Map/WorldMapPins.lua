@@ -3141,6 +3141,58 @@ function WorldMapPins:RefreshFocusDim()
     end
 end
 
+-- The followed quest breathes on the map, so the player finds it at a glance
+-- (user request 2026-12-14): its number markers, turn-in ring and dot rims
+-- fade out and back for as long as it is followed. Fields, not locals: this
+-- chunk is near the 200-local limit.
+WorldMapPins.FOLLOW_BLINK = { hz = 0.9, floor = 0.2, interval = 0.05 }
+
+-- A frame the reveal flash holds is its own writer; one a hover has faded
+-- keeps that fade (`dimmed`).
+function WorldMapPins:BlinkPin(pin, alpha, dimmed)
+    if not pin or pin.unrealQuestFlashActive
+        or (dimmed and not FocusRelatedQuestFrame(pin)) then
+        return
+    end
+    Client.SetWorldMapPinAlpha(pin, alpha)
+end
+
+function WorldMapPins:RunFollowBlink()
+    local now = Client.Now()
+    if not now or not Client.IsWorldMapOpen() then
+        return
+    end
+    local blink = self.FOLLOW_BLINK
+    local wave = 0.5 + 0.5 * math.cos(now * blink.hz * 6.2831853)
+    local alpha = blink.floor + (1 - blink.floor) * wave
+    local index = 1
+    local total = table.getn(self.pool)
+    while index <= total do
+        local pin = self.pool[index]
+        if pin and index <= (self.visibleCount or 0)
+            and pin.unrealQuestQuestNumberSelected then
+            pin.unrealQuestBlinking = true
+            self:BlinkPin(pin, alpha, false)
+        elseif pin and pin.unrealQuestBlinking then
+            -- Handed to another quest since: back to full.
+            pin.unrealQuestBlinking = nil
+            self:BlinkPin(pin, 1, false)
+        end
+        index = index + 1
+    end
+    local dimmed = self.focusDimApplied
+    index = 1
+    while index <= (self.followedTurnInVisibleCount or 0) do
+        self:BlinkPin(self.followedTurnInPool[index], alpha, dimmed)
+        index = index + 1
+    end
+    index = 1
+    while index <= (self.dotBorderVisibleCount or 0) do
+        self:BlinkPin(self.dotBorderPool[index], alpha, dimmed)
+        index = index + 1
+    end
+end
+
 -- ONE writer for the size of the "!" and "?" markers.
 --
 -- Three gestures can claim a marker: hovering it, hovering the patrol route of
@@ -6590,6 +6642,9 @@ function WorldMapPins:OnEnable()
     if driver then
         driver:Schedule("map.worldpins", REFRESH_INTERVAL, function()
             WorldMapPins:Refresh()
+        end)
+        driver:Schedule("map.followblink", self.FOLLOW_BLINK.interval, function()
+            WorldMapPins:RunFollowBlink()
         end)
         driver:Schedule("map.zoomfollow", 0, function()
             WorldMapPins:FollowZoomMove()

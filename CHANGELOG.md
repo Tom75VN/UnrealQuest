@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.4
+
+### Added
+
+- Chat: click a linked quest to see its details (needs UnrealQuest). Link one with Shift-click, or "Link the Quest" on mobile.
+- Quest timer: hold its title to move the panel; `/uq tracker reset` puts it back.
+
+### Changed
+
+- World map: the followed quest's markers now fade in and out so you can spot it at once.
+- Minimap: faster with many quest dots, only those around you are calculated.
+
+#### Mobile
+
+- World map: quest objectives show as areas by default; dots stay on the minimap. Tick "Dots" in the options to show them again.
+
+### Fixed
+
+#### Mobile
+
+- Minimap: with unrealUI's round map, quest areas and dots spilled past the circle.
+
 ## 0.8.3
 
 ### Added

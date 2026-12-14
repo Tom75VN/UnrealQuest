@@ -1915,6 +1915,12 @@ local function OnQuestRowClick(row, first)
         return
     end
     if Client.IsShiftKeyDown() then
+        -- With the chat input open, Shift-click links the quest instead, as
+        -- on the quest log and on items.
+        if Client.IsChatInputOpen() and quest.title then
+            Client.InsertChatText("[" .. quest.title .. "]")
+            return
+        end
         -- Toggles UnrealQuest's unlimited tracked set -- the same
         -- Tracker:Toggle call the quest log's Track/Untrack button uses
         -- (Quest/QuestLogButtons.lua), so the two surfaces can never disagree
@@ -2264,7 +2270,8 @@ function TrackerFrame:RedrawWindow(window, lines, questCount, completed, mapOwne
     -- reused the last followed quest's block and left its gold glow visible.
     local followingTop = nil
     local followingBottom = nil
-    local dotColors = Setting("mapObjectiveDots") and true or false
+    -- Mobile always draws dots on the minimap, so the legend colours stay.
+    local dotColors = (Client.IsMobile() or Setting("mapObjectiveDots")) and true or false
     -- Tracks what was drawn immediately before, so a gap can be inserted
     -- between one quest's block and the next without also pushing a quest
     -- away from the zone header that just introduced it.

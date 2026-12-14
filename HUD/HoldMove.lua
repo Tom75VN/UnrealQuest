@@ -1,7 +1,7 @@
 --[[
 UnrealQuest / HUD/HoldMove.lua
 
-Moving the two arrows by touch (user request 2026-12-10): the mobile client
+Moving HUD frames by a hold. First the two arrows by touch (user request 2026-12-10): the mobile client
 without unrealUI, with the same "Hold to move" option the quest tracker has
 (trackerMobileHoldMove, off by default). Hold an arrow, drag it, tap to finish;
 its top-left corner is saved as shares of the screen.
@@ -13,6 +13,10 @@ OnClick in the same frame (emulator 2026-12-01, unrealUI mobile/quickmove.lua;
 the arrow itself counts: never a camera drag, nor a touch on a window above it.
 The handle exists on mobile only while the option is on, and takes no touch
 otherwise. The drag follows the cursor, as Quest/MobileTracker.lua's does.
+
+A target registered with a hint of its own (HUD/QuestTimer.lua, 2026-12-12)
+needs no option and also moves on the desktop client: hold the left button,
+drag, release.
 ]]
 
 local UQ = UnrealQuest
@@ -27,6 +31,8 @@ local MAX_JUMP = 120
 local TAP_GRACE = 0.35
 local PULSE_PERIOD = 1.6
 local PULSE_LOW = 0.6
+-- How long the desktop button stays down before the frame follows.
+local PRESS_HOLD = 0.4
 
 local KEYS = { "navigatorMobileX", "navigatorMobileY",
     "mobNavigatorMobileX", "mobNavigatorMobileY" }
@@ -58,9 +64,11 @@ end
 
 -- `owner` is the arrow's module: `frame`, `shown`, and `dragging`, which stops
 -- its 20Hz placement while the finger has the frame.
-function HoldMove:Register(owner, xKey, yKey, moverName)
+-- `hint` (a function giving the finishing hint) marks a target that always
+-- moves, on either client.
+function HoldMove:Register(owner, xKey, yKey, moverName, hint)
     table.insert(self.targets, { owner = owner, xKey = xKey, yKey = yKey,
-        moverName = moverName })
+        moverName = moverName, hint = hint })
 end
 
 -- Where the player left an arrow, as TOPLEFT-from-BOTTOMLEFT offsets in the
@@ -83,24 +91,56 @@ end
 
 function HoldMove:CanMove(target)
     local owner = target.owner
-    return self:IsEnabled() and owner.frame ~= nil and owner.shown == true
+    local allowed
+    if target.hint then
+        allowed = not Client.IsUnrealUIMobileHudLocked()
+    else
+        allowed = self:IsEnabled()
+    end
+    return allowed and owner.frame ~= nil and owner.shown == true
         and Client.IsWorldMapOpen() ~= true
 end
 
 -- The handle follows the option; its scripts are what tell a hold from a tap.
 function HoldMove:Sync(target)
     local frame = target.owner.frame
-    local enabled = self:IsEnabled()
+    local enabled = target.hint ~= nil or self:IsEnabled()
     if not frame or target.handleOn == enabled then
         return
     end
     target.handleOn = enabled
     target.holdAt = nil
+    target.pressAt = nil
+    if not Client.IsMobile() then
+        Client.SetNavigatorHold(frame, enabled, function()
+            HoldMove:OnRelease(target)
+        end)
+        Client.SetObjectScript(frame.unrealQuestHandle, "OnMouseDown", function()
+            HoldMove:OnPress(target)
+        end)
+        return
+    end
     Client.SetNavigatorHold(frame, enabled, function()
         target.holdAt = Client.Now()
     end, function()
         target.holdAt = nil
     end)
+end
+
+function HoldMove:OnPress(target)
+    -- A press while a drag is still on means its release was never heard.
+    if self.move then
+        self:Finish()
+        return
+    end
+    target.pressAt = Client.Now()
+end
+
+function HoldMove:OnRelease(target)
+    target.pressAt = nil
+    if self.move and self.move.target == target then
+        self:Finish()
+    end
 end
 
 -- Every driver tick: the drag under way, else a hold that no click followed.
@@ -123,6 +163,14 @@ function HoldMove:Watch()
                 self:Begin(target, now)
             end
         end
+        if target.pressAt then
+            if Client.IsLeftMouseButtonHeld() == false or not self:CanMove(target) then
+                target.pressAt = nil
+            elseif now - target.pressAt >= PRESS_HOLD then
+                target.pressAt = nil
+                self:Begin(target, now)
+            end
+        end
         index = index + 1
     end
 end
@@ -134,7 +182,8 @@ function HoldMove:Begin(target, now)
     if not x then
         return false
     end
-    if not target.mover then
+    local touch = Client.IsMobile()
+    if touch and not target.mover then
         target.mover = Client.CreateMobileTrackerMover(target.moverName, frame,
             function() HoldMove:OnMoverTap() end)
         if not target.mover then
@@ -150,7 +199,12 @@ function HoldMove:Begin(target, now)
     self.moves = self.moves + 1
     owner.dragging = true
     Client.PlaceMobileTrackerAt(frame, x, y)
-    Client.ShowMobileTrackerMover(target.mover, UQ.L("HOLD_MOVE_ARROW_HINT"))
+    if touch then
+        Client.ShowMobileTrackerMover(target.mover,
+            target.hint and target.hint() or UQ.L("HOLD_MOVE_ARROW_HINT"))
+    else
+        self.move.press = true
+    end
     return true
 end
 
@@ -158,9 +212,10 @@ function HoldMove:Step(now)
     local move = self.move
     local owner = move.target.owner
     local frame = owner.frame
-    -- The arrow lost its target, or no finger ever dragged it.
+    -- The frame went away, no finger ever dragged it, or the button is up.
     if not owner.shown or Client.IsObjectVisible(frame) ~= true
-        or (not move.movedAt and now - move.cursorAt >= IDLE_CANCEL) then
+        or (not move.press and not move.movedAt and now - move.cursorAt >= IDLE_CANCEL)
+        or (move.press and Client.IsLeftMouseButtonHeld() == false) then
         self:Finish()
         return
     end
@@ -173,7 +228,9 @@ function HoldMove:Step(now)
     end
     local dx = x - (move.cursorX or x)
     local dy = y - (move.cursorY or y)
-    local fresh = now - move.cursorAt >= TOUCH_GAP or dx * dx + dy * dy > MAX_JUMP * MAX_JUMP
+    -- A held button is one continuous drag; only touches start over.
+    local fresh = not move.press
+        and (now - move.cursorAt >= TOUCH_GAP or dx * dx + dy * dy > MAX_JUMP * MAX_JUMP)
     move.cursorX, move.cursorY, move.cursorAt = x, y, now
     if fresh or not move.fromX then
         move.fromX, move.fromY, move.baseX, move.baseY = x, y, move.x, move.y
@@ -245,7 +302,7 @@ end
 
 function HoldMove:OnEnable()
     local driver = UQ:GetModule("Driver")
-    if not driver or not Client.IsMobile() then
+    if not driver then
         return
     end
     UQ:DeclareCapability("arrowHoldMove", "unverified",

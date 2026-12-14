@@ -1396,6 +1396,10 @@ local function ShowTracker(argument)
         tracker:ResetPosition()
         tracker.dirty = true
         tracker:Refresh()
+        local questTimer = UQ:GetModule("QuestTimer")
+        if questTimer then
+            questTimer:ResetPosition()
+        end
         Line(UQ.L("CMD_TRACKER_RESET_DONE"))
         return
     elseif command == "objectives" then
@@ -1466,6 +1470,10 @@ local function ShowTracker(argument)
         local holdMove = UQ:GetModule("HoldMove")
         if holdMove then
             holdMove:ResetPositions()
+        end
+        local questTimer = UQ:GetModule("QuestTimer")
+        if questTimer then
+            questTimer:ResetPosition()
         end
         Line(UQ.L("CMD_TRACKER_MOBILE_RESET"))
         if not Client.IsMobile() then
