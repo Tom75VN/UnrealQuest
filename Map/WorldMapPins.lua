@@ -3145,7 +3145,10 @@ end
 -- (user request 2026-12-14): its number markers, turn-in ring and dot rims
 -- fade out and back for as long as it is followed. Fields, not locals: this
 -- chunk is near the 200-local limit.
-WorldMapPins.FOLLOW_BLINK = { hz = 0.9, floor = 0.2, interval = 0.05 }
+-- On mobile it only runs long enough to find the quest, `mobileCycles` breaths
+-- from the map opening or the followed quest changing (user request
+-- 2026-12-15). A whole number of them, so it ends at full opacity.
+WorldMapPins.FOLLOW_BLINK = { hz = 0.9, floor = 0.2, interval = 0.05, mobileCycles = 4 }
 
 -- A frame the reveal flash holds is its own writer; one a hover has faded
 -- keeps that fade (`dimmed`).
@@ -3160,11 +3163,29 @@ end
 function WorldMapPins:RunFollowBlink()
     local now = Client.Now()
     if not now or not Client.IsWorldMapOpen() then
+        -- The next opening starts a new run.
+        self.followBlinkStart = nil
         return
     end
     local blink = self.FOLLOW_BLINK
-    local wave = 0.5 + 0.5 * math.cos(now * blink.hz * 6.2831853)
+    local mainQuest = MainQuest()
+    local key = mainQuest and mainQuest:Get()
+    if not self.followBlinkStart or key ~= self.followBlinkKey then
+        self.followBlinkStart = now
+        self.followBlinkKey = key
+        self.followBlinkDone = nil
+    end
+    if self.followBlinkDone then
+        return
+    end
+    local elapsed = now - self.followBlinkStart
+    local wave = 0.5 + 0.5 * math.cos(elapsed * blink.hz * 6.2831853)
     local alpha = blink.floor + (1 - blink.floor) * wave
+    if Client.IsMobile() and elapsed * blink.hz >= blink.mobileCycles then
+        -- One last pass hands every marker back at full opacity.
+        self.followBlinkDone = true
+        alpha = 1
+    end
     local index = 1
     local total = table.getn(self.pool)
     while index <= total do

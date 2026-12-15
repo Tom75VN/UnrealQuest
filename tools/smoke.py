@@ -2384,7 +2384,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.4'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.5'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -2862,6 +2862,30 @@ rt.execute("""
     dialogue:RunAction('closeInspector')
     dialogue:RunAction('reward')
 """)
+check("the mobile reward picker fits its two cards", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local prior = IsAndroidClient
+    IsAndroidClient = function() return 1 end
+    Client.ForgetSymbol('IsAndroidClient')
+    local inspector = UnrealQuestDialogueInspector
+    local content = UnrealQuestDialogueInspectorContent
+    local width, height = content:GetWidth(), content:GetHeight()
+    Client.LayMobileRewardPicker(inspector, {
+        { sellPrice = 45, selected = true }, {},
+    }, { { id = 'closeInspector' }, { id = 'reward', waiting = true } })
+    local unit = Client.QUEST_DIALOGUE_UNIT
+    local card = UnrealQuestDialogueInspectorCard1
+    local ok = math.abs(content:GetWidth() - 542 * unit) < 0.01
+        and math.abs(content:GetHeight() - 216 * unit) < 0.01
+        and card.unrealQuestPrice:IsShown()
+        and card.unrealQuestPickBorder[1]:IsShown()
+        and UnrealQuestDialogueInspectorCard2.unrealQuestPickBorder == nil
+    IsAndroidClient = prior
+    Client.ForgetSymbol('IsAndroidClient')
+    content:SetWidth(width)
+    content:SetHeight(height)
+    return ok
+end)()"""))
 check("completion without a required choice reopens a visible warning", rt.eval("""
     UnrealQuestDialogueInspector:IsShown()
         and UnrealQuestDialogueInspectorWarning:IsShown()
@@ -6141,6 +6165,8 @@ check("the flat rep list expands to ordered faction/value records, sign kept",
 end)()"""))
 check("a recorded faction id resolves to its name",
       rt.eval("UnrealQuest:GetModule('Database'):GetFactionName(529) == 'Argent Dawn'"))
+check("a faction name follows the language the row is shown in",
+      rt.eval("UnrealQuest:GetModule('Database'):GetFactionName(76, 'zhCN') == '奥格瑞玛'"))
 check("an id the faction table deliberately omits stays unnamed rather than guessed",
       rt.eval("UnrealQuest:GetModule('Database'):GetFactionName(893) == nil"))
 

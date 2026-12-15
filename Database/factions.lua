@@ -17,9 +17,9 @@
 -- falls back to showing the amount alone for an id that is not here. Fill them
 -- in from a Faction.dbc dump rather than from a guess.
 --
--- This is game data and is therefore not translated; see docs/LOCALIZATION.md.
--- A localized set may be added later as factions_<locale>, which
--- Data/Database.lua already prefers when present.
+-- These are the English names. The translated sets are
+-- Database/<locale>/factions.lua ("factions_<locale>"), which Data/Database.lua
+-- prefers for that language.
 UnrealQuestData["factions"] = {
   [21] = "Booty Bay",
   [47] = "Ironforge",

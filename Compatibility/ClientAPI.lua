@@ -18005,6 +18005,17 @@ function Client.IsChatInputOpen()
     return Client.IsObjectVisible(box)
 end
 
+-- Whether the chat input is open, read by the dialogue's key catcher: shown,
+-- not visible, so a hidden parent never makes an open input count as closed.
+-- Region:IsShown, documented; on MuMu it reads true from the "/" that opens
+-- chat until the line is sent (2026-12-15). nil when the box does not
+-- resolve.
+function Client.IsChatInputShown()
+    local box = ResolveObject("ChatFrameEditBox")
+    if not box or not Client.ReaderMethod(box, "IsShown") then return nil end
+    return Client.IsObjectShown(box)
+end
+
 -- Opens the chat input and inserts `text` at its cursor; the player sends it
 -- (SendChatMessage is protected). Callers pass plain text: no quest hyperlink
 -- is documented (GameTooltip:SetHyperlink lists item, spell and enchant
@@ -25005,10 +25016,13 @@ end
 -- (Client.KeepQuestDialogueRootsParked).
 Client.QUEST_DIALOGUE_PARK = 4000
 
+-- Asked every driver tick per concealed root: the reader is held
+-- (Client.ReaderMethod), not read off the frame each time.
 function Client.IsQuestDialogueRootParked(frame)
-    if type(frame.GetPoint) ~= "function" then return false end
+    local getPoint = Client.ReaderMethod(frame, "GetPoint")
+    if not getPoint then return false end
     local park = Client.QUEST_DIALOGUE_PARK
-    local ok, point, _, _, x, y = pcall(frame.GetPoint, frame, 1)
+    local ok, point, _, _, x, y = pcall(getPoint, frame, 1)
     return ok and point == "TOPLEFT" and x == -park and y == park
 end
 
@@ -25028,6 +25042,16 @@ function Client.ConcealQuestDialogueRoot(frame)
         end
         frame.unrealQuestDialogueConcealed = saved
     end
+    -- unrealUI's screen guard (core/screenguard.lua) pulls every shown stock
+    -- window back on screen on a 0.25 s sweep unless it carries
+    -- uuiScreenGuardOff, its "parked on purpose" mark. Without it the two
+    -- addons moved this root back and forth about four times a second, and
+    -- each move relaid the client's window: 60 -> 11 FPS with the card up
+    -- (MuMu, 2026-12-15; SetPoint callers traced to screenguard Sweep). Set
+    -- on every call, i.e. every driver tick while suppressed: unrealUI's
+    -- mobile dialog clears it when it stands down for this one
+    -- (mobile/dialog.lua StandDown). Addon integration, not a client API.
+    if not frame.uuiScreenGuardOff then frame.uuiScreenGuardOff = true end
     if Client.IsQuestDialogueRootParked(frame) then return end
     if type(frame.SetScale) == "function" then pcall(frame.SetScale, frame, 1) end
     if type(frame.SetClampedToScreen) == "function" then
@@ -25062,6 +25086,8 @@ function Client.RevealQuestDialogueRoot(frame)
     local saved = frame and frame.unrealQuestDialogueConcealed
     if not saved then return end
     frame.unrealQuestDialogueConcealed = nil
+    -- Back on screen: unrealUI's screen guard may keep it there again.
+    frame.uuiScreenGuardOff = nil
     local point = saved.point
     if point then
         Client.AnchorObject(frame, point[1], point[2] or ResolveObject("UIParent"),
@@ -25172,6 +25198,12 @@ end
 -- already. `units` gates the restore: a frame whose unit has gone since is
 -- left hidden for its owner to bring back, not shown empty.
 --
+-- The chat input is never hidden: chat opens through its key binding with the
+-- card up ("/" and Enter pass the key catcher here), and a hidden input left
+-- every following key to the card, where a space pressed Accept or Complete
+-- (MuMu, 2026-12-15). Open, it stays on screen and takes the keys
+-- (Client.IsChatInputShown releases the catcher).
+--
 -- Built and kept in functions of their own: the file's main chunk is at the
 -- 200-local limit, which even a do-block's locals count against.
 Client.QUEST_DIALOGUE_HIDDEN_FRAMES = (function()
@@ -25179,7 +25211,7 @@ Client.QUEST_DIALOGUE_HIDDEN_FRAMES = (function()
         "PlayerFrame", "TargetFrame", "TargetofTargetFrame", "PetFrame", "ComboFrame",
         "MainMenuBar", "MultiBarBottomLeft", "MultiBarBottomRight", "MultiBarLeft",
         "MultiBarRight", "ShapeshiftBarFrame", "PetActionBarFrame", "BonusActionBarFrame",
-        "MinimapCluster", "QuestWatchFrame", "ChatFrameMenuButton", "ChatFrameEditBox",
+        "MinimapCluster", "QuestWatchFrame", "ChatFrameMenuButton",
     }
     local unrealUI = {
         "UnrealUIUnitPlayer", "UnrealUIUnitTarget", "UnrealUIUnitTargetTarget",
@@ -30048,6 +30080,7 @@ function Client.CreateQuestDialogueFrame()
                 Client.SizeQuestDialogue(parchment, 720, 400)
                 Client.AnchorQuestDialogue(parchment, "CENTER", content, "CENTER", 0, 0)
                 Client.AddQuestDialogueSkin(frame, "parchment", parchment)
+                content.unrealQuestFill = parchment
             end
             local cine = Client.QUEST_DIALOGUE_HORDE_LIGHT
             Client.SkinQuestDialogueParchment(content, cine.INSPECTOR_SLICE,
@@ -30218,7 +30251,9 @@ function Client.CreateQuestDialogueFrame()
             local index = 1
             while index <= table.getn(cards) do
                 local card = cards[index]
+                -- No focus highlight on touch: it read as a picked reward.
                 local focused = index == slot and card.unrealQuestEnabled
+                    and not Client.IsMobile()
                     and Client.IsObjectShown(card)
                 card.unrealQuestFocused = focused and true or nil
                 if card.unrealQuestHover then
@@ -30497,6 +30532,11 @@ function Client.CreateQuestDialogueKeyCatcher(frame)
     end
     if type(keys.EnableMouse) == "function" then pcall(keys.EnableMouse, keys, false) end
     Client.SetObjectScript(keys, "OnKeyDown", function(first)
+        -- A key typed into the chat input still reached the catcher: spaces
+        -- in a typed command chose a greeting row and then pressed Complete
+        -- (quest turned in by accident, MuMu 2026-12-15). Keys are never the
+        -- card's while chat is open; the dialogue's poll also lets go.
+        if Client.IsChatInputShown() == true then return end
         local key = type(first) == "string" and first or nil
         if not key then
             local legacyOk, legacy = pcall(getglobal, "arg1")
@@ -33084,6 +33124,148 @@ function Client.ShowQuestDialogueChoiceRequired(frame)
     return true
 end
 
+-- The mobile reward picker (user request): a panel no larger than its rewards,
+-- in the middle of a darkened screen, with large touch cards (icon, name, gear
+-- advice, vendor price), a gold border on the picked one and two large buttons.
+-- The desktop inspector keeps its fixed 720 x 400 grid. Card units.
+Client.QUEST_DIALOGUE_PICKER = {
+    CARD_HEIGHT = 74, GAP = 10, PAD = 16, HEADER = 58, FOOTER = 84,
+    MIN_WIDTH = 440, WIDTHS = { 300, 250, 226 }, ICON = 48, TEXT_LEFT = 66,
+}
+
+function Client.SetMobileRewardBorder(card, shown)
+    local edges = card.unrealQuestPickBorder
+    if not edges then
+        if not shown or type(card.CreateTexture) ~= "function" then return end
+        edges = {}
+        local thick = 2 * Client.QUEST_DIALOGUE_UNIT
+        local sides = { { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" },
+            { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }
+        local side = 1
+        while side <= 4 do
+            local ok, edge = pcall(card.CreateTexture, card, nil, "OVERLAY")
+            if ok and edge then
+                pcall(edge.SetTexture, edge, 1, 0.80, 0.22, 1)
+                Client.AnchorObject(edge, sides[side][1], card, sides[side][1], 0, 0)
+                pcall(edge.SetPoint, edge, sides[side][2], card, sides[side][2], 0, 0)
+                if side <= 2 then pcall(edge.SetHeight, edge, thick)
+                else pcall(edge.SetWidth, edge, thick) end
+                table.insert(edges, edge)
+            end
+            side = side + 1
+        end
+        card.unrealQuestPickBorder = edges
+    end
+    local index = 1
+    while index <= table.getn(edges) do
+        if shown then Client.ShowObject(edges[index])
+        else Client.HideObject(edges[index]) end
+        index = index + 1
+    end
+end
+
+function Client.LayMobileRewardPicker(inspector, cards, actions)
+    local content = inspector.unrealQuestContent
+    local buttons = inspector.unrealQuestCards or {}
+    if not content then return false end
+    local spec = Client.QUEST_DIALOGUE_PICKER
+    local count = table.getn(cards)
+    if count > table.getn(buttons) then count = table.getn(buttons) end
+    local columns = 2
+    if count <= 1 then columns = 1 elseif count > 6 then columns = 3 end
+    local cardWidth = spec.WIDTHS[columns]
+    local rows = math.floor((count + columns - 1) / columns)
+    local grid = columns * cardWidth + (columns - 1) * spec.GAP
+    local width = math.max(spec.MIN_WIDTH, grid + 2 * spec.PAD)
+    local height = spec.HEADER + rows * spec.CARD_HEIGHT
+        + (rows - 1) * spec.GAP + spec.FOOTER
+
+    if inspector.unrealQuestDim then
+        pcall(inspector.unrealQuestDim.SetTexture, inspector.unrealQuestDim,
+            0.010, 0.008, 0.006, 0.75)
+    end
+    Client.SizeQuestDialogue(content, width, height)
+    Client.AnchorQuestDialogue(content, "CENTER", inspector, "CENTER", 0, 0)
+    if content.unrealQuestFill then
+        Client.SizeQuestDialogue(content.unrealQuestFill, width, height)
+    end
+    if inspector.unrealQuestTitle then
+        Client.SizeQuestDialogue(inspector.unrealQuestTitle, width - 2 * spec.PAD, 28)
+        Client.AnchorQuestDialogue(inspector.unrealQuestTitle, "TOP", content, "TOP", 0, -14)
+    end
+    if inspector.unrealQuestPage then
+        Client.AnchorQuestDialogue(inspector.unrealQuestPage, "TOP", content, "TOP", 0, -40)
+    end
+    if inspector.unrealQuestWarning then
+        Client.SizeQuestDialogue(inspector.unrealQuestWarning, width - 2 * spec.PAD, 20)
+        Client.AnchorQuestDialogue(inspector.unrealQuestWarning, "BOTTOM", content,
+            "BOTTOM", 0, 58)
+    end
+
+    local unit = Client.QUEST_DIALOGUE_UNIT
+    local textWidth = cardWidth - spec.TEXT_LEFT - 8
+    local left = (width - grid) / 2
+    local index = 1
+    while index <= count do
+        local card, data = buttons[index], cards[index]
+        local row = math.floor((index - 1) / columns)
+        local column = (index - 1) - row * columns
+        Client.SizeQuestDialogue(card, cardWidth, spec.CARD_HEIGHT)
+        Client.AnchorQuestDialogue(card, "TOPLEFT", content, "TOPLEFT",
+            left + column * (cardWidth + spec.GAP),
+            -(spec.HEADER + row * (spec.CARD_HEIGHT + spec.GAP)))
+        if card.unrealQuestIcon then
+            Client.SizeQuestDialogue(card.unrealQuestIcon, spec.ICON, spec.ICON)
+            Client.AnchorQuestDialogue(card.unrealQuestIcon, "LEFT", card, "LEFT", 9, 0)
+        end
+        if card.unrealQuestLabel then
+            Client.SizeQuestDialogue(card.unrealQuestLabel, textWidth, 22)
+            Client.AnchorQuestDialogue(card.unrealQuestLabel, "TOPLEFT", card, "TOPLEFT",
+                spec.TEXT_LEFT, -8)
+        end
+        if card.unrealQuestMeta then
+            Client.SizeQuestDialogue(card.unrealQuestMeta, textWidth, 16)
+            Client.AnchorQuestDialogue(card.unrealQuestMeta, "BOTTOMLEFT", card,
+                "BOTTOMLEFT", spec.TEXT_LEFT, 27)
+        end
+        if not card.unrealQuestPrice and data.sellPrice then
+            card.unrealQuestPrice = Client.CreateQuestDialogueCoins(card)
+        end
+        if card.unrealQuestPrice
+            and Client.SetQuestDialogueCoins(card.unrealQuestPrice, data.sellPrice,
+                11, { 1, 1, 1 }) > 0 then
+            Client.AnchorObject(card.unrealQuestPrice, "LEFT", card, "BOTTOMLEFT",
+                spec.TEXT_LEFT * unit, 15 * unit)
+        end
+        -- The border says which is picked; the glow sat off the larger icon.
+        if card.unrealQuestGlow then Client.HideObject(card.unrealQuestGlow) end
+        Client.SetMobileRewardBorder(card, data.selected and true or false)
+        index = index + 1
+    end
+
+    local actionButtons = inspector.unrealQuestActions or {}
+    local total = table.getn(actions)
+    local buttonWidth = total > 2 and 120 or 170
+    local pitch = buttonWidth + 12
+    index = 1
+    while index <= total and actionButtons[index] do
+        local button = actionButtons[index]
+        Client.SizeQuestDialogue(button, buttonWidth, 40)
+        Client.AnchorQuestDialogue(button, "BOTTOM", content, "BOTTOM",
+            (index - 1) * pitch - (total - 1) * pitch / 2, 12)
+        local label = button.unrealQuestLabel
+        if label and type(label.SetTextColor) == "function" then
+            if actions[index].waiting then
+                pcall(label.SetTextColor, label, 0.48, 0.44, 0.36)
+            else
+                pcall(label.SetTextColor, label, 0.92, 0.76, 0.32)
+            end
+        end
+        index = index + 1
+    end
+    return true
+end
+
 function Client.RenderQuestDialogueInspector(frame, view, rowCallback, actionCallback)
     local inspector = frame and frame.unrealQuestInspector
     if not inspector then return false end
@@ -33095,7 +33277,7 @@ function Client.RenderQuestDialogueInspector(frame, view, rowCallback, actionCal
     Client.LayoutQuestDialogue(frame)
     if inspector.unrealQuestTitle and type(inspector.unrealQuestTitle.SetText) == "function" then
         pcall(inspector.unrealQuestTitle.SetText, inspector.unrealQuestTitle,
-            UQ.L("DIALOGUE_CHOOSE_REWARD"))
+            view.inspectorTitle or UQ.L("DIALOGUE_CHOOSE_REWARD"))
     end
     if inspector.unrealQuestPage and type(inspector.unrealQuestPage.SetText) == "function" then
         if (view.inspectorPageCount or 1) > 1 then
@@ -33219,6 +33401,9 @@ function Client.RenderQuestDialogueInspector(frame, view, rowCallback, actionCal
             Client.HideObject(button)
         end
         index = index + 1
+    end
+    if Client.IsMobile() then
+        Client.LayMobileRewardPicker(inspector, cards, actionViews)
     end
     if not Client.IsObjectShown(inspector) then
         inspector.unrealQuestAnimationStart = Client.Now() or 0

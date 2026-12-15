@@ -2,7 +2,7 @@
 ## Title: |cffffffffUnreal|cfff5ae0a Quest
 ## Notes: Quest helper for the Unreal Azeroth client. A movable quest tracker and service-NPC selector, current-zone world-map pins, minimap pins, quest tracking and entity tooltips. A quest navigator arc and arrow point the way to the quest you are following, and a second one to a tracked creature - see docs/HUD-NAVIGATOR.md.
 ## Author: Thomas
-## Version: 0.8.4
+## Version: 0.8.5
 ## X-License: MIT. Bundled world data from pfQuest (MIT), sourced from VMaNGOS. See LICENSE.
 ## SavedVariables: UnrealQuestDB
 ## SavedVariablesPerCharacter: UnrealQuestCharDB
@@ -39,24 +39,28 @@ Database\esES\objects.lua
 Database\esES\items.lua
 Database\esES\quests.lua
 Database\esES\professions.lua
+Database\esES\factions.lua
 Database\frFR\zones.lua
 Database\frFR\units.lua
 Database\frFR\objects.lua
 Database\frFR\items.lua
 Database\frFR\quests.lua
 Database\frFR\professions.lua
+Database\frFR\factions.lua
 Database\ruRU\zones.lua
 Database\ruRU\units.lua
 Database\ruRU\objects.lua
 Database\ruRU\items.lua
 Database\ruRU\quests.lua
 Database\ruRU\professions.lua
+Database\ruRU\factions.lua
 Database\zhCN\zones.lua
 Database\zhCN\units.lua
 Database\zhCN\objects.lua
 Database\zhCN\items.lua
 Database\zhCN\quests.lua
 Database\zhCN\professions.lua
+Database\zhCN\factions.lua
 
 Core\Namespace.lua
 Compatibility\ClientAPI.lua

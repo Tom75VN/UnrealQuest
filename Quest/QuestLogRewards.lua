@@ -147,7 +147,7 @@ local function AddReputationLines(lines, database, questId, language)
         local reward = rewards[index]
         local amount = reward.value
         local signed = amount > 0 and ("+" .. tostring(amount)) or tostring(amount)
-        local name = database:GetFactionName(reward.faction)
+        local name = database:GetFactionName(reward.faction, language)
         local text, valueText
         local white = WHITE_VALUE .. signed .. "|r"
         if name then

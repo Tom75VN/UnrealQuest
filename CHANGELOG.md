@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.5
+
+### Changed
+
+#### Mobile
+
+- Quest dialogue: new reward picker with large cards, vendor prices and a clear selection.
+- World map: the followed quest's markers stop fading after a few seconds.
+
+### Fixed
+
+- Quest dialogue: typing in chat with the card open could accept or complete the quest.
+- Quest dialogue: a reward could not be picked on the first turn-in page.
+- Quest rewards: faction names on reputation rows are now translated.
+
+#### Mobile
+
+- With unrealUI, Quest dialogue: the frame rate dropped sharply while the card was open.
+
 ## 0.8.4
 
 ### Added

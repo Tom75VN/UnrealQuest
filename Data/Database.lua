@@ -727,18 +727,16 @@ end
 -- "what is 529 called". An optional Database/factions.lua may supply the
 -- names, per locale like every other text table; without it callers render
 -- the amount on its own rather than inventing a label.
-function Database:GetFactionName(factionId)
+-- `language` is the one the row is presented in; the client locale without it.
+function Database:GetFactionName(factionId, language)
     if not db or type(factionId) ~= "number" then
         return nil
     end
-    local names = LocaleTable("factions")
-    if type(names) ~= "table" then
-        names = db.factions
+    local names = TextTable("factions", language or locale)
+    local name = type(names) == "table" and names[factionId] or nil
+    if not name and type(db.factions) == "table" then
+        name = db.factions[factionId]
     end
-    if type(names) ~= "table" then
-        return nil
-    end
-    local name = names[factionId]
     if type(name) == "table" then
         name = name.T or name.N
     end

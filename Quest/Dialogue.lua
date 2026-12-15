@@ -508,7 +508,11 @@ end
 local function ItemRow(item, enabled, selectedChoice, database, language, mark)
     local name = ItemName(database, language, item.name)
     if item.count and item.count > 1 then name = name .. "  x" .. tostring(item.count) end
+    -- The mobile reward picker writes each stack's vendor price on its card.
+    local price = Client.IsMobile() and database
+        and database:GetItemSellPriceByName(item.name) or nil
     return {
+        sellPrice = price and price * (item.count or 1) or nil,
         text = name,
         icon = item.texture,
         enabled = enabled and true or false,
@@ -739,11 +743,20 @@ local function BuildTurnIn(liveTitle, database, language, completable)
     local gear = UQ:GetModule("GearAdvisor")
     local marks = logIndex and gear and gear.GetQuestLogMarks
         and gear:GetQuestLogMarks(logIndex) or nil
+    -- The client takes the pick on the next page only, but the choices are
+    -- already shown here: a click is remembered by the item's name and applied
+    -- there (BuildView). Never by index, the two lists are read apart.
+    local picked = Dialogue.pickedReward
     local function Copy(source, target, withMarks)
         local index = 1
         while source and index <= table.getn(source) do
             local item = source[index]
+            local pickable = withMarks and completable and item.name
             table.insert(target, {
+                payload = pickable and { kind = "progressChoice",
+                    title = liveTitle, name = item.name } or nil,
+                selected = pickable and picked ~= nil and picked.title == liveTitle
+                    and picked.name == item.name or nil,
                 name = ItemName(database, language, item.name),
                 texture = item.texture, count = item.count,
                 kind = item.kind, index = item.index,
@@ -1041,6 +1054,18 @@ local function BuildView(mode)
             local gear = UQ:GetModule("GearAdvisor")
             local marks = gear and gear.GetDialogueMarks
                 and gear:GetDialogueMarks(choices, rewards) or nil
+            -- A reward picked on the progress page (BuildTurnIn).
+            local picked = Dialogue.pickedReward
+            if Dialogue.selectedChoice < 1 and picked and picked.title == liveTitle then
+                local at = 1
+                while at <= table.getn(choices) do
+                    if choices[at].name == picked.name then
+                        Dialogue.selectedChoice = choices[at].index
+                        break
+                    end
+                    at = at + 1
+                end
+            end
             view.turnIn = BuildRewardPanel(database, language, choices, rewards,
                 marks, true, Dialogue.selectedChoice)
             local spell = Client.GetQuestDialogueRewardSpell()
@@ -1068,15 +1093,17 @@ local function BuildView(mode)
                 })
             end
             local totalCards = table.getn(inspectorCards)
-            local pageCount = math.ceil(totalCards / INSPECTOR_PAGE_SIZE)
+            -- The mobile picker's cards are larger: three rows of three.
+            local pageSize = Client.IsMobile() and 9 or INSPECTOR_PAGE_SIZE
+            local pageCount = math.ceil(totalCards / pageSize)
             if pageCount < 1 then pageCount = 1 end
             if Dialogue.inspectorPage < 1 then Dialogue.inspectorPage = 1 end
             if Dialogue.inspectorPage > pageCount then Dialogue.inspectorPage = pageCount end
             view.inspectorPageIndex = Dialogue.inspectorPage
             view.inspectorPageCount = pageCount
             view.inspectorCards = {}
-            local firstCard = (Dialogue.inspectorPage - 1) * INSPECTOR_PAGE_SIZE + 1
-            local lastCard = firstCard + INSPECTOR_PAGE_SIZE - 1
+            local firstCard = (Dialogue.inspectorPage - 1) * pageSize + 1
+            local lastCard = firstCard + pageSize - 1
             if lastCard > totalCards then lastCard = totalCards end
             index = firstCard
             while index <= lastCard do
@@ -1097,7 +1124,11 @@ local function BuildView(mode)
                     id = "nextInspectorPage", text = UQ.L("DIALOGUE_CONTINUE") })
             end
             table.insert(view.inspectorActions, {
-                id = "reward", text = UQ.L("DIALOGUE_COMPLETE") })
+                id = "reward", text = UQ.L("DIALOGUE_COMPLETE"),
+                -- Greyed on mobile until a reward is picked.
+                waiting = table.getn(choices) > 1 and Dialogue.selectedChoice < 1 })
+            view.inspectorTitle = UQ.L(table.getn(choices) > 0
+                and "DIALOGUE_CHOOSE_REWARD" or "DIALOGUE_REWARDS")
             SetClickActions(view, "reward")
             -- Handing the quest in takes the Complete button or Space, never
             -- a click elsewhere on the card: a stray click after picking a
@@ -1284,12 +1315,14 @@ local function HoldSpaceBinding(held)
     end
 end
 
--- The key catcher holds the keyboard exactly while the card is up; the
--- card's OnHide also lets go at once. Space's binding comes back on the
--- poll after the card closes, so never inside the press that closed it.
+-- The key catcher holds the keyboard exactly while the card is up and the
+-- chat input is closed (typed text belongs to chat); the card's OnHide also
+-- lets go at once. Space's binding comes back on the poll after the card
+-- closes, so never inside the press that closed it.
 function Dialogue:SyncKeyboard()
     local wanted = KeyboardWanted() and self.mode ~= nil
         and Client.IsObjectShown(self.frame)
+        and Client.IsChatInputShown() ~= true
     Client.SetQuestDialogueKeyboard(self.frame, wanted)
     HoldSpaceBinding(wanted)
 end
@@ -1358,6 +1391,12 @@ function Dialogue:SelectRow(payload)
     if type(payload) ~= "table" then return end
     local driver = UQ:GetModule("Driver")
     if driver and driver.Trace then driver:Trace("row:" .. tostring(payload.kind), 3) end
+    if payload.kind == "progressChoice" then
+        self.pickedReward = { title = payload.title, name = payload.name }
+        self.lastSignature = nil
+        self:Refresh()
+        return
+    end
     if payload.kind == "rewardChoice" then
         self.selectedChoice = payload.index or 0
         self.lastSignature = nil
@@ -1431,6 +1470,7 @@ function Dialogue:RunAction(action, fromClick)
         local index = self.selectedChoice
         if table.getn(choices) == 1 and index < 1 then index = 1 end
         Client.RunQuestDialogueAction("reward", index)
+        self.pickedReward = nil
         self.closed = true
         self.modeHint = nil
         self:Hide(false)
