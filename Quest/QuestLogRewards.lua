@@ -209,7 +209,17 @@ function QuestLogRewards:GetGiverLines()
     return BuildLines(Database(), ResolveGiverQuestId(), true)
 end
 
+-- The experience and reputation rows of one quest on a surface the addon draws
+-- itself with its own colours (the mobile journal), so no parchment ink.
+-- nil when the option is off, the quest is unmatched, or it records no reward.
+function QuestLogRewards:GetLinesForQuest(questId)
+    local config = Config()
+    if config and config:Get("questLogRewards") == false then return nil end
+    return BuildLines(Database(), questId, false)
+end
+
 local function ClearAll()
+    Client.SetMobileRewardStrip(nil)
     Client.SetQuestLogRewardMoney(false)
     Client.SetQuestRewardSummary("log", nil)
     local index = 1
@@ -255,6 +265,11 @@ function QuestLogRewards:Refresh()
         Client.SetQuestRewardSummary(GIVER_SURFACES[index], giverLines)
         index = index + 1
     end
+    -- The mobile quest window is drawn natively and shows nothing the addon
+    -- puts on its frames: its rows go in a strip under it
+    -- (Client.SetMobileRewardStrip). Immersive dialogue draws its own.
+    local immersive = not config or config:Get("immersiveDialogue") ~= false
+    Client.SetMobileRewardStrip(not immersive and giverLines or nil)
 end
 
 function QuestLogRewards:OnInit()

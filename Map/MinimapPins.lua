@@ -143,6 +143,22 @@ local DOT_BORDER_PADDING = 4
 -- dot; here only the new pool moves, so nothing already measured changes
 -- level, and 119 is still far above Minimap's own children at 3-4.
 local DOT_BORDER_LEVEL_BOOST = -1
+-- The "this object is in front of you" ring (World/QuestObjectDetect.lua says
+-- which object the client offers; the nearest known spawn of that name is the
+-- dot that gets it). A bright cyan the gold followed rim and the quest colours
+-- never use, 5px wider on each side than the dot, one level below the gold rim
+-- so both can show on the same dot, and pulsing so it reads as "live".
+local DETECT_RED = 0.35
+local DETECT_GREEN = 0.95
+local DETECT_BLUE = 1
+local DETECT_PADDING = 10
+local DETECT_LEVEL_BOOST = -2
+local DETECT_PULSE_SPEED = 6
+local DETECT_MIN_ALPHA = 0.55
+-- How far from the player a known spawn may be and still be "the" object the
+-- client is offering. Interact range is a few yards; the rest is slack for the
+-- one-yard position steps and the database's own placement error.
+local DETECT_MAX_YARDS = 25
 -- The bundled available-quest "!" is 19x32. Keep the existing 12px minimap
 -- height while preserving that source ratio.
 local GIVER_ICON_HEIGHT = 12
@@ -374,6 +390,7 @@ function MinimapPins:HideAll()
     self.giverVisible = HidePoolFrom(self.giverPool, 1)
     self.turnInVisible = HidePoolFrom(self.turnInPool, 1)
     self:HideFollowArrow()
+    self:HideDetectBorder()
 end
 
 local function AppendTooltipBlock(lines, block)
@@ -864,6 +881,73 @@ function MinimapPins:GetObjectiveBorder(index)
     return border
 end
 
+-- The one detected-object ring. A single frame: only the nearest spawn of the
+-- object on offer wears it. Mouse-disabled like every rim.
+function MinimapPins:GetDetectBorder()
+    local border = self.detectBorder
+    if border then
+        return border
+    end
+    border = Client.CreateMinimapPin("ObjectDetectBorder",
+        self:GetObjectiveDotSize() + DETECT_PADDING,
+        DETECT_RED, DETECT_GREEN, DETECT_BLUE)
+    if border then
+        self.detectBorder = border
+        Client.HideObject(border)
+        Client.SetMinimapPinTexture(border, Client.FOLLOWED_QUEST_DOT_BORDER_TEXTURE)
+        Client.SetMinimapPinColor(border, DETECT_RED, DETECT_GREEN, DETECT_BLUE)
+        Client.SetMinimapPinMouseEnabled(border, false)
+        Client.SetMinimapPinLevelBoost(border, DETECT_LEVEL_BOOST)
+    end
+    return border
+end
+
+function MinimapPins:HideDetectBorder()
+    if self.detectBorder then
+        Client.HideObject(self.detectBorder)
+    end
+    self.detectDrawn = false
+end
+
+-- The known spawn the client's "nearest interactable" most likely is: among the
+-- targets in view whose object names include the detected one, the closest to
+-- the player, within DETECT_MAX_YARDS. nil when none qualifies.
+local function FindDetectedTarget(nearby, total, playerYardX, playerYardY, detectKey)
+    local best, bestDistance
+    local limit = DETECT_MAX_YARDS * DETECT_MAX_YARDS
+    local index = 1
+    while index <= total do
+        local target = nearby[index]
+        if target.kind == "objective" and target.objectKeys
+            and target.objectKeys[detectKey] then
+            local deltaX = target.yardX - playerYardX
+            local deltaY = target.yardY - playerYardY
+            local distance = deltaX * deltaX + deltaY * deltaY
+            if distance <= limit and (not bestDistance or distance < bestDistance) then
+                best, bestDistance = target, distance
+            end
+        end
+        index = index + 1
+    end
+    return best
+end
+
+-- Remembers, on a target, the folded name of every object source at its point,
+-- so a detected object can be matched to the dot without another lookup.
+local function AddObjectKey(target, location, database)
+    if location.sourceType ~= "object" or type(location.sourceId) ~= "number" then
+        return
+    end
+    local key = UQ.NameKey(database:GetObjectName(location.sourceId))
+    if not key then
+        return
+    end
+    if not target.objectKeys then
+        target.objectKeys = {}
+    end
+    target.objectKeys[key] = true
+end
+
 function MinimapPins:GetGiverPin(index)
     local pin = self.giverPool[index]
     if pin then
@@ -1060,6 +1144,7 @@ function MinimapPins:BuildTargets(areaId, widthYards, heightYards, config)
                             existing.questSet[quest] = true
                             table.insert(existing.quests, quest)
                         end
+                        AddObjectKey(existing, location, database)
                     else
                         local target = {
                             kind = "objective",
@@ -1073,6 +1158,7 @@ function MinimapPins:BuildTargets(areaId, widthYards, heightYards, config)
                             green = questGreen,
                             blue = questBlue,
                         }
+                        AddObjectKey(target, location, database)
                         objectiveSeen[locationKey] = target
                         table.insert(targets, target)
                     end
@@ -1457,6 +1543,15 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
 
     local nearby, total = self:CollectNearbyTargets(playerYardX, playerYardY,
         width / 2 / pixelsPerYard, height / 2 / pixelsPerYard)
+    -- The spawn the client's nearest interactable object most likely is, when
+    -- its name is one a quest wants. Found once per pass, and only while the
+    -- client actually offers an object.
+    local detectedTarget
+    local detectDrawn = false
+    if self.detectKey then
+        detectedTarget = FindDetectedTarget(nearby, total, playerYardX, playerYardY,
+            self.detectKey)
+    end
     local index = 1
     while index <= total do
         local target = nearby[index]
@@ -1488,6 +1583,7 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
                     half = targetDotSize / 2
                     Client.SetMinimapPinSize(pin, targetDotSize, targetDotSize)
                     pin.unrealQuestObjectiveQuests = target.quests
+                    pin.unrealQuestDotSize = targetDotSize
                     pin.unrealQuestGiver = nil
                     pin.unrealQuestAvailableQuestIds = nil
                     pin.unrealQuestTurnIn = nil
@@ -1585,6 +1681,26 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
                                 end
                             end
                         end
+                        if target == detectedTarget then
+                            local ring = self:GetDetectBorder()
+                            if ring then
+                                local pulse = 1
+                                local clock = Client.Now()
+                                if clock then
+                                    pulse = DETECT_MIN_ALPHA + (1 - DETECT_MIN_ALPHA)
+                                        * (0.5 + 0.5 * math.sin(clock * DETECT_PULSE_SPEED))
+                                end
+                                Client.SetMinimapPinSize(ring,
+                                    pin.unrealQuestDotSize + DETECT_PADDING,
+                                    pin.unrealQuestDotSize + DETECT_PADDING)
+                                Client.SetMinimapPinAlpha(ring, alpha * pulse)
+                                if Client.PositionMinimapPin(ring, offsetX, offsetY) then
+                                    detectDrawn = true
+                                else
+                                    Client.HideObject(ring)
+                                end
+                            end
+                        end
                         objectiveIndex = objectiveIndex + 1
                     elseif target.kind == "giver" then
                         giverIndex = giverIndex + 1
@@ -1606,6 +1722,11 @@ function MinimapPins:Project(playerX, playerY, widthYards, heightYards, span, wi
         objectiveBorderIndex, self.objectiveBorderVisible)
     self.giverVisible = HidePoolFrom(self.giverPool, giverIndex, self.giverVisible)
     self.turnInVisible = HidePoolFrom(self.turnInPool, turnInIndex, self.turnInVisible)
+    if not detectDrawn then
+        self:HideDetectBorder()
+    end
+    -- A pulsing ring is re-placed every pass (ProjectionUnchanged).
+    self.detectDrawn = detectDrawn
     self.poolsHidden = false
     self.clampedCount = clamped
     self.pinFailures = failures
@@ -1658,7 +1779,8 @@ function MinimapPins:ProjectionUnchanged(playerX, playerY, width, height, span,
         samePosition = moveX * moveX + moveY * moveY
             < MOBILE_MIN_MOVE_PIXELS * MOBILE_MIN_MOVE_PIXELS
     end
-    if not self.poolsHidden and not areasPending
+    if not self.poolsHidden and not areasPending and not self.detectDrawn
+        and last.detectKey == self.detectKey
         and type(now) == "number" and type(last.at) == "number"
         and now - last.at < PROJECTION_RECHECK
         and samePosition
@@ -1678,6 +1800,7 @@ function MinimapPins:ProjectionUnchanged(playerX, playerY, width, height, span,
     last.hoverQuestKey, last.focusPin = self.hoverQuestKey, self.focusPin
     last.focusActive, last.dotScale = self.focusActive, dotScale
     last.followArrow, last.showAll = followArrow, showAll
+    last.detectKey = self.detectKey
     return false
 end
 
@@ -1889,6 +2012,10 @@ function MinimapPins:Refresh()
 
     local clampEdge = not config or config:Get("minimapPinsClampEdge") ~= false
     local shape = Client.GetMinimapShape()
+    -- Which object the client offers right now (nil for none): a change
+    -- re-projects even when the player stands still.
+    local detector = UQ:GetModule("QuestObjectDetect")
+    self.detectKey = detector and detector:GetKey() or nil
     if not self:ProjectionUnchanged(report.playerX, report.playerY, width, height,
             span, clampEdge, shape, followKey, config, now,
             yards[1] * width / span, yards[2] * width / span) then
@@ -1943,6 +2070,7 @@ function MinimapPins:GetStatus()
         turnIns = self.turnInVisible,
         clamped = self.clampedCount,
         followArrow = self.followArrowVisible and true or false,
+        detectedObject = self.detectDrawn and true or false,
         pinFailures = self.pinFailures,
         pinClicks = self.clickCount or 0,
         rebuilds = self.rebuildCount,

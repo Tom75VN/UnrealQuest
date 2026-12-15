@@ -1025,8 +1025,27 @@ function MobileJournal:BuildBlocks(quest, detail)
     local choices = rewards and rewards.choices or {}
     local items = rewards and rewards.rewards or {}
     local money = rewards and rewards.money or 0
-    if table.getn(choices) > 0 or table.getn(items) > 0 or money > 0 then
+    -- Experience and reputation come from the bundled data (QuestLogRewards);
+    -- the client reports neither. Nothing for an unmatched quest.
+    local rewardRows = UQ:GetModule("QuestLogRewards")
+    local standing = rewardRows and rewardRows:GetLinesForQuest(quest.questId) or nil
+    if table.getn(choices) > 0 or table.getn(items) > 0 or money > 0 or standing then
         AddBlock(blocks, "heading", { text = UQ.L("MOBILE_JOURNAL_REWARDS"), gap = 26 })
+        -- Experience and reputation right under the heading, two to a row
+        -- like the items (text only: no icon, no tooltip).
+        local entry = 1
+        local standingRow = nil
+        while standing and standing[entry] do
+            if not standingRow or table.getn(standingRow.items) == REWARD_COLUMNS then
+                standingRow = { items = {}, gap = entry == 1 and 8 or 2, standing = true }
+                AddBlock(blocks, "reward", standingRow)
+            end
+            table.insert(standingRow.items, {
+                name = standing[entry].text, standing = true,
+                rgb = { standing[entry].r, standing[entry].g, standing[entry].b },
+            })
+            entry = entry + 1
+        end
         -- GearAdvisor's arrow and coin on the choices, its arrow on the
         -- guaranteed gear (MobileJournal:Refresh).
         local marks = detail and detail.marks
@@ -1494,21 +1513,25 @@ function MobileJournal:FillBlock(widget, block, width)
             local cell = widget.cells[column]
             local item = block.items[column]
             if item and cell.holder then
-                local text = item.name
-                if type(item.count) == "number" and item.count > 1 then
-                    text = text .. "  x" .. item.count
+                if item.standing then
+                    Fit(cell.label, item.name, spec.REWARD_SIZE, block.columnWidth, item.rgb)
+                else
+                    local text = item.name
+                    if type(item.count) == "number" and item.count > 1 then
+                        text = text .. "  x" .. item.count
+                    end
+                    local red, green, blue = Client.GetItemQualityRGB(item.quality)
+                    Fit(cell.label, text, spec.REWARD_SIZE, block.columnWidth - spec.REWARD_TEXT_X,
+                        { red, green, blue })
+                    Client.SetMobileJournalIcon(cell.icon, item.texture)
                 end
-                local red, green, blue = Client.GetItemQualityRGB(item.quality)
-                Fit(cell.label, text, spec.REWARD_SIZE, block.columnWidth - spec.REWARD_TEXT_X,
-                    { red, green, blue })
-                Client.SetMobileJournalIcon(cell.icon, item.texture)
             end
             if cell.tap then
                 cell.tap.unrealQuestSubject = item
             end
             column = column + 1
         end
-        return spec.REWARD_ROW
+        return block.standing and spec.REWARD_SIZE + 10 or spec.REWARD_ROW
     elseif kind == "money" then
         local parts = Client.GetMobileJournalCoins(block.copper)
         local x = 0
@@ -1578,10 +1601,12 @@ function MobileJournal:PlaceBlock(widget, block, left, top, height, width)
                 Pin(cell.holder, "TOPLEFT", widget.holder, "TOPLEFT",
                     (column - 1) * (block.columnWidth + REWARD_COLUMN_GAP), 0)
                 Client.SetObjectSize(cell.holder, S(block.columnWidth), S(height))
+                local plain = item and item.standing
+                Show(cell.icon, not plain)
                 Pin(cell.icon, "LEFT", cell.holder, "LEFT", 0, 0)
                 Client.SetObjectSize(cell.icon, S(spec.REWARD_ICON), S(spec.REWARD_ICON))
-                Client.SetIconGearMark(cell.gear, S(spec.REWARD_ICON), item and item.advisor)
-                Pin(cell.label, "LEFT", cell.holder, "LEFT", spec.REWARD_TEXT_X, 0)
+                Client.SetIconGearMark(cell.gear, S(spec.REWARD_ICON), not plain and item and item.advisor or nil)
+                Pin(cell.label, "LEFT", cell.holder, "LEFT", plain and 0 or spec.REWARD_TEXT_X, 0)
                 Show(cell.holder, item ~= nil)
             end
             column = column + 1
@@ -1885,6 +1910,13 @@ function MobileJournal:Signature(entries, quest, detail, total, now)
             end
             AddMarks(rewards.choices or {}, marks)
             AddMarks(rewards.rewards or {}, marks and marks.guaranteed)
+            local rewardRows = UQ:GetModule("QuestLogRewards")
+            local standing = rewardRows and rewardRows:GetLinesForQuest(quest.questId)
+            local row = 1
+            while standing and standing[row] do
+                table.insert(parts, standing[row].text)
+                row = row + 1
+            end
         end
     end
     return table.concat(parts, "\031")

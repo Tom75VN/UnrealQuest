@@ -1444,6 +1444,12 @@ end
 -- boolean that tracked standing versus running.
 UQ_TEST_MOVING = false
 function IsPlayerMoving() return UQ_TEST_MOVING end
+-- The nearest interactable object, documented in `Azeroth` and never probed.
+-- Defined up front because Client resolves a global once and caches a miss.
+UQ_TEST_INTERACT_NAME = nil
+function GetInteractObjectName() return UQ_TEST_INTERACT_NAME end
+function GetInteractObjectType() return UQ_TEST_INTERACT_NAME and 'interact' or nil end
+function GetInteractObjectGuid() return UQ_TEST_INTERACT_NAME and 'guid-1' or nil end
 function GetZoneText() return UQ_TEST_ZONE_NAME end
 function GetSubZoneText() return UQ_TEST_SUBZONE_NAME end
 -- Defaults to the zone name, like a client with nothing shadowing it. The
@@ -2384,7 +2390,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.5'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.6'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -11263,6 +11269,63 @@ check("the followed-quest rim stays behind its dot through a re-level", rt.eval(
     pins.dirty = true
     pins:Refresh()
     return behind and stillBehind and border.frameLevel == dot.frameLevel - 1
+end)()"""))
+check("a detected quest object gets a ring on its nearest known spawn only", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('MinimapPins')
+    local detect = UnrealQuest:GetModule('QuestObjectDetect')
+    local playerX, playerY = 0.42 * 3470, 0.65 * 2314
+    local ore = UnrealQuest.NameKey('Gold Ore')
+    local crate = UnrealQuest.NameKey('Old Crate')
+    pins.targets = {
+        { kind = 'objective', yardX = playerX + 20, yardY = playerY,
+          objectKeys = { [ore] = true } },
+        { kind = 'objective', yardX = playerX + 3, yardY = playerY,
+          objectKeys = { [ore] = true } },
+        { kind = 'objective', yardX = playerX + 2, yardY = playerY + 2,
+          objectKeys = { [crate] = true } },
+        { kind = 'objective', yardX = playerX - 4, yardY = playerY },
+    }
+    -- Nothing on offer: no ring.
+    UQ_TEST_INTERACT_NAME = nil
+    detect:Poll()
+    pins.detectKey = detect:GetKey()
+    pins:Project(0.42, 0.65, 3470, 2314, 466.6, 140, 140)
+    local none = (pins.detectBorder == nil or pins.detectBorder.shown ~= true)
+        and pins.detectDrawn == false
+    -- The client offers "Gold Ore": the closer of the two ore spawns wears it.
+    UQ_TEST_INTERACT_NAME = 'Gold Ore'
+    detect:Poll()
+    pins.detectKey = detect:GetKey()
+    pins:Project(0.42, 0.65, 3470, 2314, 466.6, 140, 140)
+    local ring = pins.detectBorder
+    local pixels = 140 / 466.6
+    local drawn = ring and ring.shown == true and pins.detectDrawn == true
+        and math.abs(ring.unrealQuestMinimapX - 3 * pixels) < 0.01
+        and ring.mouseEnabled == false
+        and ring.width == pins:GetObjectiveDotSize() + 10
+        and ring.unrealQuestTexture.path == UnrealQuest.Client.FOLLOWED_QUEST_DOT_BORDER_TEXTURE
+    local status = pins:GetStatus().detectedObject == true
+    -- A name no quest wants, or an object out of reach: no ring.
+    UQ_TEST_INTERACT_NAME = 'Mailbox'
+    detect:Poll()
+    pins.detectKey = detect:GetKey()
+    pins:Project(0.42, 0.65, 3470, 2314, 466.6, 140, 140)
+    local unwanted = ring.shown ~= true and pins.detectDrawn == false
+    UQ_TEST_INTERACT_NAME = 'Gold Ore'
+    detect:Poll()
+    pins.detectKey = detect:GetKey()
+    pins.targets = { { kind = 'objective', yardX = playerX + 60, yardY = playerY,
+        objectKeys = { [ore] = true } } }
+    pins:Project(0.42, 0.65, 3470, 2314, 466.6, 140, 140)
+    local tooFar = ring.shown ~= true
+    -- Walking away clears it.
+    UQ_TEST_INTERACT_NAME = nil
+    detect:Poll()
+    pins.detectKey = nil
+    pins.dirty = true
+    pins:Refresh()
+    return none and drawn and status and unwanted and tooFar
+        and detect:GetKey() == nil and UnrealQuest:GetCapability('interactObject') == 'detected'
 end)()"""))
 check("minimap turn-in markers swap from active to complete icons", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('MinimapPins')

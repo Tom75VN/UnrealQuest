@@ -7227,6 +7227,39 @@ function Client.IsPlayerMoving()
     return value and true or false
 end
 
+-- The nearest interactable object ---------------------------------------------
+-- GetInteractObjectName / GetInteractObjectType / GetInteractObjectGuid are
+-- documented in the client's `Azeroth` category (the object under the mobile
+-- Interact button, in interact range) and have never been probed here, so the
+-- capability stays documented, never verified (docs/QUEST-OBJECT-HIGHLIGHT.md).
+-- The name is what the client shows under the button; the type is an opaque
+-- interact kind and the GUID an opaque identity string, both returned only so a
+-- caller can compare them with an earlier value. None of the three gives a
+-- position or a distance.
+function Client.HasInteractObjectApi()
+    return Resolve("GetInteractObjectName") ~= nil
+end
+
+-- name, kind, guid -- or nil when nothing is offered or the API is absent.
+function Client.GetNearestInteractObject()
+    if not Resolve("GetInteractObjectName") then
+        return nil
+    end
+    local ok, name = Call0("GetInteractObjectName")
+    if not ok or type(name) ~= "string" or name == "" then
+        return nil
+    end
+    local kindOk, kind = Call0("GetInteractObjectType")
+    local guidOk, guid = Call0("GetInteractObjectGuid")
+    if not kindOk then
+        kind = nil
+    end
+    if not guidOk then
+        guid = nil
+    end
+    return name, kind, guid
+end
+
 -- Native frame interrogation ------------------------------------------------
 -- Used by the click surfaces to work out which quest a native row belongs to.
 
@@ -12871,6 +12904,119 @@ function Client.SetQuestLogRewardMoney(replace, copper)
     if changed then
         Client.UpdateScrollChildRect(ResolveObject("QuestLogDetailScrollFrame"))
     end
+    return true
+end
+
+-- The mobile quest window (FrameXMLMobile/QuestFrame.lua) is drawn natively:
+-- while it is up its stock Lua frames sit ~4000 units off screen (emulator,
+-- 2026-12-15: QuestFrame GetTop 4872 open, 841 closed) and nothing this addon
+-- adds to them is drawn -- rows under the items, rows beside the "Rewards"
+-- heading and text appended to it were all laid out, shown, and never seen --
+-- and a swipe scrolled nothing. So on mobile the experience and reputation
+-- live in an addon-owned strip on UIParent, right under the window. The
+-- window is centred on the screen and its height follows its text, but no
+-- Lua frame reports it (frameH 656.8 and boxH 435.5 never change); what does
+-- track it is the page's scroll range: window height ~= 365 + range, in the
+-- same units as the 24-unit text lines (emulator 2026-12-15, 720 px screen:
+-- Westfall Stew range 96 -> 467 drawn, Poor Old Blanchy range 233 -> 592).
+-- Only the detail and reward pages carry the line, and only while their
+-- stock panel is up (the greeting page keeps the last quest's lines). The
+-- bottom is clamped so the line stays on screen for a window that fills it.
+-- Hidden whenever the window is not up, the quest is unmatched, or the option
+-- is off.
+Client.MOBILE_REWARD_STRIP = {
+    SCREEN = 720, CHROME = 365, GAP = 6, HEIGHT = 36, MAX_BOTTOM = 676,
+    WIDTH = 0.9, SEPARATOR = "     ", MAX = 4,
+    PAGES = {
+        { panel = "QuestFrameDetailPanel", scroll = "QuestDetailScrollFrame" },
+        { panel = "QuestFrameRewardPanel", scroll = "QuestRewardScrollFrame" },
+    },
+}
+
+function Client.MobileRewardStripRange()
+    local pages = Client.MOBILE_REWARD_STRIP.PAGES
+    local index = 1
+    while index <= table.getn(pages) do
+        local panel = ResolveObject(pages[index].panel)
+        if panel and Client.IsObjectShown(panel) then
+            local range = ReadObjectMethod(ResolveObject(pages[index].scroll),
+                "GetVerticalScrollRange")
+            return type(range) == "number" and range > 0 and range or 0
+        end
+        index = index + 1
+    end
+    return nil
+end
+
+function Client.SetMobileRewardStrip(lines)
+    local spec = Client.MOBILE_REWARD_STRIP
+    local strip = Client.mobileRewardStrip
+    local native = ResolveObject("QuestFrame")
+    local range = Client.IsMobile() and native and Client.IsObjectShown(native)
+        and Client.MobileRewardStripRange() or nil
+    local wanted = range and type(lines) == "table" and table.getn(lines) > 0
+    if not wanted then
+        if strip and Client.IsObjectShown(strip) then Client.HideObject(strip) end
+        return false
+    end
+    local create = Resolve("CreateFrame")
+    local parent = ResolveObject("UIParent")
+    if not create or not parent then return false end
+    if not strip then
+        local ok, frame = pcall(create, "Frame", "UnrealQuestMobileRewardStrip", parent)
+        if not ok or not frame or type(frame.CreateFontString) ~= "function" then
+            return false
+        end
+        if type(frame.SetFrameStrata) == "function" then
+            pcall(frame.SetFrameStrata, frame, "FULLSCREEN_DIALOG")
+        end
+        local fontOk, label = pcall(frame.CreateFontString, frame, nil, "OVERLAY",
+            "GameFontNormalLarge")
+        if not fontOk or not label then return false end
+        pcall(label.SetAllPoints, label, frame)
+        if type(label.SetJustifyH) == "function" then pcall(label.SetJustifyH, label, "CENTER") end
+        if type(label.SetJustifyV) == "function" then pcall(label.SetJustifyV, label, "MIDDLE") end
+        pcall(label.SetTextColor, label, 0.80, 0.74, 0.60)
+        frame.unrealQuestLabel = label
+        Client.mobileRewardStrip = frame
+        strip = frame
+    end
+    local width = ReadObjectMethod(parent, "GetWidth")
+    local height = ReadObjectMethod(parent, "GetHeight")
+    -- A UIParent unit is not a screen pixel: GetHeight says 768 and
+    -- GetEffectiveScale 0.88 on the emulator, 1 unit drawing as 0.825 of the
+    -- 720-px picture the window sizes above are measured in. `unit` is how
+    -- many units one such pixel takes; offsets without it landed 14% short.
+    local scale = ReadObjectMethod(parent, "GetEffectiveScale")
+    if type(scale) ~= "number" or scale <= 0 then scale = 1 end
+    if type(width) == "number" and type(height) == "number" and height > 0 then
+        local unit = height / (spec.SCREEN * scale)
+        local bottom = 360 + (spec.CHROME + range) / 2 + spec.GAP
+        if bottom > spec.MAX_BOTTOM then bottom = spec.MAX_BOTTOM end
+        local key = tostring(math.floor(bottom)) .. ":" .. tostring(math.floor(width))
+            .. ":" .. tostring(math.floor(height * 100 * scale))
+        if strip.unrealQuestStripKey ~= key then
+            strip.unrealQuestStripKey = key
+            Client.SetObjectSize(strip, width * spec.WIDTH, spec.HEIGHT * unit)
+            pcall(strip.ClearAllPoints, strip)
+            pcall(strip.SetPoint, strip, "TOP", parent, "CENTER", 0,
+                -(bottom - 360) * unit)
+        end
+    end
+    local parts = {}
+    local index = 1
+    while index <= table.getn(lines) and index <= spec.MAX do
+        local line = lines[index]
+        local text = type(line) == "table" and (line.valueText or line.text) or nil
+        if type(text) == "string" and text ~= "" then table.insert(parts, text) end
+        index = index + 1
+    end
+    local text = table.concat(parts, spec.SEPARATOR)
+    if strip.unrealQuestText ~= text then
+        strip.unrealQuestText = text
+        pcall(strip.unrealQuestLabel.SetText, strip.unrealQuestLabel, text)
+    end
+    Client.ShowObject(strip)
     return true
 end
 

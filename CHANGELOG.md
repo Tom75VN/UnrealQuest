@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.6
+
+### Added
+
+- Minimap: a quest object's dot gets a pulsing blue ring while you stand next to that object.
+
+### Changed
+
+#### Mobile
+
+- Quest journal: the experience and reputation of the selected quest show under its Rewards.
+- Quest dialogue: with Immersive dialogue off, the experience and reputation of an offered or completed quest show under the quest window.
+
 ## 0.8.5
 
 ### Changed

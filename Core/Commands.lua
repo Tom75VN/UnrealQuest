@@ -14,7 +14,11 @@ local UQ = UnrealQuest
 local Client = UQ.Client
 local Commands = UQ:NewModule("Commands")
 
+-- While set (/uq frame), every line is also kept here for saving.
+local lineSink = nil
+
 local function Line(text)
+    if lineSink then table.insert(lineSink, text) end
     UQ:Print(text)
 end
 
@@ -2167,6 +2171,111 @@ local function ShowQuestLogDump()
     DumpFrame("QuestLogDetailScrollFrame", Client.GetNamedObject("QuestLogDetailScrollFrame"), 1)
 end
 
+-- /uq frame [Name] [depth]: the same live walk for any named frame (default
+-- QuestFrame, depth 2), to find the frames of the mobile quest window, which
+-- the compatibility database names only as Interface/FrameXMLMobile/QuestFrame.lua.
+-- A diagnostic dump, untranslated like the other rows of its kind.
+-- `/uq frame after <seconds> [Name] [depth]` waits first (one run on the
+-- shared driver), for a window that hides the chat box while it is open.
+local function ShowFrameDump(target)
+    local delay = nil
+    local _, _, waited, rest = string.find(target or "", "^after%s+(%d+)%s*(.*)$")
+    if waited then
+        delay, target = tonumber(waited), rest
+    end
+    local name, depth = "QuestFrame", 2
+    local foundName, foundDepth
+    for foundName, foundDepth in string.gfind(target or "", "(%S+)%s*(%S*)") do
+        name = foundName
+        depth = tonumber(foundDepth) or depth
+    end
+    if depth > 4 then depth = 4 end
+    local driver = UQ:GetModule("Driver")
+    -- `geo`: position, size and scroll range of the offer window's reward parts.
+    local function Geometry()
+        local names = { "QuestFrame", "QuestDetailScrollFrame", "QuestDetailScrollChildFrame",
+            "QuestDetailScrollFrameScrollBar", "QuestDetailItem1", "QuestDetailItem2",
+            "UnrealQuestDetailReward1", "UnrealQuestDetailReward2",
+            "UnrealQuestDetailRewardSpacer", "QuestSpacerFrame", "QuestFrameAcceptButton",
+            "QuestRewardScrollFrame", "QuestRewardScrollChildFrame",
+            "UnrealQuestCompleteReward1", "QuestFrameCompleteQuestButton" }
+        local index = 1
+        while index <= table.getn(names) do
+            local object = Client.GetNamedObject(names[index])
+            if object then
+                local function Read(method)
+                    local ok, value = pcall(object[method], object)
+                    if ok and type(value) == "number" then
+                        return string.format("%.1f", value)
+                    end
+                    return "-"
+                end
+                Line(names[index] .. " shown=" .. tostring(Client.IsObjectShown(object))
+                    .. " top=" .. Read("GetTop") .. " bottom=" .. Read("GetBottom")
+                    .. " h=" .. Read("GetHeight") .. " w=" .. Read("GetWidth")
+                    .. " range=" .. (object.GetVerticalScrollRange and Read("GetVerticalScrollRange") or "")
+                    .. " scroll=" .. (object.GetVerticalScroll and Read("GetVerticalScroll") or ""))
+            else
+                Line(names[index] .. " missing")
+            end
+            index = index + 1
+        end
+        local extras = { "UnrealQuestDetailReward1", "QuestDetailRewardTitleText",
+            "QuestDetailItemReceiveText", "QuestObjectiveText" }
+        index = 1
+        while index <= table.getn(extras) do
+            local object = Client.GetNamedObject(extras[index])
+            if object then
+                local parts = {}
+                local methods = { "GetAlpha", "GetEffectiveScale", "GetLeft", "GetRight",
+                    "GetTop", "GetBottom", "IsVisible", "GetText", "GetFont", "GetTextColor",
+                    "GetDrawLayer", "GetParent" }
+                local m = 1
+                while m <= table.getn(methods) do
+                    local ok, a, b, c, d = pcall(object[methods[m]], object)
+                    local shown = tostring(a)
+                    if methods[m] == "GetParent" then shown = tostring(Client.GetObjectName(a)) end
+                    if ok then table.insert(parts, methods[m] .. "=" .. shown
+                        .. (b ~= nil and ("," .. tostring(b)) or "")
+                        .. (c ~= nil and ("," .. tostring(c)) or "")) end
+                    m = m + 1
+                end
+                Line(extras[index] .. " " .. table.concat(parts, " "))
+            end
+            index = index + 1
+        end
+    end
+    if name == "geo" then
+        if delay and driver then
+            driver:Schedule("commands.framedump", delay, function()
+                driver:Unschedule("commands.framedump")
+                lineSink = {}
+                Geometry()
+                if type(UnrealQuestDB) == "table" then UnrealQuestDB.frameDump = lineSink end
+                lineSink = nil
+            end)
+            Line("geometry dump in " .. tostring(delay) .. "s")
+        else
+            Geometry()
+        end
+        return
+    end
+    if delay and driver then
+        driver:Schedule("commands.framedump", delay, function()
+            driver:Unschedule("commands.framedump")
+            lineSink = {}
+            DumpFrame(name, Client.GetNamedObject(name), depth)
+            -- Kept in the saved variables too: the chat shows only the last
+            -- few lines on a phone. Read it after a /reload.
+            if type(UnrealQuestDB) == "table" then UnrealQuestDB.frameDump = lineSink end
+            lineSink = nil
+        end)
+        Line("frame dump of " .. name .. " in " .. tostring(delay) .. "s")
+        return
+    end
+    DumpFrame(name, Client.GetNamedObject(name), depth)
+end
+
 -- Opens the options page in whichever window is hosting it. The command is the
 -- same either way; which window opens is Core/Settings.lua's decision and is
 -- reported by the unrealUISettingsHost line in /uq status.
@@ -2282,6 +2391,8 @@ local function Handler(message)
         ShowWorldScan(UQ.Trim(target) or "")
     elseif command == "questlog" then
         ShowQuestLogDump()
+    elseif command == "frame" then
+        ShowFrameDump(UQ.Trim(target) or "")
     elseif command == "gear" then
         ShowGearAdvisor()
     elseif command == "perf" then
