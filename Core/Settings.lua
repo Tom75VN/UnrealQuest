@@ -2138,6 +2138,9 @@ function Settings:EnsureMinimapButton()
     UQ:Debug("settings button anchored to " .. tostring(anchor))
 
     Client.SetObjectScript(button, "OnClick", function()
+        -- Ends the drag first: when OnClick comes before OnMouseUp, clearing
+        -- minimapDragMoved below would leave the release nothing to save.
+        Settings:StopMinimapButtonDrag()
         -- The release that ends a drag is not a click.
         if Settings.minimapDragMoved then
             Settings.minimapDragMoved = false

@@ -2090,7 +2090,8 @@ end
 -- Shows or hides a placed map pin; the pressed pin stays shown, its texture
 -- hidden, until its release (see Client.ForwardWorldMapMouse).
 function Client.SetWorldMapPinShown(frame, shown)
-    if shown and Client.worldMapMarkersHidden then
+    if shown and (Client.worldMapMarkersHidden
+        or Client.worldMapNumbersHidden and frame.unrealQuestNumberIcon) then
         -- Hidden while the zoomed map moves; the restore re-places it.
         return true
     end
@@ -3403,6 +3404,9 @@ end
 -- markers, the per-marker path re-entered getglobal and the canvas measurement
 -- a thousand times every refresh interval.
 local function ReapplyOneWorldMapPin(frame, canvas, width, height)
+    if Client.worldMapNumbersHidden and frame.unrealQuestNumberIcon then
+        return
+    end
     local x = frame.unrealQuestMapX
     local y = frame.unrealQuestMapY
     if type(x) ~= "number" or type(y) ~= "number" then
@@ -3514,6 +3518,9 @@ end
 -- marker is shown or hidden only when it crosses the window edge. The full
 -- re-placement still runs once the zoom settles (Client.ReapplyWorldMapPins).
 function Client.UpdateWorldMapPinInView(frame, zoom)
+    if Client.worldMapNumbersHidden and frame.unrealQuestNumberIcon then
+        return
+    end
     local x = frame.unrealQuestMapX
     local y = frame.unrealQuestMapY
     if type(x) ~= "number" or type(y) ~= "number" then
@@ -3638,6 +3645,80 @@ function Client.StripWorldMapMarkerFrames()
         if ok then children = count end
     end
     return total, regions, children
+end
+
+-- Quest number icons on the mobile map: hidden and un-anchored while the map
+-- moves, whatever "Hide markers while dragging the map" says (frame cost of a
+-- drag, user request 2026-12-16). The move counter is read from unrealMap or,
+-- without it, from unrealUI's mobile port of that window
+-- (UnrealUIMobile.mapWindow): a touch drag reaches no frame
+-- (mobile.touch_drag_no_mouse_events), and Client.GetWorldMapZoom does not ask
+-- the port. Polled every frame by WorldMapPins:FollowZoomMove.
+function Client.IsMobileWorldMapMoving()
+    local now = Client.Now()
+    if not Client.IsMobile() or type(now) ~= "number" then
+        return false
+    end
+    local addon = ResolveObject("unrealMap")
+    local window = addon and addon.MapWindow
+    if not addon then
+        local port = ResolveObject("UnrealUIMobile")
+        window = port and port.mapWindow
+    end
+    if type(window) ~= "table" or type(window.ZoomState) ~= "function" then
+        return false
+    end
+    local ok, _, _, move = pcall(window.ZoomState)
+    if not ok or type(move) ~= "number" then
+        return false
+    end
+    -- A change seen across a long gap (the map reopened) is not a move.
+    local seen, seenAt = Client.worldMapNumberMoveSeen, Client.worldMapNumberMoveSeenAt
+    if seen ~= nil and seen ~= move and seenAt and now - seenAt <= 0.5 then
+        Client.worldMapNumberMoveAt = now
+    end
+    Client.worldMapNumberMoveSeen, Client.worldMapNumberMoveSeenAt = move, now
+    local movedAt = Client.worldMapNumberMoveAt
+    return movedAt ~= nil and now >= movedAt
+        and now - movedAt < Client.MOVE_HIDE_SECONDS
+end
+
+function Client.HideWorldMapNumberIcon(frame)
+    if frame == Client.worldMapPressedPin then
+        Client.SetWorldMapPinShown(frame, false)
+    else
+        pcall(frame.Hide, frame)
+        Client.DetachHiddenWorldMapFrame(frame)
+    end
+    frame.unrealQuestInViewShown = false
+end
+
+function Client.SyncWorldMapNumberIconsHidden(pool, count)
+    local hidden = Client.IsMobileWorldMapMoving()
+    if hidden == (Client.worldMapNumbersHidden and true or false) then
+        return
+    end
+    Client.worldMapNumbersHidden = hidden or nil
+    Client.NoteWorldMapPinPlaced("state")
+    if not hidden then
+        Client.ReapplyWorldMapPins(pool, count)
+        return
+    end
+    local index = 1
+    while index <= (count or 0) do
+        local frame = pool[index]
+        if frame and frame.unrealQuestNumberIcon then
+            Client.HideWorldMapNumberIcon(frame)
+            local layers = frame.unrealQuestLinkedLayers
+            local layerIndex = 1
+            local layerTotal = type(layers) == "table" and table.getn(layers) or 0
+            while layerIndex <= layerTotal do
+                Client.HideWorldMapNumberIcon(layers[layerIndex])
+                layerIndex = layerIndex + 1
+            end
+        end
+        index = index + 1
+    end
 end
 
 -- Polled every frame by WorldMapPins:FollowZoomMove. Returns whether markers
@@ -5965,6 +6046,10 @@ function Client.PrepareWorldMapQuestNumber(frame, index)
     frame.unrealQuestCircleLayer = circleLayer
     frame.unrealQuestHoverLayer = hoverLayer
     frame.unrealQuestLinkedLayers = { glowLayer, circleLayer, hoverLayer }
+    frame.unrealQuestNumberIcon = true
+    glowLayer.unrealQuestNumberIcon = true
+    circleLayer.unrealQuestNumberIcon = true
+    hoverLayer.unrealQuestNumberIcon = true
     Client.SetWorldMapPinZoomGrows(frame)
     Client.SetWorldMapPinZoomGrows(glowLayer)
     Client.SetWorldMapPinZoomGrows(circleLayer)
@@ -12910,113 +12995,142 @@ end
 -- The mobile quest window (FrameXMLMobile/QuestFrame.lua) is drawn natively:
 -- while it is up its stock Lua frames sit ~4000 units off screen (emulator,
 -- 2026-12-15: QuestFrame GetTop 4872 open, 841 closed) and nothing this addon
--- adds to them is drawn -- rows under the items, rows beside the "Rewards"
--- heading and text appended to it were all laid out, shown, and never seen --
--- and a swipe scrolled nothing. So on mobile the experience and reputation
--- live in an addon-owned strip on UIParent, right under the window. The
--- window is centred on the screen and its height follows its text, but no
--- Lua frame reports it (frameH 656.8 and boxH 435.5 never change); what does
--- track it is the page's scroll range: window height ~= 365 + range, in the
--- same units as the 24-unit text lines (emulator 2026-12-15, 720 px screen:
--- Westfall Stew range 96 -> 467 drawn, Poor Old Blanchy range 233 -> 592).
--- Only the detail and reward pages carry the line, and only while their
--- stock panel is up (the greeting page keeps the last quest's lines). The
--- bottom is clamped so the line stays on screen for a window that fills it.
--- Hidden whenever the window is not up, the quest is unmatched, or the option
--- is off.
-Client.MOBILE_REWARD_STRIP = {
-    SCREEN = 720, CHROME = 365, GAP = 6, HEIGHT = 36, MAX_BOTTOM = 676,
-    WIDTH = 0.9, SEPARATOR = "     ", MAX = 4,
-    PAGES = {
-        { panel = "QuestFrameDetailPanel", scroll = "QuestDetailScrollFrame" },
-        { panel = "QuestFrameRewardPanel", scroll = "QuestRewardScrollFrame" },
-    },
+-- adds to them is drawn, and no Lua frame reports the window's rectangle. So
+-- the experience and reputation live in an addon-owned card on UIParent, to
+-- the RIGHT of the window: it is centred on the screen and only its height
+-- follows its text (emulator captures: 560 px wide on a 720 px screen, for the
+-- gossip and the detail page alike; the portrait sticks out on the left), so
+-- that side is free at any height. A card under the window had to guess the
+-- height and covered the buttons of a tall one (user report 2026-12-16).
+-- Sizes are in pixels of that 720 px tall screen. A card wider than the room
+-- beside the window (a narrow screen, long faction names) is scaled down.
+-- Only the detail and reward pages carry the card, and only while their stock
+-- panel is up (the greeting page keeps the last quest's lines). Hidden
+-- whenever the window is not up, the quest is unmatched, or the option is off.
+Client.MOBILE_REWARD_CARD = {
+    SCREEN = 720, WINDOW_HALF = 280, GAP = 8, MARGIN = 6,
+    MIN_WIDTH = 170, PAD_X = 18, PAD_Y = 14, LINE = 30, EDGE = 24,
+    -- Mobile draws text wider than GetStringWidth reports.
+    FIT_SHARE = 0.85, MAX = 6,
+    PANELS = { "QuestFrameDetailPanel", "QuestFrameRewardPanel" },
 }
 
-function Client.MobileRewardStripRange()
-    local pages = Client.MOBILE_REWARD_STRIP.PAGES
+function Client.MobileRewardPageShown()
+    local panels = Client.MOBILE_REWARD_CARD.PANELS
     local index = 1
-    while index <= table.getn(pages) do
-        local panel = ResolveObject(pages[index].panel)
-        if panel and Client.IsObjectShown(panel) then
-            local range = ReadObjectMethod(ResolveObject(pages[index].scroll),
-                "GetVerticalScrollRange")
-            return type(range) == "number" and range > 0 and range or 0
-        end
+    while index <= table.getn(panels) do
+        local panel = ResolveObject(panels[index])
+        if panel and Client.IsObjectShown(panel) then return true end
         index = index + 1
     end
-    return nil
+    return false
 end
 
-function Client.SetMobileRewardStrip(lines)
-    local spec = Client.MOBILE_REWARD_STRIP
-    local strip = Client.mobileRewardStrip
+function Client.CreateMobileRewardCard(parent)
+    local create = Resolve("CreateFrame")
+    if not create or not parent then return nil end
+    local ok, frame = pcall(create, "Frame", "UnrealQuestMobileRewardCard", parent)
+    if not ok or not frame or type(frame.CreateFontString) ~= "function" then
+        return nil
+    end
+    if type(frame.SetFrameStrata) == "function" then
+        pcall(frame.SetFrameStrata, frame, "FULLSCREEN_DIALOG")
+    end
+    frame.unrealQuestLabels = {}
+    pcall(frame.Hide, frame)
+    return frame
+end
+
+function Client.SetMobileRewardCard(lines)
+    local spec = Client.MOBILE_REWARD_CARD
+    local card = Client.mobileRewardCard
     local native = ResolveObject("QuestFrame")
-    local range = Client.IsMobile() and native and Client.IsObjectShown(native)
-        and Client.MobileRewardStripRange() or nil
-    local wanted = range and type(lines) == "table" and table.getn(lines) > 0
+    local wanted = Client.IsMobile() and native and Client.IsObjectShown(native)
+        and Client.MobileRewardPageShown()
+        and type(lines) == "table" and table.getn(lines) > 0
     if not wanted then
-        if strip and Client.IsObjectShown(strip) then Client.HideObject(strip) end
+        if card and Client.IsObjectShown(card) then Client.HideObject(card) end
         return false
     end
-    local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
-    if not create or not parent then return false end
-    if not strip then
-        local ok, frame = pcall(create, "Frame", "UnrealQuestMobileRewardStrip", parent)
-        if not ok or not frame or type(frame.CreateFontString) ~= "function" then
-            return false
-        end
-        if type(frame.SetFrameStrata) == "function" then
-            pcall(frame.SetFrameStrata, frame, "FULLSCREEN_DIALOG")
-        end
-        local fontOk, label = pcall(frame.CreateFontString, frame, nil, "OVERLAY",
-            "GameFontNormalLarge")
-        if not fontOk or not label then return false end
-        pcall(label.SetAllPoints, label, frame)
-        if type(label.SetJustifyH) == "function" then pcall(label.SetJustifyH, label, "CENTER") end
-        if type(label.SetJustifyV) == "function" then pcall(label.SetJustifyV, label, "MIDDLE") end
-        pcall(label.SetTextColor, label, 0.80, 0.74, 0.60)
-        frame.unrealQuestLabel = label
-        Client.mobileRewardStrip = frame
-        strip = frame
+    if not card then
+        card = Client.CreateMobileRewardCard(parent)
+        if not card then return false end
+        Client.mobileRewardCard = card
     end
-    local width = ReadObjectMethod(parent, "GetWidth")
-    local height = ReadObjectMethod(parent, "GetHeight")
-    -- A UIParent unit is not a screen pixel: GetHeight says 768 and
-    -- GetEffectiveScale 0.88 on the emulator, 1 unit drawing as 0.825 of the
-    -- 720-px picture the window sizes above are measured in. `unit` is how
-    -- many units one such pixel takes; offsets without it landed 14% short.
-    local scale = ReadObjectMethod(parent, "GetEffectiveScale")
-    if type(scale) ~= "number" or scale <= 0 then scale = 1 end
-    if type(width) == "number" and type(height) == "number" and height > 0 then
-        local unit = height / (spec.SCREEN * scale)
-        local bottom = 360 + (spec.CHROME + range) / 2 + spec.GAP
-        if bottom > spec.MAX_BOTTOM then bottom = spec.MAX_BOTTOM end
-        local key = tostring(math.floor(bottom)) .. ":" .. tostring(math.floor(width))
-            .. ":" .. tostring(math.floor(height * 100 * scale))
-        if strip.unrealQuestStripKey ~= key then
-            strip.unrealQuestStripKey = key
-            Client.SetObjectSize(strip, width * spec.WIDTH, spec.HEIGHT * unit)
-            pcall(strip.ClearAllPoints, strip)
-            pcall(strip.SetPoint, strip, "TOP", parent, "CENTER", 0,
-                -(bottom - 360) * unit)
-        end
-    end
-    local parts = {}
+
+    local labels = card.unrealQuestLabels
+    local count = math.min(table.getn(lines), spec.MAX)
+    local widest = 0
     local index = 1
-    while index <= table.getn(lines) and index <= spec.MAX do
+    while index <= count do
+        local label = labels[index]
+        if not label then
+            local ok, created = pcall(card.CreateFontString, card, nil, "OVERLAY",
+                "GameFontNormalLarge")
+            if not ok or not created then return false end
+            if type(created.SetJustifyH) == "function" then
+                pcall(created.SetJustifyH, created, "LEFT")
+            end
+            pcall(created.SetTextColor, created, 0.80, 0.74, 0.60)
+            labels[index] = created
+            label = created
+        end
         local line = lines[index]
-        local text = type(line) == "table" and (line.valueText or line.text) or nil
-        if type(text) == "string" and text ~= "" then table.insert(parts, text) end
+        local text = type(line) == "table" and (line.valueText or line.text) or ""
+        if label.unrealQuestText ~= text then
+            label.unrealQuestText = text
+            pcall(label.SetText, label, text)
+        end
+        Client.ShowObject(label)
+        local measured = ReadObjectMethod(label, "GetStringWidth")
+        if type(measured) == "number" and measured > widest then widest = measured end
         index = index + 1
     end
-    local text = table.concat(parts, spec.SEPARATOR)
-    if strip.unrealQuestText ~= text then
-        strip.unrealQuestText = text
-        pcall(strip.unrealQuestLabel.SetText, strip.unrealQuestLabel, text)
+    while labels[index] do
+        Client.HideObject(labels[index])
+        index = index + 1
     end
-    Client.ShowObject(strip)
+
+    local parentWidth = ReadObjectMethod(parent, "GetWidth")
+    local parentHeight = ReadObjectMethod(parent, "GetHeight")
+    if type(parentWidth) == "number" and type(parentHeight) == "number"
+        and parentHeight > 0 then
+        -- A UIParent unit is not a screen pixel: GetHeight says 768 and
+        -- GetEffectiveScale 0.88 on the emulator, 1 unit drawing as 0.825 of
+        -- the 720-px picture. `unit` is how many units one such pixel takes.
+        local scale = ReadObjectMethod(parent, "GetEffectiveScale")
+        if type(scale) ~= "number" or scale <= 0 then scale = 1 end
+        local unit = parentHeight / (spec.SCREEN * scale)
+        local left = (spec.WINDOW_HALF + spec.GAP) * unit
+        local room = parentWidth / scale / 2 - left - spec.MARGIN * unit
+        local width = math.max(spec.MIN_WIDTH * unit,
+            widest / spec.FIT_SHARE + 2 * spec.PAD_X * unit)
+        local height = (count * spec.LINE + 2 * spec.PAD_Y) * unit
+        local zoom = 1
+        if room > 0 and width > room then zoom = room / width end
+        local key = tostring(math.floor(width)) .. ":" .. tostring(count)
+            .. ":" .. tostring(math.floor(room)) .. ":" .. tostring(math.floor(unit * 1000))
+        if card.unrealQuestLayoutKey ~= key then
+            card.unrealQuestLayoutKey = key
+            if not card.unrealQuestSlices then
+                card.unrealQuestSlices = Client.BuildMobileTrackerSlices(card,
+                    "BACKGROUND", spec.EDGE * unit, nil, "QuestWindow_")
+            end
+            if type(card.SetScale) == "function" then pcall(card.SetScale, card, zoom) end
+            Client.SetObjectSize(card, width, height)
+            -- Offsets of a scaled frame are in its own units.
+            Client.AnchorObject(card, "LEFT", parent, "CENTER", left / zoom, 0)
+            index = 1
+            while index <= count do
+                Client.AnchorObject(labels[index], "LEFT", card, "TOPLEFT",
+                    spec.PAD_X * unit,
+                    -(spec.PAD_Y + (index - 0.5) * spec.LINE) * unit)
+                index = index + 1
+            end
+        end
+    end
+    Client.ShowObject(card)
     return true
 end
 
@@ -16259,15 +16373,17 @@ end
 
 -- The nine-slice frame `owner` draws over the whole of `target` (itself when
 -- nil): fixed `edge`-sized corners, edges and centre stretched between them by
--- two-point anchors.
-function Client.BuildMobileTrackerSlices(owner, layer, edge, target)
+-- two-point anchors. `set` names another nine-slice file set than the
+-- tracker's own.
+function Client.BuildMobileTrackerSlices(owner, layer, edge, target, set)
     local spec = Client.MOBILE_TRACKER
+    set = set or "Frame_"
     target = target or owner
     local slices = {}
     local index = 1
     while spec.SLICES[index] do
         local name = spec.SLICES[index]
-        slices[name] = Client.CreateMobileTrackerArt(owner, layer, "Frame_" .. name)
+        slices[name] = Client.CreateMobileTrackerArt(owner, layer, set .. name)
         index = index + 1
     end
     local function Point(name, point, relative, relativePoint, x, y)

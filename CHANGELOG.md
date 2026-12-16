@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.7
+
+### Fixed
+
+- Rare alert: no longer fires while you are inside a dungeon or raid.
+
+#### Desktop
+
+- Minimap: without unrealUI, the settings button went back to its default spot after a reload.
+
+#### Mobile
+
+- World map: dragging the map lost frames to the quest numbers; they now hide until it stops.
+- Quest dialogue: the experience and reputation now show in a card beside the quest window, where they no longer cover its buttons.
+
 ## 0.8.6
 
 ### Added

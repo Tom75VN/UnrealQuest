@@ -2390,7 +2390,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.6'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.7'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -15801,6 +15801,50 @@ check("map markers hide while the map moves, on mobile and desktop",
     config:Set('mapHideMarkersOnMove', priorOption)
     return ok
 end)()"""), str(rt.eval("UQ_TEST_MOVEHIDE_DIAG")))
+# Quest number icons hide while the mobile map moves, with the option off.
+check("quest number icons hide while the mobile map moves",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local priorPort, priorMap, priorAndroid = UnrealUIMobile, unrealMap, IsAndroidClient
+    local priorOpen = Client.IsWorldMapOpen
+    local move = 0
+    unrealMap = nil
+    UnrealUIMobile = { mapWindow = { ZoomState = function() return 1, 1, move end } }
+    Client.IsWorldMapOpen = function() return true end
+    local pin = Client.CreateWorldMapPin('SmokeNumberMove', 1, 1, 1)
+    Client.SetWorldMapQuestNumber(pin, 3, false)
+    local circle = pin.unrealQuestCircleLayer
+    Client.PositionWorldMapPin(pin, 0.5, 0.5)
+    local pool = { pin }
+    local function frame(step, dt)
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + dt
+        move = move + step
+        Client.worldMapZoomCache = nil
+        Client.SyncWorldMapNumberIconsHidden(pool, 1)
+    end
+    local function run(android)
+        IsAndroidClient = android and function() return 1 end or nil
+        Client.ForgetSymbol('IsAndroidClient')
+        Client.worldMapNumberMoveSeen, Client.worldMapNumberMoveAt = nil, nil
+        frame(0, 1); frame(1, 0.03); frame(1, 0.03)
+        local owner, layer = pin.shown and true or false, circle.shown and true or false
+        Client.ReapplyWorldMapPins(pool, 1)
+        local withheld = not pin.shown
+        frame(0, 0.4)
+        return owner, layer, withheld, pin.shown and circle.shown and true or false
+    end
+    local owner, layer, withheld, restored = run(true)
+    local desktopOwner = run(false)
+    Client.HideObject(pin)
+    Client.HideObject(circle)
+    UnrealUIMobile, unrealMap, IsAndroidClient = priorPort, priorMap, priorAndroid
+    Client.ForgetSymbol('IsAndroidClient')
+    Client.IsWorldMapOpen = priorOpen
+    Client.worldMapNumbersHidden = nil
+    Client.worldMapZoomCache = nil
+    return not owner and not layer and withheld and restored and desktopOwner
+end)()"""))
 # "Hide markers while dragging the map" is off by default: a drag then hides
 # nothing, on mobile or desktop.
 check("markers stay shown while dragging with the option off (default)",

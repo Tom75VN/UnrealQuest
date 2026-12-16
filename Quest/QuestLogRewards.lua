@@ -219,7 +219,7 @@ function QuestLogRewards:GetLinesForQuest(questId)
 end
 
 local function ClearAll()
-    Client.SetMobileRewardStrip(nil)
+    Client.SetMobileRewardCard(nil)
     Client.SetQuestLogRewardMoney(false)
     Client.SetQuestRewardSummary("log", nil)
     local index = 1
@@ -266,10 +266,10 @@ function QuestLogRewards:Refresh()
         index = index + 1
     end
     -- The mobile quest window is drawn natively and shows nothing the addon
-    -- puts on its frames: its rows go in a strip under it
-    -- (Client.SetMobileRewardStrip). Immersive dialogue draws its own.
+    -- puts on its frames: its rows go in a card beside it
+    -- (Client.SetMobileRewardCard). Immersive dialogue draws its own.
     local immersive = not config or config:Get("immersiveDialogue") ~= false
-    Client.SetMobileRewardStrip(not immersive and giverLines or nil)
+    Client.SetMobileRewardCard(not immersive and giverLines or nil)
 end
 
 function QuestLogRewards:OnInit()

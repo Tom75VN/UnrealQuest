@@ -2072,13 +2072,15 @@ function WorldMapPins:FollowZoomMove()
     -- map hosts, and on the stock mobile map a canvas measure). Nothing moves
     -- a closed map; the move version is compared again when it reopens. While
     -- markers are hidden for a move, the read still runs so they come back.
-    if not Client.worldMapMarkersHidden and Client.IsWorldMapOpen() == false then
+    if not Client.worldMapMarkersHidden and not Client.worldMapNumbersHidden
+        and Client.IsWorldMapOpen() == false then
         -- Closed mid-restore: the rest goes at once, nothing is on screen.
         if self.restoring then
             self:StepStagedRestore(true)
         end
         return
     end
+    Client.SyncWorldMapNumberIconsHidden(self.pool, self.visibleCount)
     -- unrealMap's "Hide map markers while moving the map": hidden in one pass
     -- when the map starts moving, nothing followed meanwhile, everything
     -- re-placed over a few frames when it stops (StartStagedRestore).

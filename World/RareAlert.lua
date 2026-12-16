@@ -311,6 +311,10 @@ function RareAlert:IsWanted(entry, areaId)
         and database:IsAlertWorthy(entry.unitId) == true
 end
 
+function RareAlert:IsInstanceNow()
+    return Client.IsInInstance() == true
+end
+
 function RareAlert:IsCapitalCityArea(areaId)
     return CAPITAL_CITY_AREAS[areaId] == true
 end
@@ -870,11 +874,37 @@ function RareAlert:Poll()
         return
     end
 
+    -- Inside a dungeon or raid the alert is off: the player is already in the
+    -- encounter, and the zone view can still resolve the instance's own area.
+    -- Client.IsInInstance accepts the 1/nil shape this client returns (probe
+    -- api.isininstance_returns_1_nil_after_2026_12_08).
+    if self:IsInstanceNow() then
+        self.state = "instance"
+        self.stats.candidates = 0
+        self:Dismiss()
+        self:LeaveArea()
+        return
+    end
+
     local areaId, report, how = mapContext:GetCurrentZoneView(true)
     if not areaId then
+        if how == "instance" then
+            self.state = "instance"
+            self:Dismiss()
+            self:LeaveArea()
+            return
+        end
         -- The map is on a continent or another zone, so the player cannot be
         -- projected and no distance here would be a real one.
         self.state = how or "noZoneView"
+        self:LeaveArea()
+        return
+    end
+
+    if how == "instance" then
+        self.state = "instance"
+        self.stats.candidates = 0
+        self:Dismiss()
         self:LeaveArea()
         return
     end
@@ -983,9 +1013,20 @@ function RareAlert:Test()
         return nil, "indexing"
     end
 
+    if self:IsInstanceNow() then
+        self.state = "instance"
+        self:Dismiss()
+        return nil, "instance"
+    end
+
     local areaId, report, how = mapContext:GetCurrentZoneView(true)
     if not areaId then
         return nil, how or "noZoneView"
+    end
+    if how == "instance" then
+        self.state = "instance"
+        self:Dismiss()
+        return nil, "instance"
     end
     if self:IsCapitalCityArea(areaId) then
         self.state = "capitalCity"
