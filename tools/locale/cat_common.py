@@ -429,6 +429,7 @@ STRINGS.update({
     "Следовать",
     "跟随",
 ),
+"MAP_LAYER_CATEGORY": ("Unreal Quest", "Unreal Quest", "Unreal Quest", "Unreal Quest"),
 "MAP_LAYER_QUEST_MARKERS": (
     "Quest markers",
     "Marqueurs de quete",
@@ -765,6 +766,12 @@ STRINGS.update({
     u"Choisissez une recompense avant de terminer la quete.",
     u"Выберите одну награду перед завершением задания.",
     u"完成任务前请选择一项奖励。",
+),
+"DIALOGUE_PICK_REWARD": (
+    u"Choose a reward!",
+    u"Choisissez une recompense !",
+    u"Выберите награду!",
+    u"请选择一项奖励!",
 ),
 "DIALOGUE_ADVISOR_BEST": (
     u"Best upgrade",

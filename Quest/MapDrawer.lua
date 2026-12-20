@@ -2070,6 +2070,12 @@ function MapDrawer:OnMapHidden()
     self.expanded = false
 end
 
+local CATEGORY_ICON = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\uQ_logo"
+
+local function LayerCategory()
+    return UQ.L("MAP_LAYER_CATEGORY")
+end
+
 -- Builds once the host exists (the map's first show builds it) and adds the
 -- Layers switch then.
 function MapDrawer:TryBuild()
@@ -2089,6 +2095,8 @@ function MapDrawer:TryBuild()
     local pins = Pins()
     Client.AddMobileMapLayer({
         label = function() return UQ.L("MAP_LAYER_QUEST_MARKERS") end,
+        category = LayerCategory,
+        categoryIcon = CATEGORY_ICON,
         get = function() return pins and pins:QuestMarkersShown() or false end,
         set = function(shown)
             if pins then
@@ -2104,6 +2112,8 @@ function MapDrawer:TryBuild()
         local specs = npcPins:GetMapLayerSpecs()
         local index = 1
         while index <= table.getn(specs) do
+            specs[index].category = LayerCategory
+            specs[index].categoryIcon = CATEGORY_ICON
             Client.AddMobileMapLayer(specs[index])
             index = index + 1
         end

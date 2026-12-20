@@ -723,7 +723,8 @@ local function BareTurnIn(turnIn)
         return nil
     end
     return { bare = true, completable = turnIn.completable, logIndex = turnIn.logIndex,
-        choices = turnIn.choices, rewards = turnIn.rewards, lines = {} }
+        choices = turnIn.choices, rewards = turnIn.rewards, lines = {},
+        choiceRequired = turnIn.choiceRequired }
 end
 
 local function BuildTurnIn(liveTitle, database, language, completable)
@@ -835,7 +836,8 @@ end
 
 local function TurnInSignature(turnIn)
     if not turnIn then return "" end
-    local parts = { turnIn.completable and "C" or "-", tostring(turnIn.title) }
+    local parts = { turnIn.completable and "C" or "-", tostring(turnIn.title),
+        turnIn.choiceRequired and "R" or "" }
     local function Add(items)
         local index = 1
         while index <= table.getn(items) do
@@ -1066,8 +1068,14 @@ local function BuildView(mode)
                     at = at + 1
                 end
             end
+            -- Complete pressed with nothing picked: the card's choice label
+            -- turns red until a reward is clicked (user request).
+            local required = Dialogue.choiceRequiredKey == view.interactionKey
+                and Dialogue.selectedChoice < 1
+            if not required then Dialogue.choiceRequiredKey = nil end
             view.turnIn = BuildRewardPanel(database, language, choices, rewards,
                 marks, true, Dialogue.selectedChoice)
+            if view.turnIn and required then view.turnIn.choiceRequired = true end
             local spell = Client.GetQuestDialogueRewardSpell()
 
             local inspectorCards = {}
@@ -1399,6 +1407,7 @@ function Dialogue:SelectRow(payload)
     end
     if payload.kind == "rewardChoice" then
         self.selectedChoice = payload.index or 0
+        self.choiceRequiredKey = nil
         self.lastSignature = nil
         self:Refresh()
         return
@@ -1461,6 +1470,13 @@ function Dialogue:RunAction(action, fromClick)
     elseif action == "reward" then
         local choices = Client.GetQuestDialogueItems("choice")
         if table.getn(choices) > 1 and self.selectedChoice < 1 then
+            if not Client.IsMobile() then
+                -- Desktop: a red message on the card, no picker.
+                self.choiceRequiredKey = self.lastView and self.lastView.interactionKey
+                self.lastSignature = nil
+                self:Refresh()
+                return
+            end
             self.inspectorOpen = true
             self.lastSignature = nil
             self:Refresh()

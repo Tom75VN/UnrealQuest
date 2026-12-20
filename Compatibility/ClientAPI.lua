@@ -23407,10 +23407,25 @@ function Client.NpcFilterGrid.Paint(row)
     if not entry then
         return
     end
-    Client.SetSettingsCheckbox(row.unrealQuestCheck, entry.checked)
+    -- A category title (another addon's name over its rows): gold, a rule
+    -- under it, no checkbox.
+    local check = row.unrealQuestCheck
+    if entry.header then
+        if check then Client.HideObject(check) end
+    else
+        if check then Client.ShowObject(check) end
+        Client.SetSettingsCheckbox(check, entry.checked)
+    end
+    if row.unrealQuestRule then
+        if entry.header then
+            Client.ShowObject(row.unrealQuestRule)
+        else
+            Client.HideObject(row.unrealQuestRule)
+        end
+    end
     local label = row.unrealQuestLabel
     if label then
-        local color = entry.checked and grid.GOLD or grid.TEXT
+        local color = (entry.checked or entry.header) and grid.GOLD or grid.TEXT
         pcall(label.SetText, label, entry.label or entry.key or "?")
         pcall(label.SetTextColor, label, color[1], color[2], color[3])
     end
@@ -23467,6 +23482,16 @@ function Client.NpcFilterGrid.Row(menu, index)
             pcall(hover.Hide, hover)
             button.unrealQuestHover = hover
         end
+        local ruleOk, rule = pcall(button.CreateTexture, button, nil, "BORDER")
+        if ruleOk and rule then
+            pcall(rule.SetTexture, rule, WORLD_MAP_PIN_TEXTURE)
+            pcall(rule.SetVertexColor, rule, grid.GOLD[1], grid.GOLD[2], grid.GOLD[3], 0.4)
+            pcall(rule.SetHeight, rule, 1)
+            pcall(rule.SetPoint, rule, "BOTTOMLEFT", button, "BOTTOMLEFT", 0, 0)
+            pcall(rule.SetPoint, rule, "BOTTOMRIGHT", button, "BOTTOMRIGHT", 0, 0)
+            pcall(rule.Hide, rule)
+            button.unrealQuestRule = rule
+        end
     end
     if type(button.CreateFontString) == "function" then
         local labelOk, label = pcall(button.CreateFontString, button, nil, "OVERLAY", "GameFontHighlight")
@@ -23483,6 +23508,8 @@ function Client.NpcFilterGrid.Row(menu, index)
     end
     button.unrealQuestCheck = check
     pcall(button.SetScript, button, "OnEnter", function()
+        local entry = button.unrealQuestEntry
+        if entry and entry.header then return end
         if button.unrealQuestHover then pcall(button.unrealQuestHover.Show, button.unrealQuestHover) end
     end)
     pcall(button.SetScript, button, "OnLeave", function()
@@ -23490,7 +23517,7 @@ function Client.NpcFilterGrid.Row(menu, index)
     end)
     pcall(button.SetScript, button, "OnClick", function()
         local entry = button.unrealQuestEntry
-        if not entry then
+        if not entry or entry.header then
             return
         end
         entry.checked = not entry.checked
@@ -23527,27 +23554,44 @@ function Client.NpcFilterGrid.Layout(menu, entries, total)
     local perColumn = math.ceil(total / columns)
     local columnWidth = grid.INNER * 4 + grid.ICON + widest
         + grid.CHECK * ModernCheckbox.width / ModernCheckbox.height
+    -- Columns fill top to bottom; a category title (entry.header) never ends
+    -- a column, it moves down with its first row.
+    local counts, column = { 0 }, 1
     index = 1
     while index <= total do
+        local entry = entries[index]
+        local filled = counts[column] >= perColumn
+        local orphan = entry.header and counts[column] >= perColumn - 1
+        if column < columns and (filled or orphan) then
+            column = column + 1
+            counts[column] = 0
+        end
         local row = grid.rows[index]
         if row then
-            local column = math.floor((index - 1) / perColumn)
-            local slot = index - 1 - column * perColumn
             Client.SetObjectSize(row, columnWidth, grid.ROW_HEIGHT)
             pcall(row.ClearAllPoints, row)
             pcall(row.SetPoint, row, "TOPLEFT", menu, "TOPLEFT",
-                grid.PADDING + column * (columnWidth + grid.COLUMN_GAP),
-                -(grid.PADDING + slot * (grid.ROW_HEIGHT + grid.ROW_GAP)))
+                grid.PADDING + (column - 1) * (columnWidth + grid.COLUMN_GAP),
+                -(grid.PADDING + counts[column] * (grid.ROW_HEIGHT + grid.ROW_GAP)))
             Client.ShowObject(row)
         end
+        counts[column] = counts[column] + 1
         index = index + 1
     end
     while grid.rows[index] do
         Client.HideObject(grid.rows[index])
         index = index + 1
     end
-    return 2 * grid.PADDING + columns * columnWidth + (columns - 1) * grid.COLUMN_GAP,
-        2 * grid.PADDING + perColumn * grid.ROW_HEIGHT + (perColumn - 1) * grid.ROW_GAP
+    local tallest = 0
+    index = 1
+    while index <= column do
+        if counts[index] > tallest then
+            tallest = counts[index]
+        end
+        index = index + 1
+    end
+    return 2 * grid.PADDING + column * columnWidth + (column - 1) * grid.COLUMN_GAP,
+        2 * grid.PADDING + tallest * grid.ROW_HEIGHT + (tallest - 1) * grid.ROW_GAP
 end
 
 -- The x offset that keeps a `width`-wide menu hung under `anchorFrame` inside
@@ -32611,7 +32655,7 @@ function Client.RenderQuestDialogueInlineRewards(frame, panel, turnIn, spec)
     local tiles = panel.unrealQuestTiles or {}
     local tileIndex = 1
     local sectionIndex = 1
-    local function Section(labelText, items)
+    local function Section(labelText, items, warn)
         if not items or table.getn(items) == 0 then return end
         if sectionIndex > 1 then cursor = cursor + spec.sectionGap - spec.gap end
         local label = panel.unrealQuestSections[sectionIndex]
@@ -32619,7 +32663,11 @@ function Client.RenderQuestDialogueInlineRewards(frame, panel, turnIn, spec)
         if label then
             Client.ScaleQuestDialogueFont(label, spec.labelSize)
             pcall(label.SetText, label, labelText)
-            pcall(label.SetTextColor, label, ink[1], ink[2], ink[3])
+            if warn then
+                pcall(label.SetTextColor, label, 1, 0.2, 0.2)
+            else
+                pcall(label.SetTextColor, label, ink[1], ink[2], ink[3])
+            end
             label.unrealQuestFitText = nil
             label.unrealQuestBoxWidth = 300
             Client.FitQuestDialogueLabel(label, { 0, 0, 300 })
@@ -32716,7 +32764,9 @@ function Client.RenderQuestDialogueInlineRewards(frame, panel, turnIn, spec)
     end
     local choices = turnIn.choices or {}
     local rewards = turnIn.rewards or {}
-    Section(UQ.L("DIALOGUE_CHOOSE_REWARD"), choices)
+    local required = turnIn.choiceRequired and true or nil
+    Section(UQ.L(required and "DIALOGUE_PICK_REWARD" or "DIALOGUE_CHOOSE_REWARD"),
+        choices, required)
     Section(UQ.L(table.getn(choices) > 0 and "DIALOGUE_ALSO_RECEIVE"
         or "DIALOGUE_RECEIVE_REWARD"), rewards)
     while sectionIndex <= table.getn(panel.unrealQuestSections) do
@@ -32912,12 +32962,13 @@ function Client.RenderQuestDialogueTurnIn(frame, turnIn)
     local tiles = panel.unrealQuestTiles or {}
     local tileIndex = 1
     local sectionIndex = 1
-    local function Section(labelText, items)
+    local function Section(labelText, items, warn)
         if not items or table.getn(items) == 0 then return end
         local label = panel.unrealQuestSections[sectionIndex]
         sectionIndex = sectionIndex + 1
         if label then
             Text(label, labelText, maxInnerWidth)
+            if warn then pcall(label.SetTextColor, label, 1, 0.2, 0.2) end
             Measure(label)
             Client.AnchorQuestDialogue(label, "TOPLEFT", panel, "TOPLEFT", layout.PAD, -offset)
             Client.ShowObject(label)
@@ -33056,7 +33107,9 @@ function Client.RenderQuestDialogueTurnIn(frame, turnIn)
     end
     local choices = turnIn.choices or {}
     local rewards = turnIn.rewards or {}
-    Section(UQ.L("DIALOGUE_CHOOSE_REWARD"), choices)
+    local required = turnIn.choiceRequired and true or nil
+    Section(UQ.L(required and "DIALOGUE_PICK_REWARD" or "DIALOGUE_CHOOSE_REWARD"),
+        choices, required)
     Section(UQ.L(table.getn(choices) > 0 and "DIALOGUE_ALSO_RECEIVE"
         or "DIALOGUE_RECEIVE_REWARD"), rewards)
     while sectionIndex <= table.getn(panel.unrealQuestSections) do

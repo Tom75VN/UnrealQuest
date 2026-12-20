@@ -482,6 +482,7 @@ UQ.RegisterLocale("frFR", {
     ["DIALOGUE_NPC"] = "Donneur de quete",
     ["DIALOGUE_OBJECTIVES"] = "Objectifs",
     ["DIALOGUE_OBJECTIVES_INLINE"] = "Objectifs :",
+    ["DIALOGUE_PICK_REWARD"] = "Choisissez une recompense !",
     ["DIALOGUE_READY_TO_TURN_IN"] = "Prete a etre rendue",
     ["DIALOGUE_RECEIVE_MONEY"] = "Vous recevrez : %s",
     ["DIALOGUE_RECEIVE_REWARD"] = "Vous recevrez",

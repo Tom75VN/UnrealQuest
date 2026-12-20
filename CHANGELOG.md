@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- World map: the filters are now saved per character instead of for the whole account.
+
+#### Desktop
+
+- World map: the Filters menu lists other addons' options under their own name.
+- Quest dialogue: Complete with no reward picked now shows a red "Choose a reward!" instead of opening a menu.
+
+#### Mobile
+
+- World map: quest options in the Layers menu are grouped under Unreal Quest.
+
 ## 0.8.7
 
 ### Fixed

@@ -24,11 +24,12 @@ TWO STORES, AND THE LINE BETWEEN THEM.
     holds what a character DID: the quest-completion record and the state of
     the pfQuest import that can seed it. A completion is a fact about one
     character; sharing it across an account marks quests done on a level-1 alt
-    that has never left its starting zone.
+    that has never left its starting zone. It also holds the map filters, the
+    one group of settings each character picks for itself.
 
-`CHARACTER_SECTIONS` below is the whole of that split -- naming a section there
-is what moves it, and every caller keeps using GetSection/SetSectionEntry
-unchanged. The per-character file layout is established from disk (see the
+`CHARACTER_SECTIONS` and `CHARACTER_SETTINGS` below are the whole of that split
+-- naming a section or a setting there is what moves it, and every caller keeps
+using Get/Set and GetSection/SetSectionEntry unchanged. The per-character file layout is established from disk (see the
 `savedvariables.per_addon_files_and_foreign_globals` knowledge record): this
 client writes `## SavedVariablesPerCharacter` globals to
 `Saved/Account/<account>/<realm>/<character>/SavedVariables/<AddonName>.lua`,
@@ -98,6 +99,32 @@ local CHARACTER_SECTIONS = {
     -- search field). Normally empty; a disconnect mid-typing leaves it filled
     -- and the next login puts the keys back. Bindings can be per-character.
     searchHeldKeys = true,
+}
+
+-- Settings kept per character: the switches of the map's filter menus
+-- (Map/MapFilterMenu.lua, the mobile Layers menu and the minimap tracking
+-- menu), since what a character looks for depends on its class and
+-- professions (user request, 2026-12-20).
+local CHARACTER_SETTINGS = {
+    mapQuestMarkers = true,
+    npcCategoryAuctioneer = true,
+    npcCategoryBanker = true,
+    npcCategoryBattlemaster = true,
+    npcCategoryFlight = true,
+    npcCategoryInnkeeper = true,
+    npcCategoryMailbox = true,
+    npcCategoryMeetingstone = true,
+    npcCategoryRepair = true,
+    npcCategorySpirithealer = true,
+    npcCategoryStablemaster = true,
+    npcCategoryVendor = true,
+    npcCategoryTrainer = true,
+    npcCategoryInstances = true,
+    npcCategoryChests = true,
+    npcCategoryHerbs = true,
+    npcCategoryMines = true,
+    npcCategoryFish = true,
+    npcCategoryRares = true,
 }
 
 local defaults = {
@@ -726,6 +753,17 @@ local function MigrateHistoryToCharacter(account, character)
     end
 end
 
+-- The map filters used to be account settings. A character without its own
+-- value starts from what the account had saved; the account copy stays unread
+-- afterwards, for the same reason as the history above.
+local function SeedCharacterSettings(account, character)
+    for key in pairs(CHARACTER_SETTINGS) do
+        if character[key] == nil then
+            character[key] = account[key]
+        end
+    end
+end
+
 function Config:OnInit()
     if type(UnrealQuestDB) ~= "table" then
         UnrealQuestDB = {}
@@ -754,9 +792,10 @@ function Config:OnInit()
     UnrealQuestCharDB = Sanitize(UnrealQuestCharDB)
     UnrealQuestCharDB.schema = SCHEMA
     MigrateHistoryToCharacter(UnrealQuestDB, UnrealQuestCharDB)
+    SeedCharacterSettings(UnrealQuestDB, UnrealQuestCharDB)
 
     for key, value in pairs(defaults) do
-        if UnrealQuestDB[key] == nil then
+        if not CHARACTER_SETTINGS[key] and UnrealQuestDB[key] == nil then
             UnrealQuestDB[key] = value
         end
     end
@@ -872,6 +911,14 @@ function Config:StoreFor(name)
     return self.store
 end
 
+-- Which store a setting belongs to, as StoreFor does for sections.
+function Config:StoreForSetting(key)
+    if CHARACTER_SETTINGS[key] then
+        return self.characterStore
+    end
+    return self.store
+end
+
 -- Per-character scalars, for state that belongs to one character but is not a
 -- keyed set: the pfQuest import's pending flag and the addon state it has to
 -- put back. Same safety rules as Config:Set.
@@ -899,10 +946,11 @@ function Config:SetCharacter(key, value)
 end
 
 function Config:Get(key)
-    if not self.store then
+    local store = self:StoreForSetting(key)
+    if not store then
         return defaults[key]
     end
-    local value = self.store[key]
+    local value = store[key]
     if value == nil then
         return defaults[key]
     end
@@ -912,18 +960,20 @@ end
 -- The saved value alone, nil when the key only has its default. For one-time
 -- migrations that must convert what a player saved and leave defaults alone.
 function Config:GetStored(key)
-    return self.store and self.store[key]
+    local store = self:StoreForSetting(key)
+    return store and store[key]
 end
 
 function Config:Set(key, value)
-    if not self.store then
+    local store = self:StoreForSetting(key)
+    if not store then
         return false
     end
     if not IsSafeScalar(value) then
         UQ:Warn(UQ.L("CONFIG_UNSUPPORTED_VALUE", tostring(key)))
         return false
     end
-    self.store[key] = value
+    store[key] = value
     return true
 end
 

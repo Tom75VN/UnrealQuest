@@ -2390,7 +2390,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.8.7'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.9.0'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -2892,9 +2892,9 @@ check("the mobile reward picker fits its two cards", rt.eval("""(function()
     content:SetHeight(height)
     return ok
 end)()"""))
-check("completion without a required choice reopens a visible warning", rt.eval("""
-    UnrealQuestDialogueInspector:IsShown()
-        and UnrealQuestDialogueInspectorWarning:IsShown()
+check("desktop completion without a required choice warns on the card", rt.eval("""
+    not UnrealQuestDialogueInspector:IsShown()
+        and UnrealQuest:GetModule('Dialogue').lastView.turnIn.choiceRequired == true
         and UQ_TEST_DIALOGUE_ACTION ~= 'reward'
 """))
 
@@ -7731,7 +7731,7 @@ rt.execute("""
     UnrealQuest:GetModule('NpcPins'):Refresh()
 """)
 check("selecting trainers persists the option", rt.eval(
-    "UnrealQuestDB.npcCategoryTrainer == true"))
+    "UnrealQuestCharDB.npcCategoryTrainer == true"))
 check("selecting an NPC finder service shows the tracked-quest accent bar", rt.eval("""(function()
     local mark = UnrealQuestNpcFilterRow1.unrealQuestCheckMark
     local accent = UnrealQuest.colors.accent
@@ -24528,7 +24528,7 @@ check("each map filter follows it as its own Layers switch", rt.eval("""(functio
 end)()"""), str(rt.eval("table.getn(UQ_TEST_LAYERS)")))
 rt.execute("UQ_TEST_LAYERS[1].set(false)")
 check("switching the layer off hides the quest markers on the mobile map", rt.eval("""
-    UnrealQuestDB.mapQuestMarkers == false
+    UnrealQuestCharDB.mapQuestMarkers == false
         and UnrealQuest:GetModule('WorldMapPins'):QuestMarkersShown() == false
         and UQ_TEST_LAYERS[1].get() == false
 """))
@@ -25061,7 +25061,7 @@ rt.execute("""
     zoomOut:SetWidth(460) zoomOut:SetHeight(72)
     UQ_TEST_STOCK_ZONETEST = UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest
     UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = function() return nil end
-    UnrealQuestDB.mapQuestMarkers = false
+    UnrealQuestCharDB.mapQuestMarkers = false
     drawer:Activate()
     UQ_TEST_CLOCK = UQ_TEST_CLOCK + 10
     drawer:Tick()
@@ -25221,7 +25221,7 @@ rt.execute("""
     end
     drawer.active = false
     UnrealQuest:GetModule('TrackerFrame').GetZoneQuestTest = UQ_TEST_STOCK_ZONETEST
-    UnrealQuestDB.mapQuestMarkers = true
+    UnrealQuestCharDB.mapQuestMarkers = true
     UnrealQuest.Client.IsWorldMapOpen = UQ_TEST_STOCK_ISOPEN
     WorldMapFrame.GetTop, WorldMapButton.GetTop = UQ_TEST_STOCK_TOP, UQ_TEST_STOCK_BUTTON_TOP
     WorldMapFrame.width, WorldMapFrame.height = UQ_TEST_STOCK_LOG[1], UQ_TEST_STOCK_LOG[2]

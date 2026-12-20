@@ -473,6 +473,7 @@ UQ.RegisterLocale("zhCN", {
     ["DIALOGUE_OBJECTIVES"] = "任务目标",
     ["DIALOGUE_OBJECTIVES_INLINE"] = "任务目标：",
     ["DIALOGUE_PAGE"] = "第 %d / %d 页",
+    ["DIALOGUE_PICK_REWARD"] = "请选择一项奖励!",
     ["DIALOGUE_READY_TO_TURN_IN"] = "可以交付",
     ["DIALOGUE_RECEIVE_MONEY"] = "你将获得：%s",
     ["DIALOGUE_RECEIVE_REWARD"] = "你将获得",

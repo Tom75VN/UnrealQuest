@@ -510,6 +510,7 @@ UQ.RegisterLocale("ruRU", {
     ["DIALOGUE_OBJECTIVES"] = "Цели",
     ["DIALOGUE_OBJECTIVES_INLINE"] = "Цели:",
     ["DIALOGUE_PAGE"] = "Страница %d / %d",
+    ["DIALOGUE_PICK_REWARD"] = "Выберите награду!",
     ["DIALOGUE_READY_TO_TURN_IN"] = "Можно сдавать",
     ["DIALOGUE_RECEIVE_MONEY"] = "Вы получите: %s",
     ["DIALOGUE_RECEIVE_REWARD"] = "Вы получите",
