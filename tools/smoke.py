@@ -2390,7 +2390,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.9.0'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.9.1'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -10456,6 +10456,19 @@ check("a strip trimmed at the rim interpolates its texels", rt.eval("""(function
 end)()"""))
 # A square minimap clips each patch to its own rectangle: one texture, the
 # corners the circle used to cut away included, texels interpolated in u.
+check("a reused area texture takes the new right texcoord", rt.eval("""(function()
+    local areas = UnrealQuest:GetModule('MinimapAreas')
+    local record = { -5, -5, 5, 5, 0.9, 0.1 }
+    areas.entries = { { quest = { titleKey = 'uqtestreuse' }, records = { record },
+        minX = -5, minY = -5, maxX = 5, maxY = 5 } }
+    areas.lastProjectKey = nil
+    areas:Project(0, 0, 1, 72, nil, nil, true)
+    record[6] = 0.9
+    areas.lastProjectKey = nil
+    areas:Project(0, 0, 1, 72, nil, nil, true)
+    local placed = UQ_TEST_AREA_PLACED(areas)
+    return table.getn(placed) == 1 and placed[1].u1 == 0.9 and placed[1].u2 == 0.9
+end)()"""))
 check("on a square minimap an area fills the corners and stays inside the square",
       rt.eval("""(function()
     local areas = UnrealQuest:GetModule('MinimapAreas')
@@ -11534,6 +11547,23 @@ check("a bag cache key ignores items outside its dependency list", rt.eval("""(f
 end)()"""))
 
 # Lever 1, which this client has never offered: an arrow handed over as a Model
+check("a turn-in pin stays above the arrow and every pin in both lever states",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('MinimapPins')
+    local config = UnrealQuest:GetModule('Config')
+    local turnIn = pins:GetTurnInPin(1)
+    local dot = pins:GetObjectivePin(1)
+    if not turnIn or not dot then return false end
+    local lowered = turnIn.frameLevel == 130 and dot.frameLevel < 130
+    config:Set('minimapPinsBelowArrow', false)
+    pins.dirty = true
+    pins:Refresh()
+    local restored = turnIn.frameLevel == 130 and dot.frameLevel == 120
+    config:Set('minimapPinsBelowArrow', true)
+    pins.dirty = true
+    pins:Refresh()
+    return lowered and restored and turnIn.frameLevel == 130
+end)()"""))
 # child of Minimap is RAISED above the pins instead, exactly as the installed
 # pfQuest does on Vanilla, and the pins stay in their measured band. Run last in
 # this block because raising the arrow is a one-way answer for the session.
@@ -23973,9 +24003,10 @@ rt.execute("""
 """)
 
 rt.execute("SlashCmdList.UNREALQUEST('tracker mobile')")
-check("/uq tracker mobile hands the screen back to the full window", rt.eval(
+check("/uq tracker mobile turns the panel into the zone's list, not the HUD window", rt.eval(
     "UnrealQuestDB.trackerMobileCompact == false "
-    "and not UnrealQuestMobileTracker:IsShown() and UnrealQuestTracker:IsShown()"))
+    "and UnrealQuest:GetModule('MobileTracker').mode == 'list' "
+    "and UnrealQuestMobileTracker:IsShown() and not UnrealQuestTracker:IsShown()"))
 rt.execute("SlashCmdList.UNREALQUEST('tracker mobile')")
 check("and back to the compact panel", rt.eval(
     "UnrealQuestDB.trackerMobileCompact == true "
@@ -24358,27 +24389,10 @@ check("a stock Quest Log the client opens is replaced by the journal on its ques
 end)()"""))
 rt.execute("""
     UnrealQuestMobileJournalClose:GetScript('OnClick')()
-    UnrealQuest:GetModule('MobileJournal'):SetEnabled(false)
-    local mobile = UnrealQuest:GetModule('MobileTracker')
-    mobile.expanded = true
-    mobile.signature = nil
-    mobile:Refresh()
-    local index = 1
-    while getglobal('UnrealQuestMobileTrackerRowaction' .. index) do
-        local row = getglobal('UnrealQuestMobileTrackerRowaction' .. index)
-        if row.unrealQuestAction == 'journal' and row:IsShown() then
-            row:GetScript('OnClick')()
-            break
-        end
-        index = index + 1
-    end
 """)
-check("with the journal off, Open Journal opens the stock Quest Log again", rt.eval(
-    "not UnrealQuestMobileJournal:IsShown() and QuestLogFrame:IsShown()"))
 rt.execute("""
     QuestLogFrame:Hide()
     local journal = UnrealQuest:GetModule('MobileJournal')
-    journal:SetEnabled(true)
     journal:Close()
     journal.active = false
     local mainQuest = UnrealQuest:GetModule('MainQuest')
@@ -24386,6 +24400,133 @@ rt.execute("""
     mainQuest.automatic = UQ_TEST_JOURNAL_MAIN[2]
     mainQuest:Persist()
 """)
+
+# Compact quest tracker off: the panel lists the zone's quests under a clip.
+rt.execute("""
+    UQ_TEST_LOG = {
+        { "Elwynn Forest", 0, nil, 1, nil, nil },
+        { "Kobold Camp Cleanup", 7, nil, nil, nil, nil,
+          { { "Kobold Vermin slain: 10/10", "monster", 1 },
+            { "Kobold Worker slain: 2/12", "monster", nil } } },
+        { "Wolves Across the Border", 6, nil, nil, nil, nil,
+          { { "Diseased Young Wolf slain: 1/8", "monster", nil } } },
+        { "Red Linen Goods", 8, nil, nil, nil, nil,
+          { { "Red Linen Bandana: 0/6", "item", nil } } },
+        { "Princess Must Die", 9, nil, nil, nil, nil,
+          { { "Brass Collar: 0/2", "item", nil } } },
+    }
+    UnrealQuest:GetModule('QuestState'):Scan()
+    for pass = 1, 4 do UnrealQuest:GetModule('QuestState'):RefreshObjectiveSlice() end
+    local config = UnrealQuest:GetModule('Config')
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    UQ_TEST_LIST_PRIOR = { config:Get('trackerCurrentZoneOnly'),
+        UnrealQuest:GetModule('MainQuest'):Get() }
+    config:Set('trackerCurrentZoneOnly', false)
+    UnrealQuest:GetModule('MainQuest'):Set('koboldcampcleanup')
+    mobile.expanded = false
+    mobile:SetEnabled(false)
+""")
+check("with compact off, the panel lists the other quests under the followed one", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'list'
+        and UnrealQuestMobileTracker.unrealQuestList.clip:IsShown()
+        and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Kobold', 1, true) ~= nil
+        and UnrealQuestMobileTrackerListRowobjective2.unrealQuestLabel.text == 'Kobold Worker slain: 2/12'
+        and UnrealQuestMobileTrackerListRowobjective3.unrealQuestLabel.text == 'Diseased Young Wolf slain: 1/8'
+        and UnrealQuestMobileTrackerListRowquest1.unrealQuestAction == 'follow'
+        and string.find(UnrealQuestMobileTrackerListRowquest1.unrealQuestLabel.text, 'Wolves', 1, true) ~= nil
+        and UnrealQuestMobileTrackerListRowquest1.unrealQuestDot:IsShown()
+        and UnrealQuestMobileTrackerListRowquest3:IsShown()
+        and (UnrealQuestMobileTrackerListRowquest4 == nil or not UnrealQuestMobileTrackerListRowquest4:IsShown())
+        and (UnrealQuestMobileTrackerRowobjective1 == nil or not UnrealQuestMobileTrackerRowobjective1:IsShown())
+        and UnrealQuestMobileTrackerRowaction1:IsShown()
+"""))
+check("an unstarted quest is its name alone, as in the tracker window", rt.eval(
+    "UnrealQuestMobileTrackerListRowobjective4 == nil or not UnrealQuestMobileTrackerListRowobjective4:IsShown()"))
+rt.execute("""
+    UnrealQuest:GetModule('Config'):Set('trackerHideUnstartedQuests', false)
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+    UQ_TEST_LIST_UNFOLDED = UnrealQuestMobileTrackerListRowobjective5
+        and UnrealQuestMobileTrackerListRowobjective5:IsShown()
+    UnrealQuest:GetModule('Config'):Set('trackerHideUnstartedQuests', true)
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("with that option off, the list shows its objectives too", rt.eval("UQ_TEST_LIST_UNFOLDED"))
+check("the list is capped: title, the scrolled view, Open Journal", rt.eval("""(function()
+    local spec = UnrealQuest.Client.MOBILE_TRACKER
+    return UnrealQuestMobileTracker:GetHeight() == spec.PADDING * 2 + spec.HEIGHT.title + spec.LIST_VIEW
+        + spec.GAP + spec.HEIGHT.action
+end)()"""))
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    local clip = UnrealQuestMobileTracker.unrealQuestList.clip
+    clip.GetLeft = function() return 0 end
+    clip.GetRight = function() return 1000 end
+    clip.GetBottom = function() return 0 end
+    clip.GetTop = function() return 1000 end
+    UQ_TEST_LIST_MAX = mobile.listMax
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = 100, 100
+    mobile:StepScroll()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.02
+    UQ_TEST_CURSOR_Y = 120
+    mobile:StepScroll()
+    UQ_TEST_LIST_DRAGGED = mobile.listScroll
+    UQ_TEST_LIST_BODY_Y = UnrealQuestMobileTracker.unrealQuestList.body.point[5]
+    UnrealQuestMobileTrackerListRowquest1:GetScript('OnClick')()
+    UQ_TEST_LIST_KEPT = UnrealQuest:GetModule('MainQuest'):Get()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.1
+    mobile:StepScroll()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.02
+    mobile:StepScroll()
+    UQ_TEST_LIST_GLIDED = mobile.listScroll
+""")
+check("the scroll child is as tall as the view, so an unfold never flashes the list's end", rt.eval("""
+    UnrealQuestMobileTracker.unrealQuestList.child:GetHeight() == UnrealQuest.Client.MOBILE_TRACKER.LIST_VIEW
+        and UnrealQuestMobileTracker.unrealQuestList.body:GetHeight() > UnrealQuest.Client.MOBILE_TRACKER.LIST_VIEW
+"""))
+check("the list follows the finger by its own distance and glides after a flick", rt.eval("""
+    UQ_TEST_LIST_MAX == 40
+        and UQ_TEST_LIST_DRAGGED == 20
+        and UQ_TEST_LIST_BODY_Y == 20
+        and UQ_TEST_LIST_GLIDED > 20 and UQ_TEST_LIST_GLIDED <= UQ_TEST_LIST_MAX
+"""), str(rt.eval("tostring(UQ_TEST_LIST_MAX) .. ' ' .. tostring(UQ_TEST_LIST_DRAGGED) .. ' ' .. tostring(UQ_TEST_LIST_GLIDED)")))
+check("a click that ends a drag follows nothing",
+      rt.eval("UQ_TEST_LIST_KEPT == 'koboldcampcleanup'"))
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+    UnrealQuestMobileTrackerListRowquest1:GetScript('OnClick')()
+""")
+check("a tap on another quest follows it and returns the list to its top", rt.eval("""
+    UnrealQuest:GetModule('MainQuest'):Get() == 'wolvesacrosstheborder'
+        and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Wolves', 1, true) ~= nil
+        and UnrealQuest:GetModule('MobileTracker').listScroll == 0
+"""))
+rt.execute("""
+    UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()
+    UQ_TEST_LIST_FOLDED = UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+        and not UnrealQuestMobileTracker.unrealQuestList.clip:IsShown()
+    UnrealQuestMobileTrackerRowtitle1Toggle:GetScript('OnClick')()
+    UQ_TEST_CLOCK = UQ_TEST_CLOCK + 60
+    UnrealQuest:GetModule('MobileTracker'):Refresh()
+""")
+check("the chevron folds the list, and the open list does not close by itself", rt.eval(
+    "UQ_TEST_LIST_FOLDED and UnrealQuest:GetModule('MobileTracker').mode == 'list'"
+    " and UnrealQuestMobileTracker.unrealQuestList.clip:IsShown()"))
+rt.execute("""
+    local config = UnrealQuest:GetModule('Config')
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    mobile.expanded = false
+    mobile:SetEnabled(true)
+    config:Set('trackerCurrentZoneOnly', UQ_TEST_LIST_PRIOR[1])
+    UQ_TEST_LOG[3][7][1][1] = 'Diseased Young Wolf slain: 0/8'
+    for pass = 1, 4 do UnrealQuest:GetModule('QuestState'):RefreshObjectiveSlice() end
+    UQ_TEST_CURSOR_X, UQ_TEST_CURSOR_Y = -1, -1
+""")
+check("with compact on the panel is the followed quest alone again", rt.eval("""
+    UnrealQuest:GetModule('MobileTracker').mode == 'compact'
+        and not UnrealQuestMobileTracker.unrealQuestList.clip:IsShown()
+"""))
 
 rt.execute("""
     local mobile = UnrealQuest:GetModule('MobileTracker')

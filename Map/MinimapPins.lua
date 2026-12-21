@@ -975,6 +975,7 @@ function MinimapPins:GetTurnInPin(index)
         Client.HideObject(pin)
         Client.SetMinimapPinTexture(pin, Client.ACTIVE_QUEST_TEXTURE)
         Client.SetMinimapPinSize(pin, TURNIN_ICON_WIDTH, TURNIN_ICON_HEIGHT)
+        Client.SetMinimapPinOnTop(pin)
         self:SetPinHandlers(pin)
     end
     return pin

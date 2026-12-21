@@ -6599,6 +6599,8 @@ local minimapArrow = {
     -- pfQuest's 8 cannot do here, since this addon's pins sit at 120.
     PIN_LEVEL = 120,
     RAISED_LEVEL = 125,
+    -- Turn-in "?" pins: over every other pin and over the arrow.
+    TOP_LEVEL = 130,
     -- Every minimap pin created so far, so a change of lever re-levels the
     -- pins already in the pools instead of reaching only later ones.
     pins = {},
@@ -6659,7 +6661,7 @@ end
 
 -- The level a minimap pin is created at, and the level every existing pin is
 -- moved to when the lever changes.
-function minimapArrow.Level()
+function minimapArrow.Level(onTop)
     local map = Client.GetMinimap()
     local base = nil
     if map and type(map.GetFrameLevel) == "function" then
@@ -6667,6 +6669,13 @@ function minimapArrow.Level()
         if ok and type(level) == "number" then
             base = level
         end
+    end
+    if onTop then
+        -- Exempt from the lever: the same height in both of its states.
+        if base and base + 30 > minimapArrow.TOP_LEVEL then
+            return base + 30
+        end
+        return minimapArrow.TOP_LEVEL
     end
     if minimapArrow.below and not minimapArrow.raised then
         -- Just above the minimap itself, so the terrain cannot swallow the
@@ -6690,7 +6699,7 @@ function minimapArrow.Apply(frame)
     if not frame or type(frame.SetFrameLevel) ~= "function" then
         return false
     end
-    local level = minimapArrow.Level()
+    local level = minimapArrow.Level(frame.unrealQuestOnTop)
     frame.unrealQuestBaseFrameLevel = level
     local boost = frame.unrealQuestLevelBoost
     if type(boost) ~= "number" then
@@ -6811,6 +6820,17 @@ function Client.CreateMinimapPin(index, size, red, green, blue)
     return frame
 end
 
+-- Lifts one minimap pin over every other pin and over the player arrow (user
+-- request: the turn-in "?"). Kept on the frame so a lever change re-levels it
+-- to the same place.
+function Client.SetMinimapPinOnTop(frame)
+    if not frame then
+        return false
+    end
+    frame.unrealQuestOnTop = true
+    return minimapArrow.Apply(frame)
+end
+
 -- The minimap's quest-area layer (Map/MinimapAreas.lua): one mouse-disabled
 -- Frame child of Minimap holding flat texture patches, the same patches the
 -- world map's contours are built from. It is registered with the player-arrow
@@ -6870,7 +6890,10 @@ function Client.PlaceMinimapAreaPatch(texture, path, left, top, width, height,
         or type(texture.SetPoint) ~= "function" then
         return false
     end
-    local styleKey = path .. "|" .. tostring(u1) .. "|" .. tostring(v1)
+    -- Every texcoord is part of the key: pooled textures move between flat and
+    -- fading patches that share u1, and a stale u2 leaves a hole in the area.
+    local styleKey = path .. "|" .. tostring(u1) .. "|" .. tostring(u2)
+        .. "|" .. tostring(v1) .. "|" .. tostring(v2)
         .. "|" .. tostring(red) .. "|" .. tostring(green) .. "|" .. tostring(blue)
     if texture.unrealQuestStyleKey ~= styleKey then
         texture.unrealQuestStyleKey = styleKey
@@ -16256,7 +16279,14 @@ Client.MOBILE_TRACKER = {
     GAP = 4,
     -- `icon` is the logo alone (the shrunk panel), a square; the title row is
     -- 44 tall so its logo and chevron tap zones are finger-sized.
-    HEIGHT = { icon = 44, title = 44, quest = 38, objective = 28, combat = 30, action = 36 },
+    HEIGHT = { icon = 44, title = 44, quest = 32, objective = 28, combat = 30, action = 36 },
+    -- The quest list's view under the title (compact tracker off): the
+    -- followed quest's objective and two or three more quests; the rest
+    -- scrolls. The chat is below the panel, so no taller.
+    LIST_VIEW = 164,
+    -- Another quest's map point before its name in that list.
+    QUEST_DOT_X = 19,
+    QUEST_DOT_SIZE = 18,
     -- Quest names and the buttons drew too big in the large face (user
     -- request 2026-11-29).
     FONT = {
@@ -16270,7 +16300,7 @@ Client.MOBILE_TRACKER = {
     -- Objectives carry no bullet: their text starts under the logo's left
     -- edge (ICON_X), a finished one told by its green text (user request
     -- 2026-11-29).
-    INDENT = { title = 77, quest = 16, objective = 10, combat = 12, action = 0 },
+    INDENT = { title = 77, quest = 34, objective = 10, combat = 12, action = 0 },
     -- The quest's map point before its title: centre, after the logo; half
     -- as large again as the 14px bullet it was (user request 2026-11-29).
     TITLE_DOT_X = 60,
@@ -16298,7 +16328,7 @@ Client.MOBILE_TRACKER = {
     -- A changed objective's highlight, a flat gold wash behind its row.
     FLASH_COLOR = { 1, 0.82, 0, 0.22 },
     -- Kinds that carry a chevron on their right, and the room kept for it.
-    ARROW_KINDS = { title = true, quest = true },
+    ARROW_KINDS = { title = true },
     MARKER_WIDTH = 34,
     ARROW_SIZE = 20,
     ARROW_INSET = 10,
@@ -16536,12 +16566,13 @@ function Client.GetMobileTrackerRow(frame, kind, index, onClick)
             side = side + 1
         end
     elseif kind == "quest" then
-        row.unrealQuestSlices = Client.BuildMobileTrackerSlices(frame, "BORDER", spec.CARD_EDGE, row)
-        local slice = 1
-        while spec.SLICES[slice] do
-            Own(row.unrealQuestSlices[spec.SLICES[slice]], true)
-            slice = slice + 1
+        -- Another quest of the list: its map point and name, no card.
+        local dot = Own(CreateSolid(frame, "ARTWORK", 1, 1, 1, 1))
+        if dot then
+            pcall(dot.SetPoint, dot, "CENTER", row, "LEFT", spec.QUEST_DOT_X, 0)
+            Client.SetObjectSize(dot, spec.QUEST_DOT_SIZE, spec.QUEST_DOT_SIZE)
         end
+        row.unrealQuestDot = dot
     elseif kind == "title" or kind == "icon" then
         -- The addon logo: at the title row's left, or alone in the icon.
         local logo = Own(CreateSolid(frame, "ARTWORK", 1, 1, 1, 1), true)
@@ -16833,6 +16864,77 @@ function Client.GetPlayerPortraitFrame()
         index = index + 1
     end
     return nil
+end
+
+-- The mobile tracker's quest list (compact tracker off): the journal's clip
+-- (Client.CreateMobileJournalList: an addon ScrollFrame whose offset stays 0
+-- while the body inside is re-anchored, SetVerticalScroll overshooting on
+-- Android). The body stands in for the panel as the owner of its rows, so
+-- their regions are clipped with it. The clip takes the mouse, so a drag
+-- between two rows does not turn the camera.
+function Client.CreateMobileTrackerList(frame)
+    local name = frame and frame.unrealQuestName
+    if type(name) ~= "string" then
+        return nil
+    end
+    local clip, child, body = Client.CreateMobileJournalList(name .. "List", frame)
+    if not clip then
+        return nil
+    end
+    Client.SetMobileJournalRowMouse(clip, true)
+    body.unrealQuestName = name .. "List"
+    body.unrealQuestRows = {}
+    return { clip = clip, child = child, body = body }
+end
+
+function Client.PlaceMobileTrackerList(list, frame, left, top, width, viewHeight, contentHeight, offset)
+    local clip = list and list.clip
+    if not clip or type(clip.SetPoint) ~= "function" then
+        return false
+    end
+    if type(clip.ClearAllPoints) == "function" then
+        pcall(clip.ClearAllPoints, clip)
+    end
+    pcall(clip.SetPoint, clip, "TOPLEFT", frame, "TOPLEFT", left, -top)
+    Client.SetObjectSize(clip, width, viewHeight)
+    -- The scroll child is as tall as the view, never as the content: after a
+    -- layout change the client draws one frame with the child on the clip's
+    -- bottom edge, so a taller one blinked to the end of the list on every
+    -- unfold (Android, 2026-12-21). The body overflows it, clipped all the same.
+    Client.SetObjectSize(list.child, width, viewHeight)
+    Client.SetObjectSize(list.body, width, contentHeight)
+    Client.ShowObject(clip)
+    Client.ShowObject(list.child)
+    Client.ShowObject(list.body)
+    -- No UpdateScrollChildRect: the native offset stays 0, its range unused.
+    return Client.ScrollMobileTrackerList(list, offset)
+end
+
+-- `offset` units of the list scrolled past its top.
+function Client.ScrollMobileTrackerList(list, offset)
+    local body = list and list.body
+    if not body or type(body.SetPoint) ~= "function" then
+        return false
+    end
+    if type(body.ClearAllPoints) == "function" then
+        pcall(body.ClearAllPoints, body)
+    end
+    return pcall(body.SetPoint, body, "TOPLEFT", list.child, "TOPLEFT", 0, offset or 0) and true or false
+end
+
+-- True only when the cursor and `object`'s edges are read and it is outside:
+-- a tap on the clipped-away part of a list row.
+function Client.IsCursorOutsideMobileTracker(object)
+    local x, y = Client.GetCursorInObjectUnits(object)
+    local left = ReadObjectMethod(object, "GetLeft")
+    local right = ReadObjectMethod(object, "GetRight")
+    local top = ReadObjectMethod(object, "GetTop")
+    local bottom = ReadObjectMethod(object, "GetBottom")
+    if type(x) ~= "number" or type(left) ~= "number" or type(right) ~= "number"
+        or type(top) ~= "number" or type(bottom) ~= "number" then
+        return false
+    end
+    return x < left or x > right or y < bottom or y > top
 end
 
 -- Under `portrait` when one is given, else at the upper-left fallback.

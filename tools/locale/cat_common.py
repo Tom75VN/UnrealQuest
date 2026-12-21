@@ -1182,6 +1182,12 @@ STRINGS.update({
     "Удержание: трекер и стрелки",
     "按住移动追踪器和箭头",
 ),
+"SETTINGS_TRACKER_MOBILE_COMPACT": (
+    "Compact quest tracker",
+    "Suivi des quetes compact",
+    "Компактный список заданий",
+    "简洁任务追踪",
+),
 "HOLD_MOVE_ARROW_HINT": (
     "Drag to move the arrow, tap to finish",
     "Glissez pour deplacer la fleche, touchez pour terminer",

@@ -511,9 +511,11 @@ local defaults = {
     -- nearest and the settings page. On by default.
     trackerNearestFirst = true,
 
-    -- On the Android client only: the compact panel under the player portrait
-    -- (Quest/MobileTracker.lua) stands in for the HUD window. Toggled by /uq
-    -- tracker mobile. Ignored on desktop.
+    -- On the Android client only, where the panel under the player portrait
+    -- (Quest/MobileTracker.lua) always stands in for the HUD window: on, it
+    -- shows the followed quest; off, it lists the zone's quests in a part that
+    -- scrolls under the finger. Toggled by /uq tracker mobile and the settings
+    -- page. Ignored on desktop.
     trackerMobileCompact = true,
     -- The mobile panel shrunk to the addon logo by the player (a tap on the
     -- title row's logo); a tap on the logo opens it again. Kept across
@@ -524,10 +526,6 @@ local defaults = {
     -- false keeps it under the player portrait. /uq tracker mobilereset.
     trackerMobileX = false,
     trackerMobileY = false,
-    -- On the Android client only: the fullscreen quest journal
-    -- (Quest/MobileJournal.lua) replaces the stock Quest Log. Toggled by /uq
-    -- tracker journal. Ignored on desktop.
-    trackerMobileJournal = true,
     -- Holding the mobile panel moves it. Off by default (user report
     -- 2026-12-09: it kept moving by accident). Never with unrealUI: its edit
     -- mode moves the panel. Settings page, General, without unrealUI.

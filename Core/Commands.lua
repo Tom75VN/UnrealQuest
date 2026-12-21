@@ -75,7 +75,6 @@ local HELP_KEYS = {
     "CMD_HELP_TRACKER_ITEMS",
     "CMD_HELP_TRACKER_MOBILE",
     "CMD_HELP_TRACKER_MOBILERESET",
-    "CMD_HELP_TRACKER_JOURNAL",
     "CMD_HELP_TRACKER_WIDTH",
     "CMD_HELP_TRACKER_HEIGHT",
     "CMD_HELP_TRACKER_UNFOLD",
@@ -1480,20 +1479,6 @@ local function ShowTracker(argument)
             questTimer:ResetPosition()
         end
         Line(UQ.L("CMD_TRACKER_MOBILE_RESET"))
-        if not Client.IsMobile() then
-            Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
-        end
-        return
-    elseif command == "journal" then
-        local enabled = not (config:Get("trackerMobileJournal") ~= false)
-        local journal = UQ:GetModule("MobileJournal")
-        if journal then
-            journal:SetEnabled(enabled)
-        else
-            config:Set("trackerMobileJournal", enabled)
-        end
-        Line(UQ.L("CMD_TRACKER_JOURNAL_SET",
-            enabled and UQ.L("COMMON_ON") or UQ.L("COMMON_OFF")))
         if not Client.IsMobile() then
             Line("  |cff888888" .. UQ.L("CMD_TRACKER_MOBILE_DESKTOP_NOTE") .. "|r")
         end

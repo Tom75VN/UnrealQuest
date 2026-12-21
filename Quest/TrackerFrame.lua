@@ -1320,6 +1320,61 @@ local function OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZone
     return grouped
 end
 
+-- For the mobile tracker's quest list (Quest/MobileTracker.lua): the quests
+-- this window would list, in its order (zone grouping included), without folds
+-- or zone headers. Quests
+-- hidden by untracking are left out, and the current-zone filter applies with
+-- BuildLines' rule that an unidentified zone never hides everything.
+function TrackerFrame:GetListedQuests()
+    local state = State()
+    if not state then
+        return {}
+    end
+    local quests = state:GetOrderedQuests()
+    NoteProgressPass(quests)
+    local zoneKey, areaId, how, instanceMap = CurrentZone()
+    local where = {
+        zoneKey = zoneKey,
+        areaId = areaId,
+        inInstance = how == "instance",
+        instanceMap = instanceMap,
+    }
+    local topZoneKey = nil
+    if not zoneKey then
+        topZoneKey = ResolveZone()
+    end
+    quests = OrderQuestsCompleteLast(quests, Setting("trackerGroupByZone") and true or false,
+        Setting("trackerRecentFirst") and true or false, topZoneKey, NearestDistances(Setting("trackerNearestFirst") and true or false))
+    local tracked, here = {}, {}
+    local index = 1
+    while quests[index] do
+        local quest = quests[index]
+        if not IsFolded(HIDDEN_QUESTS, quest.title or "") then
+            table.insert(tracked, quest)
+            if not zoneKey or not IsOtherZone(quest, quest.zone, where) then
+                table.insert(here, quest)
+            end
+        end
+        index = index + 1
+    end
+    if table.getn(here) == 0 and not PROVEN_ZONE_ROUTES[how or ""] then
+        return tracked
+    end
+    return here
+end
+
+-- For the same list: whether this window would draw the quest's objectives
+-- under its title (the objective setting and the automatic fold). Manual folds
+-- are left out: the mobile list has no way to undo one.
+function TrackerFrame:ListsObjectives(quest)
+    local show = Setting("trackerShowObjectives") or "all"
+    if show == "none" or ShouldAutoCollapseQuest(quest) then
+        return false
+    end
+    local watch = Watch()
+    return show == "all" or (watch and watch:IsTracked(quest)) and true or false
+end
+
 -- Turns the model into the flat list of rows the window draws. Everything that
 -- decides what is visible -- folds, tracker filters, the objective setting,
 -- zone grouping -- happens here, so the drawing pass below is pure placement.

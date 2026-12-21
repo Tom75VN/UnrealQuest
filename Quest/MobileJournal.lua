@@ -2,9 +2,9 @@
 UnrealQuest / Quest/MobileJournal.lua
 
 The fullscreen quest journal of the Android client (docs/QUEST-TRACKER.md,
-"Mobile quest journal"). Only active when Client.IsMobile() says so and the
-trackerMobileJournal option is on; on desktop this module creates nothing and
-schedules nothing. Its frames are built shortly after login, hidden, so the
+"Mobile quest journal"). Only active when Client.IsMobile() says so, with no
+option to turn it off (user request 2026-12-21: useless); on desktop this module
+creates nothing and schedules nothing. Its frames are built shortly after login, hidden, so the
 first open only shows them.
 
 It stands in for the stock Quest Log there: the mobile tracker's Open
@@ -2054,7 +2054,7 @@ end
 -- Open and close -------------------------------------------------------------------
 
 function MobileJournal:IsEnabled()
-    return self.active and Setting("trackerMobileJournal") ~= false
+    return self.active and true or false
 end
 
 function MobileJournal:EnsureBuilt()
@@ -2234,18 +2234,6 @@ function MobileJournal:Tick()
     end
     if self.dirty or now - (self.refreshedAt or 0) >= REFRESH_INTERVAL then
         self:Refresh()
-    end
-end
-
--- Turns the journal on or off from /uq tracker journal; the stock Quest Log
--- is used again while it is off.
-function MobileJournal:SetEnabled(enabled)
-    local config = UQ:GetModule("Config")
-    if config then
-        config:Set("trackerMobileJournal", enabled and true or false)
-    end
-    if not enabled then
-        self:Close()
     end
 end
 

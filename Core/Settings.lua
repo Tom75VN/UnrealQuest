@@ -1104,7 +1104,7 @@ local function BuildGeneralSection(page)
     local rowTop = page.y
     -- On mobile the same slider drives the compact panel and the map drawer,
     -- which stand in for the window.
-    local mobileTracker = Client.IsMobile() and Setting("trackerMobileCompact") ~= false
+    local mobileTracker = Client.IsMobile()
     page.Slider(mobileTracker and "trackerMobileOpacity" or "trackerBackgroundOpacity",
         UQ.L("SETTINGS_TRACKER_OPACITY"), 0, 100, 1,
         function(value)
@@ -1146,12 +1146,20 @@ local function BuildGeneralSection(page)
     -- Mobile without unrealUI only (its edit mode moves the tracker there), in
     -- the free half of this row: no extra height.
     local holdMove = Client.IsMobile() and not Client.HasUnrealUIMobileMovers()
+    local isMobile = Client.IsMobile()
     page.Checkbox("trackerNearestFirst", UQ.L("SETTINGS_TRACKER_NEAREST_FIRST"),
-        nil, { width = SX(230), advance = holdMove and 0 or CHECKBOX_ADVANCE })
-    if holdMove then
+        nil, { width = SX(230), advance = isMobile and 0 or CHECKBOX_ADVANCE })
+    if isMobile then
         page.y = row3Top
-        page.Checkbox("trackerMobileHoldMove", UQ.L("SETTINGS_TRACKER_HOLD_MOVE"),
+        page.Checkbox(holdMove and "trackerMobileHoldMove" or "trackerMobileCompact",
+            holdMove and UQ.L("SETTINGS_TRACKER_HOLD_MOVE") or UQ.L("SETTINGS_TRACKER_MOBILE_COMPACT"),
             nil, { left = column, width = TEXT_WIDTH - column, advance = CHECKBOX_ADVANCE })
+    end
+    -- Without unrealUI that half is taken: one more row, on a window whose
+    -- world map half has its own tab.
+    if holdMove then
+        page.Checkbox("trackerMobileCompact", UQ.L("SETTINGS_TRACKER_MOBILE_COMPACT"),
+            nil, { width = TEXT_WIDTH - CHECKBOX_LABEL_GAP, advance = CHECKBOX_ADVANCE })
     end
 
     -- The addon's language (user request, 2026-11-29: a dropdown here instead

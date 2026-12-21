@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.1
+
+### Changed
+
+#### Mobile
+
+- Quest tracker: with "Compact quest tracker" off, the same panel now lists the zone's quests (PC filters and order) and scrolls under your finger, instead of showing the PC window.
+
+### Fixed
+
+- Minimap: quest areas showed holes and faded bands while you moved.
+- Minimap: the turn-in "?" now draws above the other pins and your arrow.
+
+### Removed
+
+#### Mobile
+
+- The "Fullscreen quest journal" option and "/uq tracker journal": the journal always replaces the Quest Log.
+
 ## 0.9.0
 
 ### Changed

@@ -145,22 +145,16 @@ STRINGS = {
     "/uq tracker items             是否显示任务物品按钮",
 ),
 "CMD_HELP_TRACKER_MOBILE": (
-    "/uq tracker mobile            compact mobile tracker, or the full window",
-    "/uq tracker mobile            suivi compact mobile, ou la fenêtre complète",
-    "/uq tracker mobile            компактный мобильный трекер или полное окно",
-    "/uq tracker mobile            紧凑的移动端追踪器，或完整窗口",
+    "/uq tracker mobile            compact mobile tracker, or the list of the zone's quests",
+    "/uq tracker mobile            suivi mobile compact, ou la liste des quêtes de la zone",
+    "/uq tracker mobile            компактный мобильный трекер или список заданий зоны",
+    "/uq tracker mobile            紧凑的移动端追踪器，或本区域任务列表",
 ),
 "CMD_HELP_TRACKER_MOBILERESET": (
     "/uq tracker mobilereset       put the mobile tracker and arrows back in place",
     "/uq tracker mobilereset       remettre le suivi et les fleches en place",
     "/uq tracker mobilereset       вернуть трекер и стрелки на место",
     "/uq tracker mobilereset       将移动端追踪器和箭头放回原位",
-),
-"CMD_HELP_TRACKER_JOURNAL": (
-    "/uq tracker journal           fullscreen mobile quest journal, or the standard quest log",
-    "/uq tracker journal           journal de quêtes mobile plein écran, ou le journal standard",
-    "/uq tracker journal           полноэкранный мобильный журнал заданий или обычный журнал",
-    "/uq tracker journal           全屏移动端任务日志，或标准任务日志",
 ),
 "CMD_HELP_TRACKER_WIDTH": (
     "/uq tracker width <110-600>   how wide the window is",

@@ -29,6 +29,16 @@ objective row shows that objective (its new count, or its check) first.
 An objective that needs a single thing (x/1) drops its counter: the ring and
 the check say it. Long objectives wrap instead of being cut.
 
+With "Compact quest tracker" off (trackerMobileCompact) the same panel lists
+the zone's quests as the desktop window filters and orders them
+(TrackerFrame:GetListedQuests): the followed quest's title, then its
+objectives and every other quest, each a name and its objectives (the name
+alone when the window would fold it, TrackerFrame:ListsObjectives), in a clip
+LIST_VIEW tall that follows the finger and glides after a flick
+(MobileTracker:StepScroll), then Open Journal. The list is open by default and
+does not close by itself; the chevron folds it to the compact rows for the
+session. A tap on another quest's name follows it.
+
 Taps: the logo shrinks the panel to the icon and the icon opens it again; the
 chevron and the quest title fold and unfold; an objective row shows the quest
 on the world map (QuestClicks:RevealOnMap, which unrealMap draws when it is
@@ -110,6 +120,18 @@ local FOLLOW_WAIT = 12
 local AUTO_CLOSE = 8
 -- How long a changed objective stays highlighted.
 local FLASH_TIME = 3
+-- The quest list's touch: a cursor move after TOUCH_GAP still is a new touch.
+-- A drag past DRAG_SLOP is no tap and no hold-to-move; lifted faster than
+-- FLING_MIN units per second it glides, losing speed by GLIDE_DECAY.
+local DRAG_SLOP = 6
+local FLING_MIN = 250
+local FLING_MAX = 3000
+local GLIDE_DECAY = 5
+local GLIDE_STOP = 15
+local FLING_LIFT = 0.08
+-- A click this soon after a drag, or after a touch that stopped a glide, is
+-- not a tap on a row.
+local TAP_AFTER_SCROLL = 0.25
 
 local COLOR_OBJECTIVE = { 0.92, 0.92, 0.92 }
 -- With no bullet, the text colour alone tells a finished objective: a plain
@@ -146,6 +168,16 @@ MobileTracker.mover = nil
 -- Registered as an unrealUI edit-mode anchor (tried once).
 MobileTracker.hostMover = false
 MobileTracker.hostMoverTried = false
+-- The quest list: folded by the chevron (session), its scroll offset and
+-- glide, the touch under way, the list rows laid out (for their mouse).
+MobileTracker.listFolded = false
+MobileTracker.listScroll = 0
+MobileTracker.listMax = 0
+MobileTracker.listView = 0
+MobileTracker.listVelocity = 0
+MobileTracker.listRows = {}
+MobileTracker.listKey = nil
+MobileTracker.touch = nil
 
 local function Setting(key)
     local config = UQ:GetModule("Config")
@@ -364,6 +396,58 @@ local function AddTitle(lines, text, color, quest, action, expanded)
     return line
 end
 
+function MobileTracker:IsListMode()
+    return Setting("trackerMobileCompact") == false
+end
+
+-- A closed quest's one row: the changed objective first, then the next one to
+-- do, or "Ready to turn in".
+local function AddCurrent(lines, quest, flashIndex)
+    local objectives = quest.objectives or {}
+    local shown, shownIndex = nil, nil
+    if flashIndex and objectives[flashIndex] and HasText(objectives[flashIndex]) then
+        shown, shownIndex = objectives[flashIndex], flashIndex
+    else
+        shown, shownIndex = CurrentObjective(quest)
+    end
+    if shown and (shownIndex == flashIndex or quest.isComplete ~= 1) then
+        AddObjective(lines, quest, shown, shownIndex == flashIndex,
+            OtherOpenCount(quest, shownIndex))
+    elseif quest.isComplete == 1 then
+        AddTurnIn(lines, quest)
+    end
+end
+
+-- The open list: the followed quest's objectives, then every other quest the
+-- tracker window would list, all of them lines of the scrolled part.
+local function AddList(lines, active, flashIndex)
+    local first = table.getn(lines) + 1
+    AddObjectives(lines, active, flashIndex)
+    local trackerFrame = UQ:GetModule("TrackerFrame")
+    local quests = trackerFrame and trackerFrame.GetListedQuests and trackerFrame:GetListedQuests() or {}
+    local activeKey = QuestKey(active)
+    local index = 1
+    while quests[index] do
+        local quest = quests[index]
+        if QuestKey(quest) ~= activeKey then
+            local line = Add(lines, "quest", QuestTitle(quest), TitleColor(quest), quest, "follow",
+                nil, true)
+            local red, green, blue = UQ.GetQuestColor(quest)
+            line.dot = { red, green, blue }
+            line.gap = true
+            if trackerFrame:ListsObjectives(quest) then
+                AddObjectives(lines, quest, nil)
+            end
+        end
+        index = index + 1
+    end
+    index = first
+    while lines[index] do
+        lines[index].scroll = true
+        index = index + 1
+    end
+end
+
 function MobileTracker:BuildLines()
     local lines = {}
     local state = UQ:GetModule("QuestState")
@@ -386,6 +470,12 @@ function MobileTracker:BuildLines()
         return lines, "empty"
     end
 
+    local listMode = self:IsListMode()
+    local open = self.expanded
+    if listMode then
+        open = not self.listFolded
+    end
+
     if self.inCombat then
         local objective = CurrentObjective(active)
         local text = objective and ObjectiveText(objective) or QuestTitle(active)
@@ -397,32 +487,124 @@ function MobileTracker:BuildLines()
     end
 
     -- The title folds and unfolds like the chevron (user request 2026-11-29).
-    local title = AddTitle(lines, QuestTitle(active), TitleColor(active), active, "toggle", self.expanded)
+    local title = AddTitle(lines, QuestTitle(active), TitleColor(active), active, "toggle", open)
     -- The quest's point as the map draws it, before its name: the map's dot
     -- in the quest's palette colour (user request 2026-11-29).
     local red, green, blue = UQ.GetQuestColor(active)
     title.dot = { red, green, blue }
-    if not self.expanded then
-        -- The changed objective first, then the next one to do.
-        local objectives = active.objectives or {}
-        local shown, shownIndex = nil, nil
-        if flashIndex and objectives[flashIndex] and HasText(objectives[flashIndex]) then
-            shown, shownIndex = objectives[flashIndex], flashIndex
-        else
-            shown, shownIndex = CurrentObjective(active)
-        end
-        if shown and (shownIndex == flashIndex or active.isComplete ~= 1) then
-            AddObjective(lines, active, shown, shownIndex == flashIndex,
-                OtherOpenCount(active, shownIndex))
-        elseif active.isComplete == 1 then
-            AddTurnIn(lines, active)
-        end
+    if not open then
+        AddCurrent(lines, active, flashIndex)
         return lines, "compact"
     end
 
-    AddObjectives(lines, active, flashIndex)
+    if listMode then
+        -- Back at the top for another followed quest.
+        if self.listKey ~= QuestKey(active) then
+            self.listKey = QuestKey(active)
+            self.listScroll, self.listVelocity = 0, 0
+        end
+        AddList(lines, active, flashIndex)
+    else
+        AddObjectives(lines, active, flashIndex)
+    end
     Add(lines, "action", UQ.L("MOBILE_TRACKER_JOURNAL"), COLOR_ACTION, active, "journal")
-    return lines, "expanded"
+    return lines, listMode and "list" or "expanded"
+end
+
+-- The quest list's scroll --------------------------------------------------------
+
+-- A row scrolled mostly out of the clip takes no mouse.
+function MobileTracker:UpdateListMouse()
+    local top, bottom = self.listScroll, self.listScroll + self.listView
+    local index = 1
+    while self.listRows[index] do
+        local entry = self.listRows[index]
+        local seen = math.min(bottom, entry.top + entry.height) - math.max(top, entry.top)
+        Client.SetMobileJournalRowMouse(entry.row, seen >= entry.height / 2)
+        index = index + 1
+    end
+end
+
+-- False when the list cannot move that way.
+function MobileTracker:ScrollList(value)
+    value = math.max(0, math.min(self.listMax or 0, value))
+    if math.abs(value - self.listScroll) < 0.01 then
+        return false
+    end
+    self.listScroll = value
+    Client.ScrollMobileTrackerList(self.frame.unrealQuestList, value)
+    self:UpdateListMouse()
+    return true
+end
+
+-- Every driver tick while the list is open: a cursor move after TOUCH_GAP
+-- still is a touch where it landed (a moving touch fires no frame script,
+-- mobile.touch_drag_no_mouse_events); one that landed on the list drags it by
+-- its own distance, and a quick lift lets it glide.
+function MobileTracker:StepScroll()
+    if self.mode ~= "list" or self.move or not self.frame or not self.frame.unrealQuestList then
+        self.touch, self.listVelocity, self.scrollTick, self.scrollX = nil, 0, nil, nil
+        return
+    end
+    local now = Client.Now()
+    local x, y = Client.GetCursorInObjectUnits(self.frame)
+    if not now or not x then
+        return
+    end
+    local last = self.scrollTick or now
+    self.scrollTick = now
+    local touch = self.touch
+    if not self.scrollX or math.abs(x - self.scrollX) > 0.5 or math.abs(y - self.scrollY) > 0.5 then
+        local delta = self.scrollY and (y - self.scrollY) or 0
+        local fresh = not self.scrollX or now - (self.scrollMovedAt or -10) >= TOUCH_GAP
+            or math.abs(delta) > MAX_JUMP or not touch
+        self.scrollX, self.scrollY, self.scrollMovedAt = x, y, now
+        if fresh then
+            local inside = Client.IsCursorNearMobileTracker(self.frame.unrealQuestList.clip, 0)
+            self.touch = { inside = inside, at = now, velocity = 0, travel = 0 }
+            if inside and self.listVelocity ~= 0 then
+                self.listVelocity, self.caughtAt = 0, now
+            end
+        elseif touch.inside then
+            touch.travel = touch.travel + math.abs(delta)
+            touch.velocity = touch.velocity * 0.35 + delta / math.max(now - touch.at, 0.008) * 0.65
+            touch.at = now
+            if not self:ScrollList(self.listScroll + delta) then
+                touch.velocity = 0
+            end
+            if touch.travel > DRAG_SLOP then
+                self.draggedAt, self.lastTouch, self.press = now, now, nil
+                self.pressBlockedUntil = now + PRESS_COOLDOWN
+            end
+        end
+    elseif touch and touch.inside and now - (self.scrollMovedAt or 0) > FLING_LIFT then
+        self.touch = nil
+        if math.abs(touch.velocity) >= FLING_MIN then
+            self.listVelocity = math.max(-FLING_MAX, math.min(FLING_MAX, touch.velocity))
+        end
+    end
+    local velocity = self.listVelocity
+    if velocity ~= 0 and not (self.touch and self.touch.inside) then
+        local dt = math.min(math.max(0, now - last), 0.05)
+        if dt > 0 then
+            local moved = self:ScrollList(self.listScroll + velocity * dt)
+            self.listVelocity = velocity * math.exp(-GLIDE_DECAY * dt)
+            if not moved or math.abs(self.listVelocity) < GLIDE_STOP then
+                self.listVelocity = 0
+            end
+        end
+    end
+end
+
+-- A click on a list row that is the end of a drag, the touch that stopped a
+-- glide, or on the part of a row outside the clip.
+function MobileTracker:IsStrayListTap()
+    local now = Client.Now() or 0
+    if now - (self.draggedAt or -10) < TAP_AFTER_SCROLL or now - (self.caughtAt or -10) < TAP_AFTER_SCROLL then
+        return true
+    end
+    local list = self.frame and self.frame.unrealQuestList
+    return list and Client.IsCursorOutsideMobileTracker(list.clip) or false
 end
 
 -- Taps ---------------------------------------------------------------------------
@@ -438,13 +620,22 @@ local function OnRowTap(row)
     -- A tap's click: the press was no hold.
     MobileTracker.press = nil
     MobileTracker.pressBlockedUntil = (Client.Now() or 0) + PRESS_COOLDOWN
-    if not action then
+    if not action or (row.unrealQuestInList and MobileTracker:IsStrayListTap()) then
         return
     end
     MobileTracker.taps = MobileTracker.taps + 1
     MobileTracker.lastTouch = Client.Now()
     if action == "toggle" then
-        MobileTracker.expanded = not MobileTracker.expanded
+        if MobileTracker:IsListMode() and MobileTracker.hasQuest then
+            MobileTracker.listFolded = not MobileTracker.listFolded
+        else
+            MobileTracker.expanded = not MobileTracker.expanded
+        end
+    elseif action == "follow" then
+        local clicks = UQ:GetModule("QuestClicks")
+        if clicks and quest then
+            clicks:Select(quest, "mobileTracker")
+        end
     elseif action == "open" then
         -- Out of the icon: back to the closed panel, or, with no quest, the
         -- open one that offers the journal. Ends the login wait too.
@@ -517,69 +708,124 @@ function MobileTracker:Place()
     end
 end
 
-local ROW_KINDS = { "icon", "title", "objective", "combat", "action" }
+local ROW_KINDS = { "icon", "title", "quest", "objective", "combat", "action" }
 
-function MobileTracker:Redraw(lines, width)
-    local frame = self.frame
+local function HideRows(owner, used)
+    local index = 1
+    while ROW_KINDS[index] do
+        Client.HideMobileTrackerRows(owner, ROW_KINDS[index], (used[ROW_KINDS[index]] or 0) + 1)
+        index = index + 1
+    end
+end
+
+-- Draws one line on `owner` (the panel, or the list's body) and returns the row
+-- and its height.
+local function DrawLine(owner, line, pool, left, top, rowWidth)
     local spec = Client.MOBILE_TRACKER
     local trackerFrame = UQ:GetModule("TrackerFrame")
     local fitQuest = trackerFrame and trackerFrame.FitQuest
     local fitObjective = trackerFrame and trackerFrame.FitObjective
+    local kind = line.kind
+    local row = Client.GetMobileTrackerRow(owner, kind, pool, OnRowTap)
+    if not row then
+        return nil, 0
+    end
+    row.unrealQuestSubject = line.quest
+    row.unrealQuestAction = line.action
+    row.unrealQuestInList = line.scroll
+    if row.unrealQuestToggle then
+        row.unrealQuestToggle.unrealQuestAction = line.toggle
+        row.unrealQuestToggle.unrealQuestSubject = line.quest
+    end
+    if row.unrealQuestLogo then
+        row.unrealQuestLogo.unrealQuestAction = line.logo
+    end
+    local labelWidth = math.floor(Client.GetMobileTrackerLabelWidth(kind, rowWidth)
+        * (kind == "title" and spec.TITLE_FIT_SHARE or spec.FIT_SHARE))
+    local text = line.text
+    -- Objective rows keep their whole text and wrap; the others fit one line.
+    if kind == "combat" then
+        text = fitObjective and fitObjective(text, labelWidth, 7, row) or text
+    elseif kind == "title" or kind == "quest" then
+        text = fitQuest and fitQuest(text, labelWidth, 7.5, row) or text
+    end
+    local placeWidth, decorated = rowWidth, false
+    if kind == "action" then
+        -- The only button, Open Journal, sits centred between its ornaments.
+        placeWidth = math.floor(rowWidth * spec.BUTTON_SHARE)
+        left = left + math.floor((rowWidth - placeWidth) / 2)
+        decorated = true
+    end
+    local color = line.color or COLOR_OBJECTIVE
+    local height = Client.PlaceMobileTrackerRow(row, owner, left, top, placeWidth, text,
+        color[1], color[2], color[3], line.marker, decorated, line.flash, line.dot,
+        line.count)
+    return row, height
+end
+
+function MobileTracker:Redraw(lines, width)
+    local frame = self.frame
+    local spec = Client.MOBILE_TRACKER
     local rowWidth = width - spec.PADDING * 2
-    local used = {}
+    local used, listUsed = {}, {}
+    local listRows = {}
     local top = spec.PADDING
+    local listTop, content = nil, 0
+    local list = frame.unrealQuestList
     local index = 1
     while lines[index] do
         local line = lines[index]
-        local kind = line.kind
-        local pool = (used[kind] or 0) + 1
-        used[kind] = pool
-        local row = Client.GetMobileTrackerRow(frame, kind, pool, OnRowTap)
-        if row then
-            row.unrealQuestSubject = line.quest
-            row.unrealQuestAction = line.action
-            if row.unrealQuestToggle then
-                row.unrealQuestToggle.unrealQuestAction = line.toggle
-                row.unrealQuestToggle.unrealQuestSubject = line.quest
+        if line.scroll and not list then
+            list = Client.CreateMobileTrackerList(frame)
+            frame.unrealQuestList = list
+        end
+        local scrolled = line.scroll and list
+        local counts = scrolled and listUsed or used
+        local pool = (counts[line.kind] or 0) + 1
+        counts[line.kind] = pool
+        if scrolled then
+            listTop = listTop or top
+            content = content + (line.gap and spec.GAP * 2 or 0)
+            local row, height = DrawLine(list.body, line, pool, 0, content, rowWidth)
+            if row then
+                table.insert(listRows, { row = row, top = content, height = height })
+                content = content + height
             end
-            if row.unrealQuestLogo then
-                row.unrealQuestLogo.unrealQuestAction = line.logo
+        else
+            -- The first line under the list starts below its view.
+            if listTop and top == listTop then
+                top = listTop + math.min(content, spec.LIST_VIEW)
             end
-            local labelWidth = math.floor(Client.GetMobileTrackerLabelWidth(kind, rowWidth)
-                * (kind == "title" and spec.TITLE_FIT_SHARE or spec.FIT_SHARE))
-            local text = line.text
-            -- Objective rows keep their whole text and wrap; the others fit
-            -- one line.
-            if kind == "combat" then
-                text = fitObjective and fitObjective(text, labelWidth, 7, row) or text
-            elseif kind == "title" then
-                text = fitQuest and fitQuest(text, labelWidth, 7.5, row) or text
-            end
-            local left, placeWidth = spec.PADDING, rowWidth
-            local decorated = false
-            if kind == "action" then
-                -- The only button, Open Journal, sits centred between its
-                -- ornaments.
+            if line.kind == "action" then
                 top = top + spec.GAP
-                placeWidth = math.floor(rowWidth * spec.BUTTON_SHARE)
-                left = spec.PADDING + math.floor((rowWidth - placeWidth) / 2)
-                decorated = true
             end
-            local color = line.color or COLOR_OBJECTIVE
-            local height = Client.PlaceMobileTrackerRow(row, frame, left, top, placeWidth, text,
-                color[1], color[2], color[3], line.marker, decorated, line.flash, line.dot,
-                line.count)
-            top = top + height + (line.card and 0 or spec.GAP)
-            if line.card and not (lines[index + 1] and lines[index + 1].card) then
-                top = top + spec.GAP
+            local row, height = DrawLine(frame, line, pool, spec.PADDING, top, rowWidth)
+            if row then
+                top = top + height + (line.card and 0 or spec.GAP)
+                if line.card and not (lines[index + 1] and lines[index + 1].card) then
+                    top = top + spec.GAP
+                end
             end
         end
         index = index + 1
     end
-    local kindIndex = 1
-    while ROW_KINDS[kindIndex] do
-        Client.HideMobileTrackerRows(frame, ROW_KINDS[kindIndex], (used[ROW_KINDS[kindIndex]] or 0) + 1)
-        kindIndex = kindIndex + 1
+    HideRows(frame, used)
+    if list then
+        HideRows(list.body, listUsed)
+    end
+    self.listRows = listRows
+    if listTop then
+        self.listView = math.min(content, spec.LIST_VIEW)
+        self.listMax = math.max(0, content - self.listView)
+        self.listScroll = math.min(self.listScroll, self.listMax)
+        Client.PlaceMobileTrackerList(list, frame, spec.PADDING, listTop, rowWidth,
+            self.listView, content, self.listScroll)
+        self:UpdateListMouse()
+    else
+        self.listScroll, self.listMax, self.listView, self.listVelocity = 0, 0, 0, 0
+        if list then
+            Client.HideObject(list.clip)
+        end
     end
     Client.SetObjectSize(frame, width, top - spec.GAP + spec.PADDING)
 end
@@ -846,7 +1092,7 @@ function MobileTracker:ResetPosition()
 end
 
 function MobileTracker:IsActive()
-    return self.active and Setting("trackerMobileCompact") ~= false
+    return self.active and true or false
 end
 
 -- Closes the open panel after AUTO_CLOSE seconds without a tap. The clock
@@ -931,17 +1177,13 @@ function MobileTracker:Refresh()
     Client.ShowObject(frame)
 end
 
--- Turns the panel on or off from /uq tracker mobile; the HUD window takes
--- over again while it is off.
-function MobileTracker:SetEnabled(enabled)
-    SetSetting("trackerMobileCompact", enabled and true or false)
+-- "Compact quest tracker", from unrealUI's settings or /uq tracker mobile: on,
+-- the followed quest alone; off, the list of the zone's quests, opened.
+function MobileTracker:SetEnabled(compact)
+    SetSetting("trackerMobileCompact", compact and true or false)
+    self.listFolded = false
     self.signature = nil
     self:Refresh()
-    local trackerFrame = UQ:GetModule("TrackerFrame")
-    if trackerFrame then
-        trackerFrame.dirty = true
-        trackerFrame:Refresh()
-    end
 end
 
 -- Builds the panel and starts its job. Called by OnEnable on the mobile client
@@ -961,6 +1203,8 @@ function MobileTracker:Activate()
     self.anchorKey = nil
     local now = Client.Now()
     self.followWaitUntil = now and now + FOLLOW_WAIT or nil
+    UQ:DeclareCapability("mobileTrackerListScroll", "verified",
+        "quest list clipped by an addon ScrollFrame and dragged from the cursor; run on the Android client 2026-12-21")
     UQ:DeclareCapability("mobileTrackerCombatState", "documented",
         "UnitAffectingCombat('player') polled every 0.25s; no Android runtime record")
     UQ:DeclareCapability("mobileTrackerPortraitAnchor", "unverified",
@@ -988,7 +1232,10 @@ function MobileTracker:Activate()
                 MobileTracker:Refresh()
             end
         end)
-        driver:Schedule(MOVE_JOB, 0, function() MobileTracker:WatchMove() end)
+        driver:Schedule(MOVE_JOB, 0, function()
+            MobileTracker:WatchMove()
+            MobileTracker:StepScroll()
+        end)
     end
     if not self.listening then
         self.listening = true
@@ -1024,6 +1271,9 @@ function MobileTracker:GetReport()
         enabled = self:IsActive() and true or false,
         mode = self.mode,
         expanded = self.expanded and true or false,
+        list = self:IsListMode(),
+        scroll = self.listScroll,
+        scrollMax = self.listMax,
         minimized = self:IsMinimized(),
         combat = self.inCombat and true or false,
         anchor = self.anchorKey,
