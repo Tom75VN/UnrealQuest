@@ -18,7 +18,12 @@ local Commands = UQ:NewModule("Commands")
 local lineSink = nil
 
 local function Line(text)
-    if lineSink then table.insert(lineSink, text) end
+    if lineSink then
+        -- The saved-variables writer mangles a backslash, and a frame dump
+        -- names font and texture paths.
+        local saved = string.gsub(tostring(text), "\\", "/")
+        table.insert(lineSink, saved)
+    end
     UQ:Print(text)
 end
 
@@ -2070,7 +2075,7 @@ local function ShowPerf(target)
             end,
             mobiletracker = function()
                 local mobile = UQ:GetModule("MobileTracker")
-                mobile.signature = nil
+                mobile.drawn = nil
                 mobile:Refresh()
             end,
             minimap = function()
@@ -2371,7 +2376,7 @@ local function Handler(message)
     elseif command == "announce" then
         ShowObjectiveAnnounce(target)
     elseif command == "marks" or command == "mark" then
-        ShowMarks(UQ.Trim(target) or "")
+        ShowMarks(string.lower(UQ.Trim(target) or ""))
     elseif command == "worldscan" then
         ShowWorldScan(UQ.Trim(target) or "")
     elseif command == "questlog" then

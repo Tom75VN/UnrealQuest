@@ -25,6 +25,10 @@ Three constraints shape the module:
     one bag per tick and only published as a set when a full cycle completes.
     A partially scanned bag list must never be visible: it would read as "the
     player dropped the item" for the rest of the cycle.
+  * A cycle must always finish. BAG_UPDATE restarts it once at most: a client
+    that keeps firing it faster than one cycle completes would otherwise hold
+    the published set still for ever, and a looted item would never be seen
+    (Ishamuhale 882, whose Fresh Zhevra Carcass has a duration).
 
 The published set carries a token that changes only when membership changes.
 The map layer folds that token into its view signature, so looting or using a
@@ -56,6 +60,10 @@ BagItems.listeners = {}
 local staging = nil
 local cursor = nil
 local stagingReadable = false
+-- BAG_UPDATE handling for the running cycle: whether it was already restarted,
+-- and whether the bags changed again after that.
+local restarted = false
+local changedMidCycle = false
 
 -- Called after a cycle that changed the carried set or its availability.
 function BagItems:AddListener(listener)
@@ -99,6 +107,18 @@ local function ScanBag(bag)
     return true
 end
 
+-- After a mid-cycle change, an item moved to a bag the scan had already passed
+-- is missing from staging while still carried. Ask the client before dropping
+-- it; an unknown count keeps it until an undisturbed cycle answers.
+local function KeepMovedItems(carried)
+    local itemId
+    for itemId in pairs(carried) do
+        if not staging[itemId] and Client.GetCarriedItemCount(itemId) ~= 0 then
+            staging[itemId] = true
+        end
+    end
+end
+
 -- One tick of the round-robin. A cycle spans Client.FIRST_BAG..LAST_BAG and
 -- only publishes at the end, so `carried` is always a whole observation.
 function BagItems:ScanSlice()
@@ -133,6 +153,9 @@ function BagItems:ScanSlice()
 
     local token, available = self.token, self.available
     if stagingReadable then
+        if changedMidCycle then
+            KeepMovedItems(self.carried)
+        end
         if SetsDiffer(self.carried, staging) then
             self.token = self.token + 1
         end
@@ -147,9 +170,7 @@ function BagItems:ScanSlice()
 
     self.cycles = self.cycles + 1
     self.lastCycleAt = Client.Now()
-    staging = nil
-    cursor = nil
-    stagingReadable = false
+    self:Invalidate()
 
     if self.token ~= token or self.available ~= available then
         local index = 1
@@ -161,13 +182,28 @@ function BagItems:ScanSlice()
     end
 end
 
--- Restarts the cycle so the next tick reads bag 0 again. Used by the
--- BAG_UPDATE accelerator: a bag that changed halfway through a cycle would
--- otherwise publish a mix of two observations.
+-- Restarts the cycle so the next tick reads bag 0 again.
 function BagItems:Invalidate()
     staging = nil
     cursor = nil
     stagingReadable = false
+    restarted = false
+    changedMidCycle = false
+end
+
+-- The BAG_UPDATE accelerator: a bag that changed halfway through a cycle would
+-- publish a mix of two observations, so the cycle restarts -- once. After that
+-- it runs to its end whatever fires, and KeepMovedItems settles the mix.
+function BagItems:OnBagsChanged()
+    if cursor == nil then
+        return
+    end
+    if restarted then
+        changedMidCycle = true
+        return
+    end
+    self:Invalidate()
+    restarted = true
 end
 
 -- true, false, or nil for "the bags could not be read". Callers must handle
@@ -186,7 +222,14 @@ end
 -- fold into a cache key. Includes availability so the first successful scan
 -- after a failed one also invalidates.
 function BagItems:GetToken()
-    return tostring(self.token) .. ":" .. tostring(self.available)
+    -- Asked once per quest per tracker refresh, so the string is kept.
+    if self.tokenText == nil or self.tokenTextFor ~= self.token
+        or self.tokenTextAvailable ~= self.available then
+        self.tokenTextFor = self.token
+        self.tokenTextAvailable = self.available
+        self.tokenText = tostring(self.token) .. ":" .. tostring(self.available)
+    end
+    return self.tokenText
 end
 
 -- Cache key for an ordered list of item IDs a consumer actually depends on.
@@ -249,7 +292,7 @@ function BagItems:OnEnable()
     local events = UQ:GetModule("Events")
     if events then
         events:Register("BAG_UPDATE", function()
-            BagItems:Invalidate()
+            BagItems:OnBagsChanged()
             local d = UQ:GetModule("Driver")
             if d then
                 d:Wake("bag.scan")

@@ -317,13 +317,13 @@ local function FilterFinishedObjectives(database, quest, locations)
             objectLinks = database:GetQuestObjectiveObjectLinks(quest.questId)
             parsedObjectives = objectiveMatch:ParseQuestObjectives(objectiveOwner)
         end
-        finished = false
-        local objectiveKeys = objectLinks[objectId]
-        if objectiveKeys then
-            local matched, unfinished = objectiveMatch:CountObjectiveKeyMatches(
-                parsedObjectives, objectiveKeys)
-            finished = matched > 0 and unfinished == 0
+        local matched, unfinished = objectiveMatch:CountObjectiveKeyMatches(
+            parsedObjectives, objectLinks[objectId])
+        if matched == 0 then
+            matched, unfinished = objectiveMatch:CountObjectNameMatches(
+                parsedObjectives, UQ.NameKey(database:GetObjectName(objectId)))
         end
+        finished = matched > 0 and unfinished == 0
         objectFinished[objectId] = finished
         return finished
     end
@@ -399,7 +399,10 @@ end
 -- be read at all.
 function QuestTarget:AppendItemUseLocations(database, quest, areaId, locations)
     local bagItems = BagItems()
-    local targets = database:GetQuestItemUseTargets(quest.questId)
+    -- A use the log already counts as done drops out, and with its last target
+    -- so do the item's sources.
+    local targets = FilterFinishedObjectives(
+        database, quest, database:GetQuestItemUseTargets(quest.questId))
     local placed = 0
     local unknown = 0
 
@@ -420,7 +423,7 @@ function QuestTarget:AppendItemUseLocations(database, quest, areaId, locations)
                     local name, _, _, kind = objectiveMatch:ParseLine(
                         objective.text, objective.objectiveType)
                     -- A kill line names a creature, never the item itself.
-                    if name and kind ~= "unit" then
+                    if name and kind ~= "monster" then
                         local key = UQ.NameKey(name)
                         if key then
                             owedNames[key] = true
@@ -487,11 +490,8 @@ function QuestTarget:AppendItemUseLocations(database, quest, areaId, locations)
     return placed, unknown
 end
 
--- Every location that contributes to a quest's drawn area, in one call, so the
--- map layer and the waypoint cannot drift apart by collecting different sets.
--- Returns the list plus the number of item-use targets withheld for want of a
--- readable bag.
-function QuestTarget:CollectLocations(quest, areaId, complete)
+-- The locations the log and the bags support right now, in one area.
+function QuestTarget:CollectLiveLocations(quest, areaId, complete)
     local database = Database()
     if not database or not database.available or type(quest) ~= "table"
         or type(quest.questId) ~= "number" then
@@ -521,6 +521,119 @@ function QuestTarget:CollectLocations(quest, areaId, complete)
         unknown = withheld
     end
     return locations, unknown
+end
+
+-- Areas where the current step has locations, most first.
+function QuestTarget:FindLiveAreaIds(database, quest)
+    local areaIds = {}
+    local counts = {}
+    local function Consider(candidates)
+        local index = 1
+        local total = table.getn(candidates)
+        while index <= total do
+            local areaId = candidates[index]
+            if counts[areaId] == nil then
+                counts[areaId] = table.getn(
+                    (self:CollectLiveLocations(quest, areaId, false)))
+                if counts[areaId] > 0 then
+                    table.insert(areaIds, areaId)
+                end
+            end
+            index = index + 1
+        end
+    end
+    Consider(database:GetQuestAreaIds(quest.questId, false))
+    Consider(database:GetQuestItemUseAreaIds(quest.questId))
+    table.sort(areaIds, function(left, right)
+        if counts[left] ~= counts[right] then
+            return counts[left] > counts[right]
+        end
+        return left < right
+    end)
+    return areaIds
+end
+
+-- Use targets whose item the data has no source for at all: handed over by an
+-- NPC, crafted, or already used up.
+local function UnsourcedTargets(database, quest)
+    local found = {}
+    local targets = database:GetQuestItemUseTargets(quest.questId)
+    local index = 1
+    local total = table.getn(targets)
+    while index <= total do
+        local item = database:GetItem(targets[index].itemId)
+        if type(item) ~= "table" or not (item.U or item.O or item.V) then
+            table.insert(found, targets[index])
+        end
+        index = index + 1
+    end
+    if table.getn(found) == 0 then
+        return found
+    end
+    return FilterFinishedObjectives(database, quest, found)
+end
+
+-- Every location that contributes to a quest's drawn area, in one call, so the
+-- map layer and the waypoint cannot drift apart by collecting different sets.
+-- Returns the list plus the number of item-use targets withheld for want of a
+-- readable bag.
+--
+-- When the live step is nowhere on any map and the item to use has no recorded
+-- source, the place it is used is the only lead there is, so it is drawn even
+-- though the item is not carried.
+function QuestTarget:CollectLocations(quest, areaId, complete)
+    local locations, unknown = self:CollectLiveLocations(quest, areaId, complete)
+    local database = Database()
+    if complete or table.getn(locations) > 0 or not database
+        or not database.available or type(quest) ~= "table"
+        or type(quest.questId) ~= "number" then
+        return locations, unknown
+    end
+    local targets = UnsourcedTargets(database, quest)
+    local total = table.getn(targets)
+    if total == 0 or table.getn(self:FindLiveAreaIds(database, quest)) > 0 then
+        return locations, unknown
+    end
+    -- The empty list may be the database's shared cached one.
+    locations = {}
+    local index = 1
+    while index <= total do
+        local found = database:GetEntityLocations(
+            targets[index].sourceType, targets[index].sourceId, areaId)
+        local foundIndex = 1
+        local foundTotal = table.getn(found)
+        while foundIndex <= foundTotal do
+            table.insert(locations, found[foundIndex])
+            foundIndex = foundIndex + 1
+        end
+        index = index + 1
+    end
+    return locations, unknown
+end
+
+-- The zones to open for a quest's current step, best first: where the turn-in
+-- is once complete, else where the map draws something now. Falls back to
+-- every recorded zone when the live step resolves nowhere.
+function QuestTarget:GetLiveAreaIds(quest, complete)
+    local database = Database()
+    if not database or not database.available or type(quest) ~= "table"
+        or type(quest.questId) ~= "number" then
+        return {}
+    end
+    if complete then
+        return database:GetQuestAreaIds(quest.questId, true)
+    end
+    local areaIds = self:FindLiveAreaIds(database, quest)
+    if table.getn(areaIds) > 0 then
+        return areaIds
+    end
+    if table.getn(UnsourcedTargets(database, quest)) > 0 then
+        areaIds = database:GetQuestItemUseAreaIds(quest.questId)
+        if table.getn(areaIds) > 0 then
+            return areaIds
+        end
+    end
+    return database:GetQuestAreaIds(quest.questId, false)
 end
 
 -- The quest's point on the current map, in database percentages (0-100), or

@@ -566,7 +566,7 @@ UQ.RegisterLocale("ruRU", {
     ["MOBILE_JOURNAL_EMPTY_LOG"] = "Ваш журнал заданий пуст.",
     ["MOBILE_JOURNAL_FAILED"] = "Провалено",
     ["MOBILE_JOURNAL_FOLLOW"] = "Вести к заданию",
-    ["MOBILE_JOURNAL_LEVEL"] = "Уровень %d",
+    ["MOBILE_JOURNAL_LEVEL"] = "Уровень %s",
     ["MOBILE_JOURNAL_LINK_CHAT"] = "Ссылка на задание",
     ["MOBILE_JOURNAL_NO_SELECTION"] = "Выберите задание.",
     ["MOBILE_JOURNAL_OTHER"] = "Прочее",

@@ -90,7 +90,9 @@ MobileJournal.detailMax = 1
 -- Folded quest-log headers, by header text, for the session.
 MobileJournal.collapsed = {}
 MobileJournal.menuOpen = false
+-- The abandon confirmation: until when it holds, and the quest it was asked for.
 MobileJournal.confirmUntil = nil
+MobileJournal.confirmKey = nil
 MobileJournal.dirty = false
 MobileJournal.signature = nil
 MobileJournal.taps = 0
@@ -112,18 +114,13 @@ local function S(value)
     return value * (MobileJournal.s or 1)
 end
 
-local function Setting(key)
-    local config = UQ:GetModule("Config")
-    return config and config:Get(key)
-end
-
 local function QuestTitle(quest)
     return UQ.GetQuestDisplayTitle(quest) or quest.title or "?"
 end
 
 local function LevelTitle(quest)
     if type(quest.level) == "number" and quest.level > 0 then
-        return "[" .. quest.level .. "] " .. QuestTitle(quest)
+        return "[" .. UQ.FormatQuestLevel(quest.level, quest) .. "] " .. QuestTitle(quest)
     end
     return QuestTitle(quest)
 end
@@ -419,8 +416,11 @@ function MobileJournal:RunQuestAction(action, quest, now)
         end
         self.menuOpen = false
     elseif action == "abandon" then
-        if not self.confirmUntil or now >= self.confirmUntil then
+        -- The selection can move on its own between the two taps (the quest
+        -- left the log), and the second tap must not abandon another quest.
+        if not self:IsConfirmingAbandon(quest, now) then
             self.confirmUntil = now + CONFIRM_TIME
+            self.confirmKey = quest.titleKey
             return
         end
         self.confirmUntil = nil
@@ -432,6 +432,11 @@ function MobileJournal:RunQuestAction(action, quest, now)
             self.detailCache = nil
         end
     end
+end
+
+function MobileJournal:IsConfirmingAbandon(quest, now)
+    return self.confirmUntil ~= nil and now < self.confirmUntil
+        and quest ~= nil and quest.titleKey == self.confirmKey
 end
 
 -- Search ---------------------------------------------------------------------------
@@ -970,7 +975,8 @@ function MobileJournal:BuildBlocks(quest, detail)
 
     local parts = {}
     if type(quest.level) == "number" and quest.level > 0 then
-        table.insert(parts, UQ.L("MOBILE_JOURNAL_LEVEL", quest.level))
+        table.insert(parts, UQ.L("MOBILE_JOURNAL_LEVEL",
+            UQ.FormatQuestLevel(quest.level, quest)))
     end
     if type(quest.zone) == "string" and quest.zone ~= "" then
         table.insert(parts, quest.zone)
@@ -1624,7 +1630,8 @@ function MobileJournal:ZoneArtFor(quest)
     return resolver and resolver:Resolve(quest) or nil
 end
 
--- The last block index that still fills the page.
+-- The last block index that still fills the page. A last block taller than the
+-- page is still one to scroll to.
 local function MaxDetailScroll(blocks, room)
     local used = 0
     local index = table.getn(blocks)
@@ -1637,7 +1644,7 @@ local function MaxDetailScroll(blocks, room)
         used = used + height
         index = index - 1
     end
-    return index + 1 > 1 and index + 1 or 1
+    return math.max(1, math.min(index + 1, table.getn(blocks)))
 end
 
 function MobileJournal:DrawDetail(quest, detail)
@@ -1761,7 +1768,7 @@ function MobileJournal:MenuItems(quest, now)
         table.insert(items, { action = "share", text = UQ.L("MOBILE_JOURNAL_SHARE") })
     end
     if index then
-        local confirming = self.confirmUntil and now < self.confirmUntil
+        local confirming = self:IsConfirmingAbandon(quest, now)
         table.insert(items, { action = "abandon",
             text = confirming and UQ.L("MOBILE_JOURNAL_ABANDON_CONFIRM") or UQ.L("MOBILE_JOURNAL_ABANDON"),
             color = "danger" })
@@ -1870,8 +1877,9 @@ end
 function MobileJournal:Signature(entries, quest, detail, total, now)
     local parts = {
         self.tab, tostring(self.searching), self.searchText, self.detailScroll,
-        tostring(self.menuOpen), tostring(self.confirmUntil and now < self.confirmUntil),
+        tostring(self.menuOpen), tostring(self:IsConfirmingAbandon(quest, now)),
         tostring(self.s), tostring(self.W), total, tostring(Client.GetPartyMemberCount()),
+        tostring(Client.GetPlayerLevel()),
     }
     local index = 1
     while entries[index] do

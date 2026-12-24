@@ -1003,13 +1003,16 @@ function Config:SetSectionEntry(name, key, value)
     if not IsSafeScalar(value) then
         return false
     end
-    local count = 0
-    for _ in pairs(section) do
-        count = count + 1
-    end
-    if section[key] == nil and count >= SectionLimit(name) then
-        UQ:Warn(UQ.L("CONFIG_SECTION_FULL", tostring(name)))
-        return false
+    -- Only a new key can fill a section, and most writes update an old one.
+    if section[key] == nil then
+        local count = 0
+        for _ in pairs(section) do
+            count = count + 1
+        end
+        if count >= SectionLimit(name) then
+            UQ:Warn(UQ.L("CONFIG_SECTION_FULL", tostring(name)))
+            return false
+        end
     end
     section[key] = value
     return true

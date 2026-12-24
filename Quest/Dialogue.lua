@@ -1422,7 +1422,7 @@ function Dialogue:SelectRow(payload)
         -- rewards drawn, and the gossip root disarmed and left on screen
         -- until it closed (questflash.v1, 2026-10-12). The current page holds
         -- until a page event, a stock root opening, or ROW_ANSWER_WAIT.
-        self.rowPending = { mode = self.mode, untilTime = Client.Now() + ROW_ANSWER_WAIT }
+        self.rowPending = { mode = self.mode, untilTime = (Client.Now() or 0) + ROW_ANSWER_WAIT }
         self.modeHint = nil
         self.lastSignature = nil
         self.refreshDue = true
@@ -1596,7 +1596,7 @@ function Dialogue:Refresh()
     local hint = self.modeHint
     local pending = self.rowPending
     if pending then
-        if opened or not pending.mode or Client.Now() >= pending.untilTime then
+        if opened or not pending.mode or (Client.Now() or 0) >= pending.untilTime then
             self.rowPending = nil
         elseif not hint then
             hint = pending.mode

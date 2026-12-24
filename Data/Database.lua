@@ -424,7 +424,74 @@ local DATA_FIXES = {
         itemId = 7675,
         sourceUnitIds = { 6846 },
     },
+    -- Use steps the quest text spells out and the tables never recorded. All
+    -- targets below are bundled entities with outdoor coordinates.
+    -- Tremors of the Earth / Broken Alliances: each runestone comes out of its
+    -- pillar and goes into the Seal of the Earth.
+    { questId = 717, itemId = 4843, useTargets = { -2933 } },
+    { questId = 717, itemId = 4844, useTargets = { -2933 } },
+    { questId = 717, itemId = 4845, useTargets = { -2933 } },
+    { questId = 793, itemId = 4843, useTargets = { -2933 } },
+    { questId = 793, itemId = 4844, useTargets = { -2933 } },
+    { questId = 793, itemId = 4845, useTargets = { -2933 } },
+    -- The Binding: the circle is drawn beside Strahad Farsan; its own object
+    -- has no coordinates.
+    { questId = 1795, itemId = 6999, useTargets = { 6251 } },
+    -- Seal of Ascension: the Unforged Seal is placed before Emberstrife.
+    { questId = 4743, itemId = 12323, useTargets = { 10321 } },
+    -- The Shattered Hand: key and satchel both come from Tazan.
+    { questId = 1858, itemId = 7208, sourceUnitIds = { 6494 } },
+    { questId = 1858, itemId = 7295, sourceUnitIds = { 6494 } },
+    -- Badlands Reagent Run II (also 2501): vessels filled on Scorched Guardians.
+    { questId = 2203, itemId = 7867, sourceUnitIds = { 2726 } },
+    -- Seeping Corruption: one vial per tide pool.
+    { questId = 3568, itemId = 10691, sourceObjectIds = { 152598 } },
+    { questId = 3568, itemId = 10692, sourceObjectIds = { 152604 } },
+    { questId = 3568, itemId = 10693, sourceObjectIds = { 152605 } },
+    { questId = 3568, itemId = 10694, sourceObjectIds = { 152606 } },
+    -- Shard of an Infernal: the emerald is used on Desolace's Lesser Infernals.
+    { questId = 4963, itemId = 12649, sourceUnitIds = { 4676 } },
+    -- Poisoned Water: the Aspect turns these two into Discordant Surges.
+    { questId = 6804, itemId = 17309, sourceUnitIds = { 8519, 8520 } },
+    -- Curing the Sick: the log counts the cured animal, which has no spawn.
+    { questId = 6124, objectiveUnitIds = { 12298 } },
+    { questId = 6129, objectiveUnitIds = { 12296 } },
+    -- The plague cauldrons: the Cauldron Lord is met at his own cauldron.
+    { questId = 5216, objectiveObjectIds = { 176361 } },
+    { questId = 5229, objectiveObjectIds = { 176361 } },
+    { questId = 5219, objectiveObjectIds = { 177289 } },
+    { questId = 5231, objectiveObjectIds = { 177289 } },
+    { questId = 5222, objectiveObjectIds = { 176393 } },
+    { questId = 5233, objectiveObjectIds = { 176393 } },
+    { questId = 5225, objectiveObjectIds = { 176392 } },
+    { questId = 5235, objectiveObjectIds = { 176392 } },
 }
+
+-- Adds ids to one list-valued relation, creating it when absent.
+local function AppendRelationIds(owner, key, ids)
+    if type(ids) ~= "table" then
+        return
+    end
+    if type(owner[key]) ~= "table" then
+        owner[key] = {}
+    end
+    local list = owner[key]
+    local index = 1
+    local total = table.getn(ids)
+    while index <= total do
+        local present = false
+        local _, existing
+        for _, existing in pairs(list) do
+            if existing == ids[index] then
+                present = true
+            end
+        end
+        if not present then
+            table.insert(list, ids[index])
+        end
+        index = index + 1
+    end
+end
 
 -- Writes one DATA_FIXES entry into the loaded tables. Silent on anything it
 -- cannot justify: a quest, item or table the data does not have is a sign the
@@ -435,23 +502,16 @@ local function ApplyDataFix(fix)
         return
     end
 
+    if type(quest.obj) ~= "table" then
+        quest.obj = {}
+    end
     if type(fix.useTargets) == "table" then
-        if type(quest.obj) ~= "table" then
-            quest.obj = {}
-        end
-        if type(quest.obj.IR) ~= "table" then
-            quest.obj.IR = {}
-        end
-        local present = false
-        local _, existing
-        for _, existing in pairs(quest.obj.IR) do
-            if existing == fix.itemId then
-                present = true
-            end
-        end
-        if not present then
-            table.insert(quest.obj.IR, fix.itemId)
-        end
+        AppendRelationIds(quest.obj, "IR", { fix.itemId })
+    end
+    AppendRelationIds(quest.obj, "U", fix.objectiveUnitIds)
+    AppendRelationIds(quest.obj, "O", fix.objectiveObjectIds)
+    if not fix.itemId then
+        return
     end
 
     if type(db.items) == "table" then
@@ -2602,18 +2662,23 @@ function Database:GetQuestItemUseTargets(questId)
             for target in pairs(uses) do
                 -- The sign is the type tag, so zero is meaningless here and is
                 -- dropped rather than guessed at.
-                if type(target) == "number" and target < 0 then
-                    table.insert(targets, {
-                        itemId = itemId,
-                        sourceType = "object",
-                        sourceId = -target,
-                    })
-                elseif type(target) == "number" and target > 0 then
-                    table.insert(targets, {
-                        itemId = itemId,
-                        sourceType = "unit",
-                        sourceId = target,
-                    })
+                if type(target) == "number" and target ~= 0 then
+                    local sourceType = target < 0 and "object" or "unit"
+                    local sourceId = target < 0 and -target or target
+                    -- Some objects are filed positive as well (Orwin's Shovel's
+                    -- Gordunni Traps): no such creature, but such an object.
+                    local misfiled = target > 0 and not self:GetUnit(target)
+                        and self:GetObject(target) ~= nil
+                    if misfiled then
+                        sourceType = "object"
+                    end
+                    if not (misfiled and uses[-target] ~= nil) then
+                        table.insert(targets, {
+                            itemId = itemId,
+                            sourceType = sourceType,
+                            sourceId = sourceId,
+                        })
+                    end
                 end
             end
         end
@@ -2729,6 +2794,79 @@ function Database:GetQuestItemUseUnitLinks(questId)
         index = index + 1
     end
     return links
+end
+
+-- Every area holding a use target of this quest or a source of an item it
+-- uses. GetQuestAreaIds covers the rest; which of them matter now is
+-- Data/QuestTarget.lua's question (GetLiveAreaIds). Best first, as
+-- GetQuestAreaIds: the areas of the use targets, then those of the sources,
+-- each by spawn count and then by area ID.
+function Database:GetQuestItemUseAreaIds(questId)
+    local areaIds = {}
+    local seen = {}
+    local counts = {}
+    local function CountAreas(record)
+        local coords = type(record) == "table" and record.coords
+        if type(coords) ~= "table" then
+            return
+        end
+        local _, coordinate
+        for _, coordinate in pairs(coords) do
+            local areaId = type(coordinate) == "table" and coordinate[3]
+            if type(areaId) == "number" and not seen[areaId] then
+                counts[areaId] = (counts[areaId] or 0) + 1
+            end
+        end
+    end
+    local function AppendCounted()
+        local found = {}
+        local areaId
+        for areaId in pairs(counts) do
+            seen[areaId] = true
+            table.insert(found, areaId)
+        end
+        table.sort(found, function(left, right)
+            if counts[left] ~= counts[right] then
+                return counts[left] > counts[right]
+            end
+            return left < right
+        end)
+        local foundIndex = 1
+        local foundTotal = table.getn(found)
+        while foundIndex <= foundTotal do
+            table.insert(areaIds, found[foundIndex])
+            foundIndex = foundIndex + 1
+        end
+        counts = {}
+    end
+
+    local targets = self:GetQuestItemUseTargets(questId)
+    local index = 1
+    local total = table.getn(targets)
+    while index <= total do
+        local target = targets[index]
+        if target.sourceType == "unit" then
+            CountAreas(self:GetUnit(target.sourceId))
+        else
+            CountAreas(self:GetObject(target.sourceId))
+        end
+        index = index + 1
+    end
+    AppendCounted()
+    local itemId, sourceId
+    for itemId in pairs(self:GetQuestItemUseRequirementItems(questId)) do
+        local item = self:GetItem(itemId)
+        if type(item) == "table" then
+            for sourceId in pairs(item.U or {}) do
+                CountAreas(self:GetUnit(sourceId))
+            end
+            for sourceId in pairs(item.O or {}) do
+                CountAreas(self:GetObject(sourceId))
+            end
+        end
+    end
+    AppendCounted()
+    return areaIds
 end
 
 -- Bought objectives ---------------------------------------------------------
@@ -3985,6 +4123,13 @@ local function GiverKey(sourceType, sourceId)
     return sourceType .. ":" .. tostring(sourceId)
 end
 
+function Database:GetGiverEntity(giver)
+    if giver.sourceType == "unit" then
+        return self:GetUnit(giver.sourceId)
+    end
+    return self:GetObject(giver.sourceId)
+end
+
 function Database:IndexOneGiver(questId, sourceType, sourceId)
     if type(sourceId) ~= "number" then
         return
@@ -3995,7 +4140,7 @@ function Database:IndexOneGiver(questId, sourceType, sourceId)
         giver = { sourceType = sourceType, sourceId = sourceId, questIds = {} }
         self.giverIndex[key] = giver
 
-        local entity = sourceType == "unit" and self:GetUnit(sourceId) or self:GetObject(sourceId)
+        local entity = self:GetGiverEntity(giver)
         local coords = entity and entity.coords
         if type(coords) == "table" then
             local index = 1
@@ -4008,7 +4153,12 @@ function Database:IndexOneGiver(questId, sourceType, sourceId)
                         bucket = {}
                         self.areaGiverIndex[coordinate[3]] = bucket
                     end
-                    table.insert(bucket, key)
+                    -- Once per area: GetAreaQuestGivers walks every coordinate
+                    -- of each key it reads. This giver's keys are added in one
+                    -- go, so a repeat can only be the bucket's last entry.
+                    if bucket[table.getn(bucket)] ~= key then
+                        table.insert(bucket, key)
+                    end
                 end
                 index = index + 1
             end
@@ -4095,8 +4245,7 @@ function Database:GetAreaQuestGivers(areaId, limit)
     while keyIndex <= keyTotal and table.getn(locations) < limit do
         local giver = self.giverIndex[keys[keyIndex]]
         if giver then
-            local entity = giver.sourceType == "unit" and self:GetUnit(giver.sourceId)
-                or self:GetObject(giver.sourceId)
+            local entity = self:GetGiverEntity(giver)
             local coords = entity and entity.coords
             if type(coords) == "table" then
                 local coordIndex = 1

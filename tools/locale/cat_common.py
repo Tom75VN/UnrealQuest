@@ -273,10 +273,10 @@ STRINGS.update({
     "可以交付",
 ),
 "MOBILE_JOURNAL_LEVEL": (
-    "Level %d",
-    "Niveau %d",
-    "Уровень %d",
-    "等级 %d",
+    "Level %s",
+    "Niveau %s",
+    "Уровень %s",
+    "等级 %s",
 ),
 "MOBILE_JOURNAL_DESCRIPTION": (
     "Description",

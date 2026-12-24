@@ -545,7 +545,7 @@ UQ.RegisterLocale("enUS", {
     ["MOBILE_JOURNAL_EMPTY_LOG"] = "Your quest log is empty.",
     ["MOBILE_JOURNAL_FAILED"] = "Failed",
     ["MOBILE_JOURNAL_FOLLOW"] = "Follow Quest",
-    ["MOBILE_JOURNAL_LEVEL"] = "Level %d",
+    ["MOBILE_JOURNAL_LEVEL"] = "Level %s",
     ["MOBILE_JOURNAL_LINK_CHAT"] = "Link the Quest",
     ["MOBILE_JOURNAL_NO_SELECTION"] = "Select a quest.",
     ["MOBILE_JOURNAL_OTHER"] = "Other",

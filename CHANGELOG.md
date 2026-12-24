@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.10.0
+
+### Changed
+
+- Performance: the addon does less work in the background, for smoother play.
+- With unrealUI, the Quest Log's Show, Track and Following buttons now sit above the description.
+- "Show" opens the zone of the quest's current step, such as where to use the item you carry.
+
+### Fixed
+
+- World map and minimap: a quest item you had just looted could keep showing where to find it instead of where to use it.
+- World map and minimap: over 20 more quests now show where to go, and "use item" spots already done disappear.
+- World map and minimap: some quest givers never showed up in busy zones such as the Barrens, Hillsbrad and Elwynn Forest.
+- Quest tracker: a quest's item button could be blank until the game had loaded that item.
+- Quest tracker: quest name colors did not change when you gained a level.
+- Minimap: a vendor's tooltip could stay on screen after its marker was gone.
+- Party progress: your group could miss a quest you had just accepted for up to a minute.
+
+#### Desktop
+
+- Quest dialogue: the red "Choose a reward!" stayed red after you picked a reward.
+- Quest dialogue: the objectives text kept the Minimal theme's size after you changed theme.
+
+#### Mobile
+
+- Quest journal: the second tap on "Abandon" could abandon another quest if the first one had just left the log.
+- Quest journal: elite and dungeon quests had no "+" after their level.
+- Quest journal: the end of a quest page with a very long last block could not be reached.
+- Quest journal: quest name colors did not change when you gained a level.
+
 ## 0.9.1
 
 ### Changed

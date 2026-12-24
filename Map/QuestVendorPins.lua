@@ -380,7 +380,6 @@ function QuestVendorPins:GetWorldPin(index)
         Client.RaiseWorldMapPin(pin, 7)
         Client.SetWorldMapPinHandlers(pin,
             function()
-                QuestVendorPins.minimapHoverPin = pin
                 if pin.unrealQuestVendorTarget then
                     Client.ShowMapTooltip(pin,
                         QuestVendorPins:TooltipLines(pin.unrealQuestVendorTarget))
@@ -446,6 +445,7 @@ function QuestVendorPins:GetMinimapPin(index)
         self.minimapPool[index] = pin
         Client.SetWorldMapPinHandlers(pin,
             function()
+                QuestVendorPins.minimapHoverPin = pin
                 if pin.unrealQuestVendorTarget then
                     Client.ShowGameTooltip(pin,
                         QuestVendorPins:TooltipLines(pin.unrealQuestVendorTarget), "ANCHOR_LEFT")

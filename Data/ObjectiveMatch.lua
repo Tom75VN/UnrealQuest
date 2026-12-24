@@ -361,6 +361,31 @@ function ObjectiveMatch:CountObjectiveKeyMatches(parsed, objectiveKeys)
     return matched, unfinished
 end
 
+-- The same count for an object the line names behind a verb: "Visit Blue Raptor
+-- Nest" is about the Blue Raptor Nest. Only a line ENDING in the object's full
+-- name counts, so "Andorhal Tower Four" never settles "Andorhal Tower".
+function ObjectiveMatch:CountObjectNameMatches(parsed, objectKey)
+    local matched = 0
+    local unfinished = 0
+    local length = objectKey and string.len(objectKey) or 0
+    if length == 0 then
+        return matched, unfinished
+    end
+    local index = 1
+    local total = table.getn(parsed)
+    while index <= total do
+        local nameKey = parsed[index].nameKey
+        if nameKey and string.sub(nameKey, -length) == objectKey then
+            matched = matched + 1
+            if not parsed[index].finished then
+                unfinished = unfinished + 1
+            end
+        end
+        index = index + 1
+    end
+    return matched, unfinished
+end
+
 -- Matching ------------------------------------------------------------------
 
 -- Bumped on every quest model notification, which includes a counter moving:

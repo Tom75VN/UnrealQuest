@@ -352,7 +352,8 @@ function QuestState:Scan()
     -- against another row from this same scan. Order also contains each title
     -- only once so every map, tracker and objective slice visits it once.
     local orderIndex = 1
-    while orderIndex <= table.getn(order) do
+    local orderTotal = table.getn(order)
+    while orderIndex <= orderTotal do
         local titleKey = order[orderIndex]
         local row = seen[titleKey]
         local level = row.level

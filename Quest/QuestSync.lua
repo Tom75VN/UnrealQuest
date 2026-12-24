@@ -563,15 +563,17 @@ function QuestSync:Tick()
         signature = self:RebuildTokens()
     end
 
-    local changed = signature ~= nil and signature ~= self.signature
-    if changed then
+    -- Kept in nextAdvertise, not in a local: a change found under the floor
+    -- below must still be sent as soon as the floor has passed.
+    if signature ~= nil and signature ~= self.signature then
         self.signature = signature
+        self.nextAdvertise = 0
     end
 
     if now < self.lastAdvertise + ADVERTISE_FLOOR_SECONDS then
         return
     end
-    if changed or now >= self.nextAdvertise then
+    if now >= self.nextAdvertise then
         self:Advertise()
     end
 end

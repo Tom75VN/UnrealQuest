@@ -934,6 +934,18 @@ function GetContainerItemLink(bag, slot)
     return "|cffffffff|Hitem:" .. itemId .. ":0:0:0|h[Test Item]|h|r"
 end
 
+-- items.getitemcount_indoorcount_v1: carried total by ID, 0 when not carried.
+function GetItemCount(itemId)
+    if not UQ_TEST_BAG_API then return nil end
+    local count = 0
+    for _, contents in pairs(UQ_TEST_BAGS) do
+        for slot, held in pairs(contents) do
+            if slot ~= "slots" and held == itemId then count = count + 1 end
+        end
+    end
+    return count
+end
+
 -- Item use (items.addon_item_use_questitem_v2 shapes). UQ_TEST_ITEM_SPELLS
 -- names the items that carry a Use spell; every UseContainerItem call is
 -- recorded as "bag:slot".
@@ -2390,7 +2402,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.9.1'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.0'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -16432,6 +16444,230 @@ rt.execute("""
     UQ_TEST_TICK(1.0, 10)
 """)
 
+print("a timed quest item in the bag moves the step to its use target")
+# Ishamuhale (882): the Fresh Zhevra Carcass (10338) drops all over the Barrens
+# and is placed at The Dead Tree (object 164644). BAG_UPDATE keeps firing while
+# it is carried here, faster than one five-bag scan cycle completes.
+rt.execute("""
+    UQ_TEST_RESTORE_LOG = UQ_TEST_LOG
+    UQ_TEST_MAP_FILE = "Barrens"
+    UQ_TEST_ZONE_NAME = "The Barrens"
+    UQ_TEST_SUBZONE_NAME = ""
+    UQ_TEST_LOG = {
+        { "The Barrens", 0, nil, 1, nil, nil },
+        { "Ishamuhale", 19, nil, nil, nil, nil,
+          { { "Ishamuhale's Fang: 0/1", "item", nil } } },
+    }
+    UQ_TEST_BAGS = { [0] = {} }
+    UnrealQuest:GetModule('BagItems'):Invalidate()
+    UnrealQuest:GetModule('QuestState'):Scan()
+    UQ_TEST_TICK(1.0, 10)
+    function UQ_TEST_CARCASS_SOURCES()
+        local quest = UnrealQuest:GetModule('QuestState'):GetOrderedQuests()[1]
+        local found = UnrealQuest:GetModule('QuestTarget'):CollectLocations(quest, 17, false)
+        local tree, zhevra = 0, 0
+        for _, location in ipairs(found) do
+            if location.sourceType == 'object' and location.sourceId == 164644 then
+                tree = tree + 1
+            elseif location.sourceType == 'unit' and location.sourceId ~= 3257 then
+                zhevra = zhevra + 1
+            end
+        end
+        return tree, zhevra
+    end
+    function UQ_TEST_BAG_STORM(seconds)
+        for _ = 1, seconds do
+            UQ_TEST_FIRE('BAG_UPDATE', 0)
+            UQ_TEST_TICK(0.25, 4)
+        end
+    end
+""")
+check("without the carcass the map shows the zhevras", rt.eval("""(function()
+    local tree, zhevra = UQ_TEST_CARCASS_SOURCES()
+    return tree == 0 and zhevra > 50
+end)()"""))
+rt.execute("UQ_TEST_BAGS[0][1] = 10338; UQ_TEST_BAG_STORM(10)")
+check("looting the carcass is seen while BAG_UPDATE keeps firing", rt.eval(
+    "UnrealQuest:GetModule('BagItems'):Carries(10338) == true"))
+check("carrying the carcass leaves only the Dead Tree and Ishamuhale", rt.eval("""(function()
+    local tree, zhevra = UQ_TEST_CARCASS_SOURCES()
+    return tree == 1 and zhevra == 0
+end)()"""))
+check("the open map repaints down to the Dead Tree", rt.eval(
+    "UnrealQuestDB.mapDiagnostics.areaId == 17"
+    " and UnrealQuest:GetModule('WorldMapPins').areaVisibleCount <= 2"))
+# Moved to a bag the running cycle has already passed: still carried.
+check("moving the carcass between bags never reads as losing it", rt.eval("""(function()
+    local bags = UnrealQuest:GetModule('BagItems')
+    UQ_TEST_BAGS[3] = {}
+    for step = 1, 24 do
+        local from, to = 0, 3
+        if UQ_TEST_BAGS[3][1] then from, to = 3, 0 end
+        UQ_TEST_BAGS[from][1] = nil
+        UQ_TEST_BAGS[to][1] = 10338
+        UQ_TEST_FIRE('BAG_UPDATE', from)
+        UQ_TEST_FIRE('BAG_UPDATE', to)
+        UQ_TEST_TICK(0.25, 3)
+        if bags:Carries(10338) ~= true then return false end
+    end
+    return true
+end)()"""))
+rt.execute("UQ_TEST_BAGS = { [0] = {} }; UQ_TEST_BAG_STORM(10)")
+check("using the carcass up brings the zhevras back", rt.eval("""(function()
+    local tree, zhevra = UQ_TEST_CARCASS_SOURCES()
+    return tree == 0 and zhevra > 50
+end)()"""))
+rt.execute("""
+    UQ_TEST_MAP_FILE = "ElwynnForest"
+    UQ_TEST_ZONE_NAME = "Elwynn Forest"
+    UQ_TEST_SUBZONE_NAME = "Goldshire"
+    UQ_TEST_LOG = UQ_TEST_RESTORE_LOG
+    UQ_TEST_BAGS = { [0] = {} }
+    UnrealQuest:GetModule('BagItems'):Invalidate()
+    UnrealQuest:GetModule('QuestState'):Scan()
+    UQ_TEST_TICK(1.0, 10)
+""")
+
+print("every item-use quest points at its current step")
+# Sweeps the real tables with a stubbed bag: whatever is carried, a quest with
+# any recorded outdoor place must draw something, and a carried item must draw
+# its use target instead of its own sources.
+rt.execute("""
+    UQ_TEST_REAL_BAGS = UnrealQuest:GetModule('BagItems').Carries
+    UQ_TEST_CARRIED = {}
+    UnrealQuest:GetModule('BagItems').Carries = function(_, itemId)
+        return UQ_TEST_CARRIED[itemId] == true
+    end
+    function UQ_TEST_STEP(quest)
+        local target = UnrealQuest:GetModule('QuestTarget')
+        local places = {}
+        local areas = target:GetLiveAreaIds(quest, false)
+        for _, areaId in ipairs(areas) do
+            for _, location in ipairs((target:CollectLocations(quest, areaId, false))) do
+                places[location.sourceType .. location.sourceId] = areaId
+            end
+        end
+        return places, areas
+    end
+    UQ_TEST_SWEEP = { quests = 0, emptyHanded = '', useMissing = '', sourceLeft = '' }
+    local db = UnrealQuest:GetModule('Database')
+    for questId in pairs(UnrealQuestData.quests) do
+        local targets = db:GetQuestItemUseTargets(questId)
+        if table.getn(targets) > 0 then
+            UQ_TEST_SWEEP.quests = UQ_TEST_SWEEP.quests + 1
+            local quest = { questId = questId }
+            local outdoors = table.getn(db:GetQuestAreaIds(questId, false)) > 0
+                or table.getn(db:GetQuestItemUseAreaIds(questId)) > 0
+            UQ_TEST_CARRIED = {}
+            if outdoors and next((UQ_TEST_STEP(quest))) == nil then
+                -- A source the data names but cannot place (a dungeon drop)
+                -- is not claimed to be somewhere else.
+                local named = false
+                for _, target in ipairs(targets) do
+                    local item = db:GetItem(target.itemId)
+                    if item and (item.U or item.O or item.V) then named = true end
+                end
+                if not named then
+                    UQ_TEST_SWEEP.emptyHanded = UQ_TEST_SWEEP.emptyHanded .. ' ' .. questId
+                end
+            end
+            for itemId in pairs(db:GetQuestItemUseRequirementItems(questId)) do
+                UQ_TEST_CARRIED = { [itemId] = true }
+                local places = UQ_TEST_STEP(quest)
+                local isTarget = {}
+                for _, target in ipairs(targets) do
+                    local key = target.sourceType .. target.sourceId
+                    isTarget[key] = true
+                    local record = target.sourceType == 'unit' and db:GetUnit(target.sourceId)
+                        or target.sourceType == 'object' and db:GetObject(target.sourceId)
+                    if target.itemId == itemId and record and record.coords
+                        and record.coords[1] and not places[key] then
+                        UQ_TEST_SWEEP.useMissing = UQ_TEST_SWEEP.useMissing .. ' ' .. questId
+                    end
+                end
+                local wanted = {}
+                for _, areaId in ipairs(db:GetQuestAreaIds(questId, false)) do
+                    for _, location in ipairs(db:GetQuestLocations(questId, false, areaId)) do
+                        wanted[location.sourceType .. location.sourceId] = true
+                    end
+                end
+                for other in pairs(db:GetQuestItemUseRequirementItems(questId)) do
+                    local item = other ~= itemId and db:GetItem(other) or {}
+                    for id in pairs(item.U or {}) do wanted['unit' .. id] = true end
+                    for id in pairs(item.O or {}) do wanted['object' .. id] = true end
+                end
+                for key in pairs(places) do
+                    if not isTarget[key] and not wanted[key] then
+                        UQ_TEST_SWEEP.sourceLeft = UQ_TEST_SWEEP.sourceLeft .. ' ' .. questId
+                        break
+                    end
+                end
+            end
+        end
+    end
+""")
+check("the sweep covers every item-use quest", rt.eval("UQ_TEST_SWEEP.quests >= 206"),
+      rt.eval("tostring(UQ_TEST_SWEEP.quests)"))
+check("empty-handed, every placeable quest still points somewhere",
+      rt.eval("UQ_TEST_SWEEP.emptyHanded == ''"), rt.eval("UQ_TEST_SWEEP.emptyHanded"))
+check("a carried item always shows every place it is used",
+      rt.eval("UQ_TEST_SWEEP.useMissing == ''"), rt.eval("UQ_TEST_SWEEP.useMissing"))
+check("a carried item never leaves its own sources on the map",
+      rt.eval("UQ_TEST_SWEEP.sourceLeft == ''"), rt.eval("UQ_TEST_SWEEP.sourceLeft"))
+check("a target object filed as a creature is still placed", rt.eval("""(function()
+    UQ_TEST_CARRIED = { [9466] = true }
+    return UQ_TEST_STEP({ questId = 2987 })['object144050'] ~= nil
+end)()"""))
+check("the runestone pillars give way to the Seal of the Earth", rt.eval("""(function()
+    UQ_TEST_CARRIED = {}
+    local before = UQ_TEST_STEP({ questId = 717 })
+    UQ_TEST_CARRIED = { [4843] = true, [4844] = true, [4845] = true }
+    local after = UQ_TEST_STEP({ questId = 717 })
+    return before.object2842 and before.object2848 and before.object2858
+        and not before.object2933 and after.object2933
+        and not after.object2842 and not after.object2848 and not after.object2858
+end)()"""))
+check("use steps missing from the tables are filled in", rt.eval("""(function()
+    UQ_TEST_CARRIED = { [6999] = true }
+    local expected = { [1795] = 'unit6251', [4743] = 'unit10321', [1858] = 'unit6494',
+        [2203] = 'unit2726', [2501] = 'unit2726', [3568] = 'object152605',
+        [4963] = 'unit4676', [6804] = 'unit8520', [6124] = 'unit12298',
+        [6129] = 'unit12296', [5231] = 'object177289' }
+    for questId, key in pairs(expected) do
+        if not UQ_TEST_STEP({ questId = questId })[key] then return false end
+    end
+    return true
+end)()"""))
+rt.execute("""
+    UQ_TEST_RESTORE_LOG = UQ_TEST_LOG
+    UQ_TEST_LOG = {
+        { "The Barrens", 0, nil, 1, nil, nil },
+        { "The Angry Scytheclaws", 17, nil, nil, nil, nil,
+          { { "Visit Blue Raptor Nest: 1/1", "object", 1 },
+            { "Visit Yellow Raptor Nest: 0/1", "object", nil },
+            { "Visit Red Raptor Nest: 0/1", "object", nil } } },
+    }
+    UnrealQuest:GetModule('QuestState'):Scan()
+""")
+check("a use spot already done leaves the map, the others stay", rt.eval("""(function()
+    UQ_TEST_CARRIED = { [5165] = true }
+    local db = UnrealQuest:GetModule('Database')
+    local places = UQ_TEST_STEP(UnrealQuest:GetModule('QuestState'):GetOrderedQuests()[1])
+    local seen = {}
+    for key in pairs(places) do
+        local id = tonumber(string.sub(key, 7))
+        if string.sub(key, 1, 6) == 'object' then seen[db:GetObjectName(id)] = true end
+    end
+    return not seen['Blue Raptor Nest'] and seen['Yellow Raptor Nest'] == true
+        and seen['Red Raptor Nest'] == true
+end)()"""))
+rt.execute("""
+    UnrealQuest:GetModule('BagItems').Carries = UQ_TEST_REAL_BAGS
+    UQ_TEST_LOG = UQ_TEST_RESTORE_LOG
+    UnrealQuest:GetModule('QuestState'):Scan()
+    UQ_TEST_TICK(1.0, 10)
+""")
+
 print("tracking")
 rt.execute("""
     local state = UnrealQuest:GetModule('QuestState')
@@ -17825,6 +18061,10 @@ check("modern quest log draws the three-button reference action row", rt.eval(""
     local follow = UnrealQuestLogFollowButton
     return show:IsShown() == true and track:IsShown() == true
         and follow:IsShown() == true
+        -- Above the description, not down by Rewards.
+        and show.point[2] == QuestLogDescriptionTitle
+        and track.point[2] == QuestLogDescriptionTitle
+        and follow.point[2] == QuestLogDescriptionTitle
         and show:GetWidth() == 84 and track:GetWidth() == 84
         and follow:GetWidth() == 104 and follow:GetHeight() == 30
         and follow.unrealQuestActive == true
@@ -23824,7 +24064,7 @@ rt.execute("""
     }
     local mobile = UnrealQuest:GetModule('MobileTracker')
     mobile.followWaitUntil = nil
-    mobile.signature = nil
+    mobile.drawn = nil
     mobile:Refresh()
 """)
 check("with the mobile unrealUI the tracker is a scalable edit-mode anchor", rt.eval("""
@@ -23970,7 +24210,7 @@ rt.execute("""
     local row = UnrealQuestMobileTrackerRowobjective1
     row.unrealQuestLabel.GetHeight = function() return 34 end
     local mobile = UnrealQuest:GetModule('MobileTracker')
-    mobile.signature = nil
+    mobile.drawn = nil
     mobile:Refresh()
 """)
 check("a long objective wraps and its row grows to fit", rt.eval(
@@ -23980,7 +24220,7 @@ rt.execute("""
     UQ_TEST_LOG = {}
     UnrealQuest:GetModule('QuestState'):Scan()
     local mobile = UnrealQuest:GetModule('MobileTracker')
-    mobile.signature = nil
+    mobile.drawn = nil
     mobile:Refresh()
 """)
 check("with no quest the panel is the icon alone", rt.eval(
@@ -24022,7 +24262,7 @@ rt.execute("""
     mainQuest.automatic = true
     mobile.expanded = false
     mobile.followWaitUntil = GetTime() + 12
-    mobile.signature = nil
+    mobile.drawn = nil
     mobile:Refresh()
 """)
 check("at login the panel waits as the icon for the followed quest instead of a fallback", rt.eval(
@@ -24090,7 +24330,7 @@ rt.execute("""
     local mobile = UnrealQuest:GetModule('MobileTracker')
     mobile.inCombat = false
     mobile.expanded = true
-    mobile.signature = nil
+    mobile.drawn = nil
     mobile:Refresh()
     local index = 1
     while getglobal('UnrealQuestMobileTrackerRowaction' .. index) do
@@ -24354,6 +24594,31 @@ rt.execute("UnrealQuestMobileJournalMenuItem2:GetScript('OnClick')()")
 check("Abandon asks for a second tap first", rt.eval("""(function()
     return UQ_TEST_JOURNAL_ABANDONED == nil and UnrealQuestMobileJournalMenu:IsShown()
         and UnrealQuestMobileJournalMenuItem2.label.text == 'Tap again to abandon'
+end)()"""))
+check("a second tap on another quest asks again instead of abandoning it", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local key, untilTime, asked = journal.selectedKey, journal.confirmUntil, journal.confirmKey
+    journal.selectedKey = 'koboldcampcleanup'
+    UnrealQuestMobileJournalMenuItem2:GetScript('OnClick')()
+    local ok = UQ_TEST_JOURNAL_ABANDONED == nil and journal.confirmKey == 'koboldcampcleanup'
+    journal.selectedKey, journal.confirmUntil, journal.confirmKey = key, untilTime, asked
+    return ok
+end)()"""))
+check("the journal marks an elite quest's level and redraws when the player levels", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local Client = UnrealQuest.Client
+    local function Info(questId)
+        local quest = { title = 'Uq Test', titleKey = 'uqtest', level = 11, questId = questId }
+        for _, block in ipairs(journal:BuildBlocks(quest, nil)) do
+            if block.info then return block.info end
+        end
+    end
+    local before = journal:Signature({}, nil, nil, 0, 0)
+    local level = Client.GetPlayerLevel
+    Client.GetPlayerLevel = function() return 59 end
+    local after = journal:Signature({}, nil, nil, 0, 0)
+    Client.GetPlayerLevel = level
+    return Info(176) == 'Level 11+' and Info(7) == 'Level 11' and before ~= after
 end)()"""))
 rt.execute("UnrealQuestMobileJournalMenuItem2:GetScript('OnClick')()")
 rt.execute("""
@@ -28273,6 +28538,228 @@ rt.execute("""
     UnrealQuest:GetModule('Database').titleIndex['uqlinkedquest'] = nil
     ItemRefTooltip = UQ_TEST_ITEMREF_WAS
 """)
+
+print()
+print("code review regressions")
+check("each quest giver is listed once per spot, and none is cut by the map's limit",
+      rt.eval("""(function()
+    local db = UnrealQuest:GetModule('Database')
+    for areaId, keys in pairs(db.areaGiverIndex) do
+        local seen = {}
+        for _, key in ipairs(keys) do
+            if seen[key] then return false end
+            seen[key] = true
+        end
+        local shown = {}
+        for _, giver in ipairs(db:GetAreaQuestGivers(areaId, 200)) do
+            shown[giver.sourceType .. ':' .. giver.sourceId] = true
+        end
+        for key in pairs(seen) do
+            local giver = db.giverIndex[key]
+            if not shown[giver.sourceType .. ':' .. giver.sourceId] then return false end
+        end
+    end
+    return next(db.areaGiverIndex) ~= nil
+end)()"""))
+check("the zones of an item's use come first, then its sources, always in one order",
+      rt.eval("""(function()
+    local db = UnrealQuest:GetModule('Database')
+    local checked = 0
+    for questId in pairs(UnrealQuestData.quests) do
+        local areas = db:GetQuestItemUseAreaIds(questId)
+        if areas[2] then
+            local counts = {}
+            for _, target in ipairs(db:GetQuestItemUseTargets(questId)) do
+                local record = target.sourceType == 'unit' and db:GetUnit(target.sourceId)
+                if target.sourceType ~= 'unit' then record = db:GetObject(target.sourceId) end
+                for _, spot in pairs(record and record.coords or {}) do
+                    if spot[3] then counts[spot[3]] = (counts[spot[3]] or 0) + 1 end
+                end
+            end
+            local index = 2
+            while areas[index] do
+                local before, here = counts[areas[index - 1]] or 0, counts[areas[index]] or 0
+                if here > before then return false end
+                index = index + 1
+            end
+            checked = checked + 1
+        end
+    end
+    return checked > 0
+end)()"""))
+check("a kill line naming the item's own name does not hide where to use it", rt.eval("""(function()
+    local bags = UnrealQuest:GetModule('BagItems')
+    local carries = bags.Carries
+    bags.Carries = function() return true end
+    local db = UnrealQuest:GetModule('Database')
+    local name = db:GetItemName(10338)
+    local function Tree(kind)
+        local quest = { questId = 882,
+            objectives = { { text = name .. ' slain: 0/1', objectiveType = kind, finished = nil } } }
+        for _, place in ipairs((UnrealQuest:GetModule('QuestTarget'):CollectLocations(quest, 17, false))) do
+            if place.sourceType == 'object' and place.sourceId == 164644 then return true end
+        end
+        return false
+    end
+    local ok = Tree('monster')
+    bags.Carries = carries
+    return ok
+end)()"""))
+check("an item the client has not cached draws the question mark, not a blank button", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local tracker = UnrealQuest:GetModule('TrackerFrame')
+    local row = Client.GetTrackerRow(tracker.window, 'quest', 1)
+    local icon = row.unrealQuestItemButton and row.unrealQuestItemButton.unrealQuestIcon
+    if icon then
+        icon:SetTexture(nil)
+        row.unrealQuestItemButton.unrealQuestIconPath = nil
+    end
+    local button = Client.SetTrackerRowItem(row, 16333, nil)
+    local drawn = button.unrealQuestIcon:GetTexture()
+    Client.SetTrackerRowItem(row, nil)
+    Client.HideObject(row)
+    return drawn == 'Interface\\\\Icons\\\\INV_Misc_QuestionMark'
+end)()"""))
+check("a vendor's minimap tooltip goes when its marker is hidden under the cursor", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('QuestVendorPins')
+    local pin = pins:GetMinimapPin(1)
+    pin.unrealQuestVendorTarget = nil
+    pin:GetScript('OnEnter')()
+    local held = pins.minimapHoverPin == pin
+    pins:GetWorldPin(1):GetScript('OnEnter')()
+    local kept = pins.minimapHoverPin == pin
+    pins:HideAll()
+    return held and kept and pins.minimapHoverPin == nil
+end)()"""))
+check("a quest taken just after a party report is sent as soon as the pause ends", rt.eval("""(function()
+    local sync, Client = UnrealQuest:GetModule('QuestSync'), UnrealQuest.Client
+    local real = { sync.PollRoster, sync.IsEnabled, sync.IsAvailable, sync.RebuildTokens,
+        sync.Advertise, Client.GetGroupChatChannel, Client.Now }
+    local kept = { sync.dirty, sync.signature, sync.lastAdvertise, sync.nextAdvertise }
+    local clock, sent = 1000, 0
+    sync.PollRoster = function() end
+    sync.IsEnabled = function() return true end
+    sync.IsAvailable = function() return true end
+    sync.RebuildTokens = function(self) self.dirty = false return 'after' end
+    sync.Advertise = function(self)
+        sent = sent + 1
+        self.lastAdvertise, self.nextAdvertise = clock, clock + 60
+    end
+    Client.GetGroupChatChannel = function() return 'PARTY' end
+    Client.Now = function() return clock end
+    sync.signature, sync.dirty = 'before', true
+    sync.lastAdvertise, sync.nextAdvertise = 999, 1059
+    sync:Tick()
+    local waited = sent == 0
+    clock = 1006
+    sync:Tick()
+    sync:Tick()
+    sync.PollRoster, sync.IsEnabled, sync.IsAvailable, sync.RebuildTokens = real[1], real[2], real[3], real[4]
+    sync.Advertise, Client.GetGroupChatChannel, Client.Now = real[5], real[6], real[7]
+    sync.dirty, sync.signature, sync.lastAdvertise, sync.nextAdvertise = kept[1], kept[2], kept[3], kept[4]
+    return waited and sent == 1
+end)()"""))
+check("a full settings section still updates the keys it has", rt.eval("""(function()
+    local config = UnrealQuest:GetModule('Config')
+    local warn = UnrealQuest.Warn
+    UnrealQuest.Warn = function() end
+    local stored = 0
+    while stored < 5000 and config:SetSectionEntry('uqTestFull', 'k' .. stored, 1) do
+        stored = stored + 1
+    end
+    local ok = stored > 0 and stored < 5000
+        and config:SetSectionEntry('uqTestFull', 'k0', 2) == true
+        and config:GetSection('uqTestFull').k0 == 2
+        and config:SetSectionEntry('uqTestFull', 'another', 1) == false
+    UnrealQuest.Warn = warn
+    config:ClearSection('uqTestFull')
+    return ok
+end)()"""))
+check("the tracker redraws for a changed line and not for an unchanged one", rt.eval("""(function()
+    local tracker = UnrealQuest:GetModule('TrackerFrame')
+    local config = UnrealQuest:GetModule('Config')
+    local enabled = config:Get('trackerEnabled')
+    config:Set('trackerEnabled', true)
+    tracker.dirty = true
+    tracker:Refresh()
+    if not tracker.lines[1] then return false end
+    local drawn, redraws = tracker.lines, tracker.redraws
+    tracker:Refresh()
+    tracker:Refresh()
+    local still = tracker.redraws == redraws and tracker.lines == drawn
+    local Client = UnrealQuest.Client
+    local color = Client.GetQuestLevelColor
+    Client.GetQuestLevelColor = function() return 0.11, 0.22, 0.33 end
+    tracker:Refresh()
+    local recolored = tracker.redraws == redraws + 1 and tracker.lines ~= drawn
+    Client.GetQuestLevelColor = color
+    tracker:Refresh()
+    config:Set('trackerEnabled', enabled)
+    return still and recolored and tracker.redraws == redraws + 2 and tracker.lines == drawn
+end)()"""))
+
+check("an objective line that is still loading does not switch the readout for the session",
+      rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local read, count = GetQuestLogLeaderBoard, Client.GetObjectiveCount
+    GetQuestLogLeaderBoard = function() return '', 'item', nil end
+    Client.GetObjectiveCount = function() return 1 end
+    Client.ForgetSymbol('GetQuestLogLeaderBoard')
+    local before = Client.GetObjectiveMode()
+    local text = Client.GetObjective(2, 1)
+    GetQuestLogLeaderBoard, Client.GetObjectiveCount = read, count
+    Client.ForgetSymbol('GetQuestLogLeaderBoard')
+    return before == 'indexed' and Client.GetObjectiveMode() == 'indexed' and text == ''
+end)()"""))
+check("the objectives text gets its stock face back after a theme's own size", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local stock = GameFontNormalSmall
+    GameFontNormalSmall = { GetFont = function() return 'Fonts/ARIALN.TTF', 10 end }
+    Client.ForgetSymbol('GameFontNormalSmall')
+    local path, height
+    local label = { GetFont = function() return path or 'Fonts/ARIALN.TTF', height or 10 end,
+        SetFont = function(_, newPath, newHeight) path, height = newPath, newHeight return true end }
+    local sized = Client.SizeQuestDialogueObjectiveFace(label, 20)
+    local large = height
+    local restored = Client.SizeQuestDialogueObjectiveFace(label, nil)
+    GameFontNormalSmall = stock
+    Client.ForgetSymbol('GameFontNormalSmall')
+    return sized and restored and large > 10 and path == 'Fonts/ARIALN.TTF' and height == 10
+        and label.unrealQuestObjectiveFace == nil
+end)()"""))
+check("the red reward warning goes away once a reward is picked", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local frame = UnrealQuestDialogueFrame
+    local theme = frame.unrealQuestTheme
+    frame.unrealQuestTheme = 'parchment'
+    local turnIn = { title = 'Rewards', choiceRequired = true, rewards = {},
+        choices = { { name = 'Uq Test Sword', index = 1 } } }
+    Client.RenderQuestDialogueTurnIn(frame, turnIn)
+    local label = frame.unrealQuestTurnIn.unrealQuestSections[1]
+    local warned = label.color[1] == 1 and label.color[2] == 0.2
+    turnIn.choiceRequired = nil
+    Client.RenderQuestDialogueTurnIn(frame, turnIn)
+    local calm = label.color[1] == Client.QUEST_DIALOGUE_TURN_IN.INK.label[1]
+    Client.RenderQuestDialogueTurnIn(frame, nil)
+    frame.unrealQuestTheme = theme
+    return warned and calm
+end)()"""))
+rt.execute("""
+    UQ_TEST_FRAME_DUMP = UnrealQuestDB.frameDump
+    local dumped = CreateFrame('Frame', 'UQTestDumpFrame', UIParent)
+    dumped:CreateFontString(nil, 'OVERLAY', 'GameFontNormal'):SetText('Fonts\\\\ARIALN.TTF')
+    SlashCmdList.UNREALQUEST('frame after 1 UQTestDumpFrame 1')
+    UQ_TEST_TICK(0.25, 6)
+""")
+check("a saved frame dump holds no backslash", rt.eval("""(function()
+    local dump = UnrealQuestDB.frameDump
+    if type(dump) ~= 'table' or dump == UQ_TEST_FRAME_DUMP or not dump[1] then return false end
+    if not string.find(table.concat(dump, ' '), 'Fonts/ARIALN.TTF', 1, true) then return false end
+    for _, line in ipairs(dump) do
+        if string.find(line, '\\\\', 1, true) then return false end
+    end
+    return true
+end)()"""))
 
 print()
 print("chat output sample:")

@@ -893,9 +893,9 @@ function NpcPins:LootSpec(target, pending, page)
     local cells = {}
     local notes = {}
     local database = Database()
-    local drops, shared = {}, 0
+    local drops = {}
     if database and type(database.GetUnitLoot) == "function" then
-        drops, shared = database:GetUnitLoot(target.sourceId)
+        drops = database:GetUnitLoot(target.sourceId)
     end
     local shown, hidden, loading, unknown = 0, 0, 0, 0
     local index = 1

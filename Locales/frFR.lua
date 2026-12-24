@@ -533,7 +533,7 @@ UQ.RegisterLocale("frFR", {
     ["MOBILE_JOURNAL_EMPTY_LOG"] = "Votre journal de quetes est vide.",
     ["MOBILE_JOURNAL_FAILED"] = "Echouee",
     ["MOBILE_JOURNAL_FOLLOW"] = "Suivre la quete",
-    ["MOBILE_JOURNAL_LEVEL"] = "Niveau %d",
+    ["MOBILE_JOURNAL_LEVEL"] = "Niveau %s",
     ["MOBILE_JOURNAL_LINK_CHAT"] = "Lier la quete",
     ["MOBILE_JOURNAL_NO_SELECTION"] = "Choisissez une quete.",
     ["MOBILE_JOURNAL_OTHER"] = "Autres",

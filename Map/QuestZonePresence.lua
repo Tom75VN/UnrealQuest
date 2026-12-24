@@ -46,9 +46,10 @@ quest model, so the offline smoke test exercises it in full.
 COST. The tracker asks this every 0.4s, so the answers are memoized on the
 quest's own state -- its match, its completion, and every objective's finished
 flag and counter -- keyed by area and by the bag token, and the whole table is
-dropped whenever the player changes zone or the carried set moves. A steady
-state is therefore one table lookup per quest per refresh, and the underlying
-database walks are themselves cached for the session by Data/Database.lua.
+dropped whenever the player changes zone or the carried set moves. In a steady
+state the last answer per quest is found by comparing fields, without building
+a key, and the underlying database walks are themselves cached for the session
+by Data/Database.lua.
 ]]
 
 local UQ = UnrealQuest
@@ -59,7 +60,10 @@ local QuestZonePresence = UQ:NewModule("QuestZonePresence")
 -- starts the memo over.
 local MAX_CACHE_ENTRIES = 240
 
+local NO_OBJECTIVES = {}
+
 QuestZonePresence.cache = {}
+QuestZonePresence.lastByTitle = {}
 QuestZonePresence.cacheCount = 0
 QuestZonePresence.cacheAreaId = nil
 QuestZonePresence.cacheToken = nil
@@ -167,6 +171,36 @@ local function QuestSignature(quest)
         index = index + 1
     end
     return table.concat(parts, "|")
+end
+
+-- The last answer per quest title, with the fields QuestSignature reads kept as
+-- values: a quest that has not changed since is answered without building the
+-- key. Dropped with the memo, so area and bag token need no field here.
+local function SameAsLast(last, quest, objectives, total)
+    if last.questId ~= quest.questId or last.confidence ~= quest.matchConfidence
+        or last.isComplete ~= quest.isComplete or last.total ~= total then
+        return false
+    end
+    local index = 1
+    while index <= total do
+        local objective = objectives[index]
+        if last.have[index] ~= objective.have or last.finished[index] ~= objective.finished then
+            return false
+        end
+        index = index + 1
+    end
+    return true
+end
+
+local function RememberLast(last, quest, objectives, total, entry)
+    last.questId, last.confidence = quest.questId, quest.matchConfidence
+    last.isComplete, last.total, last.entry = quest.isComplete, total, entry
+    local index = 1
+    while index <= total do
+        last.have[index] = objectives[index].have
+        last.finished[index] = objectives[index].finished
+        index = index + 1
+    end
 end
 
 -- Any turn-in coordinate in this area. The `end` relation is what both the
@@ -359,8 +393,8 @@ end
 -- The memo both questions share. The stored value is wrapped because nil is one
 -- of the three answers and a bare nil in the table would read as "not cached
 -- yet". `prefix` keeps the two apart: an area ID and an instance map ID are
--- both plain numbers, and while the player cannot be standing in a zone and an
--- instance at once, the table outlives a single build.
+-- both plain numbers. The player cannot be standing in a zone and an instance
+-- at once, so a change of question drops the memo like a change of zone does.
 --
 -- `method` is a name rather than a function value so that the hot path -- one
 -- lookup per quest per 0.4s refresh -- allocates nothing.
@@ -370,26 +404,43 @@ local function CachedPresence(self, quest, id, prefix, method)
     if bagItems and bagItems.GetToken then
         token = bagItems:GetToken()
     end
-    if self.cacheAreaId ~= id or self.cacheToken ~= token
+    if self.cacheAreaId ~= id or self.cachePrefix ~= prefix or self.cacheToken ~= token
         or self.cacheCount >= MAX_CACHE_ENTRIES then
         self.cache = {}
+        self.lastByTitle = {}
         self.cacheCount = 0
         self.cacheAreaId = id
+        self.cachePrefix = prefix
         self.cacheToken = token
     end
 
-    local key = prefix .. QuestSignature(quest)
+    local title = quest.titleKey or quest.title
+    local objectives = quest.objectives or NO_OBJECTIVES
+    local total = table.getn(objectives)
+    local last = title and self.lastByTitle[title]
+    if last and SameAsLast(last, quest, objectives, total) then
+        self.hits = self.hits + 1
+        return last.entry.value
+    end
+
+    local key = QuestSignature(quest)
     local entry = self.cache[key]
     if entry then
         self.hits = self.hits + 1
-        return entry.value
+    else
+        entry = { value = self[method](self, quest, id) }
+        self.cache[key] = entry
+        self.cacheCount = self.cacheCount + 1
+        self.computes = self.computes + 1
     end
-
-    local value = self[method](self, quest, id)
-    self.cache[key] = { value = value }
-    self.cacheCount = self.cacheCount + 1
-    self.computes = self.computes + 1
-    return value
+    if title then
+        if not last then
+            last = { have = {}, finished = {} }
+            self.lastByTitle[title] = last
+        end
+        RememberLast(last, quest, objectives, total, entry)
+    end
+    return entry.value
 end
 
 function QuestZonePresence:HasPoints(quest, areaId)

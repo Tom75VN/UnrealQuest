@@ -530,15 +530,21 @@ function Client.GetObjective(questIndex, objectiveIndex)
             return text, objectiveType, isFinished
         end
         -- Nothing came back. Only treat that as a failure of the indexed form
-        -- when the quest genuinely has objectives to report.
-        if Client.GetObjectiveCount(questIndex) >= objectiveIndex then
+        -- when the quest genuinely has objectives to report and the selected
+        -- form does read this one: a line that is still loading is empty both
+        -- ways, and the fallback moves the player's quest log selection on
+        -- every read for the rest of the session.
+        if Client.GetObjectiveCount(questIndex) < objectiveIndex then
+            return text, objectiveType, isFinished
+        end
+        text, objectiveType, isFinished = ReadObjectiveSelected(objectiveIndex, questIndex)
+        if type(text) == "string" and text ~= "" then
             objectiveMode = "selected"
             UQ:DeclareCapability("objectiveReadout", "detected",
                 "two-argument GetQuestLogLeaderBoard returned nothing for a quest with objectives; using SelectQuestLogEntry")
             UQ:Debug("objective readout fell back to the selection-based path")
-        else
-            return text, objectiveType, isFinished
         end
+        return text, objectiveType, isFinished
     end
     return ReadObjectiveSelected(objectiveIndex, questIndex)
 end
@@ -734,10 +740,11 @@ end
 -- reference (OFFICIAL_CLIENT_DOCUMENTATION, DOCUMENTED_NOT_RUNTIME_VERIFIED)
 -- and the compact database records the whole container surface as behaviour-
 -- untested (bags.container_api_contract_unverified): no probe establishes the
--- tuple shapes or the nil behaviour. GetItemCount has no record at all and is
--- deliberately not used.
+-- tuple shapes or the nil behaviour. GetItemCount is measured
+-- (items.getitemcount_indoorcount_v1): the carried total by item ID, 0 when
+-- not carried.
 --
--- Both wrappers therefore return nil rather than a default on anything
+-- The wrappers therefore return nil rather than a default on anything
 -- unexpected, and callers must read nil as "unknown", never as "empty".
 
 -- The player's own carried bags. The bank (-1) and keyring (-2) are out of
@@ -765,6 +772,18 @@ function Client.GetBagItemId(bag, slot)
     end
     local _, _, id = string.find(link, "item:(%d+)")
     return tonumber(id)
+end
+
+-- How many of itemId the player carries; 0 for none, nil for unknown.
+function Client.GetCarriedItemCount(itemId)
+    if type(itemId) ~= "number" then
+        return nil
+    end
+    local ok, count = Call1("GetItemCount", itemId)
+    if ok and type(count) == "number" then
+        return count
+    end
+    return nil
 end
 
 function Client.HasBagScan()
@@ -817,7 +836,7 @@ function Client.GetItemCooldownRemaining(itemId)
     if start <= 0 or duration <= 0 then
         return 0, 0
     end
-    local remaining = start + duration - Client.Now()
+    local remaining = start + duration - (Client.Now() or start)
     if remaining < 0 then
         remaining = 0
     end
@@ -1123,20 +1142,15 @@ end
 -- events.combat_log_event_unfiltered_combatlog_v1): COMBAT_LOG_EVENT_UNFILTERED
 -- arrives as the 3.3.5a list timestamp, subevent, sourceGUID, sourceName,
 -- sourceFlags, destGUID, destName, destFlags, then subevent fields. UNIT_DIED
--- has sourceGUID "0x0000000000000000" and no sourceName. `payload` is the
--- handler's varargs; returns subevent, sourceGuid, destGuid, destName, or nil
--- for anything not shaped like that.
-function Client.ReadCombatLogEvent(payload)
-    if type(payload) ~= "table" then
+-- has sourceGUID "0x0000000000000000" and no sourceName. Takes the handler's
+-- varargs as they come (no table: this runs dozens of times a second in a group
+-- fight); returns subevent, sourceGuid, destGuid, destName, or nil for anything
+-- not shaped like that.
+function Client.ReadCombatLogEvent(timestamp, subevent, sourceGuid, sourceName,
+    sourceFlags, destGuid, destName)
+    if type(timestamp) ~= "number" or type(subevent) ~= "string" then
         return nil
     end
-    local subevent = payload[2]
-    if type(payload[1]) ~= "number" or type(subevent) ~= "string" then
-        return nil
-    end
-    local sourceGuid = payload[3]
-    local destGuid = payload[6]
-    local destName = payload[7]
     if type(sourceGuid) ~= "string" then
         sourceGuid = nil
     end
@@ -4903,17 +4917,7 @@ do
 -- third return is a number in the 0..7 range. Anything unreadable degrades to
 -- the question-mark icon and the default colour. An item the client has not
 -- cached returns nothing at all, which lands on the same fallback.
-local ITEM_FALLBACK_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
-local ITEM_QUALITY_COLORS = {
-    [0] = { 0.62, 0.62, 0.62 },
-    [1] = { 1.00, 1.00, 1.00 },
-    [2] = { 0.12, 1.00, 0.00 },
-    [3] = { 0.00, 0.44, 0.87 },
-    [4] = { 0.64, 0.21, 0.93 },
-    [5] = { 1.00, 0.50, 0.00 },
-    [6] = { 0.90, 0.80, 0.50 },
-    [7] = { 0.90, 0.80, 0.50 },
-}
+Client.ITEM_FALLBACK_ICON = "Interface\\Icons\\INV_Misc_QuestionMark"
 
 local function CollectItemInfo(fn, itemId)
     local r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11 = fn(itemId)
@@ -4951,11 +4955,6 @@ function Client.GetItemDisplayInfo(itemId)
         quality = values[3]
     end
     return values[1], icon, quality
-end
-
-function Client.GetItemQualityRGB(quality)
-    local color = ITEM_QUALITY_COLORS[quality or 1] or ITEM_QUALITY_COLORS[1]
-    return color[1], color[2], color[3]
 end
 
 -- Asks the server for an item the client has not cached, through a private
@@ -5641,7 +5640,7 @@ function Client.ShowLootPanel(anchorFrame, spec)
                     -(y + row * (LOOT_CELL_SIZE + LOOT_CELL_GAP)))
                 if cell.unrealQuestIcon then
                     pcall(cell.unrealQuestIcon.SetTexture, cell.unrealQuestIcon,
-                        entry.icon or ITEM_FALLBACK_ICON)
+                        entry.icon or Client.ITEM_FALLBACK_ICON)
                 end
                 if cell.unrealQuestGlow then
                     pcall(cell.unrealQuestGlow.SetVertexColor, cell.unrealQuestGlow,
@@ -6890,13 +6889,19 @@ function Client.PlaceMinimapAreaPatch(texture, path, left, top, width, height,
         or type(texture.SetPoint) ~= "function" then
         return false
     end
-    -- Every texcoord is part of the key: pooled textures move between flat and
-    -- fading patches that share u1, and a stale u2 leaves a hole in the area.
-    local styleKey = path .. "|" .. tostring(u1) .. "|" .. tostring(u2)
-        .. "|" .. tostring(v1) .. "|" .. tostring(v2)
-        .. "|" .. tostring(red) .. "|" .. tostring(green) .. "|" .. tostring(blue)
-    if texture.unrealQuestStyleKey ~= styleKey then
-        texture.unrealQuestStyleKey = styleKey
+    -- Every texcoord is compared: pooled textures move between flat and fading
+    -- patches that share u1, and a stale u2 leaves a hole in the area. Field by
+    -- field, because a joined key would be built again for every patch.
+    local style = texture.unrealQuestStyle
+    if not style then
+        style = {}
+        texture.unrealQuestStyle = style
+    end
+    if style.path ~= path or style.u1 ~= u1 or style.u2 ~= u2
+        or style.v1 ~= v1 or style.v2 ~= v2 or style.red ~= red
+        or style.green ~= green or style.blue ~= blue then
+        style.path, style.u1, style.u2, style.v1, style.v2 = path, u1, u2, v1, v2
+        style.red, style.green, style.blue = red, green, blue
         pcall(texture.SetTexture, texture, path)
         pcall(texture.SetTexCoord, texture, u1, u2, v1, v2)
         pcall(texture.SetVertexColor, texture, red or 1, green or 1, blue or 1,
@@ -6917,16 +6922,19 @@ function Client.PositionMinimapPin(frame, offsetX, offsetY)
     if not frame or not map or type(offsetX) ~= "number" or type(offsetY) ~= "number" then
         return false
     end
-    if type(frame.ClearAllPoints) ~= "function" or type(frame.SetPoint) ~= "function"
-        or type(frame.Show) ~= "function" then
+    -- One read per method, right before the calls: each read allocates here
+    -- (Client.ReaderMethod), and this runs for every pin of a walking player.
+    local clearPoints, setPoint, show = frame.ClearAllPoints, frame.SetPoint, frame.Show
+    if type(clearPoints) ~= "function" or type(setPoint) ~= "function"
+        or type(show) ~= "function" then
         return false
     end
-    pcall(frame.ClearAllPoints, frame)
-    local pointOk = pcall(frame.SetPoint, frame, "CENTER", map, "CENTER", offsetX, offsetY)
+    pcall(clearPoints, frame)
+    local pointOk = pcall(setPoint, frame, "CENTER", map, "CENTER", offsetX, offsetY)
     if not pointOk then
         return false
     end
-    local showOk = pcall(frame.Show, frame)
+    local showOk = pcall(show, frame)
     if not showOk then
         return false
     end
@@ -14599,22 +14607,27 @@ function Client.SetQuestLogFollowingRow(row, active, red, green, blue, modern)
     return true
 end
 
-function Client.PrepareModernQuestLogActionAnchor(anchor)
+-- Opens blank space above a heading's text for the quest log action row. Both
+-- the classic and the modern row dock into QuestLogDescriptionTitle, so the
+-- space already reserved is remembered on the region and only the difference is
+-- grown: switching surfaces must not stack the two.
+function Client.ReserveQuestLogActionSpace(anchor, height)
     if not anchor then
         return false
     end
-    if not anchor.unrealQuestActionPrepared then
-        if not Client.GrowObjectHeight(anchor, 44) then
+    local reserved = anchor.unrealQuestActionSpace or 0
+    if height > reserved then
+        if not Client.GrowObjectHeight(anchor, height - reserved) then
             return false
         end
         Client.SetFontStringJustifyV(anchor, "BOTTOM")
-        anchor.unrealQuestActionPrepared = true
+        anchor.unrealQuestActionSpace = height
     end
     return true
 end
 
 function Client.PlaceModernQuestLogAction(button, anchor, offsetX, width, height)
-    if not button or not anchor or not Client.PrepareModernQuestLogActionAnchor(anchor) then
+    if not button or not anchor or not Client.ReserveQuestLogActionSpace(anchor, 44) then
         return false
     end
     Client.SetObjectSize(button, width, height)
@@ -16181,10 +16194,12 @@ function Client.SetTrackerRowItem(row, itemId, icon)
             return nil
         end
     end
+    -- Resolved before the comparison: a new button for an item the client has
+    -- not cached must draw the question mark, not stay blank.
+    icon = icon or Client.ITEM_FALLBACK_ICON
     if button.unrealQuestIconPath ~= icon and button.unrealQuestIcon
         and type(button.unrealQuestIcon.SetTexture) == "function" then
-        pcall(button.unrealQuestIcon.SetTexture, button.unrealQuestIcon,
-            icon or ITEM_FALLBACK_ICON)
+        pcall(button.unrealQuestIcon.SetTexture, button.unrealQuestIcon, icon)
         button.unrealQuestIconPath = icon
     end
     button.unrealQuestItemId = itemId
@@ -26711,10 +26726,19 @@ function Client.SizeQuestDialogueObjectiveFace(label, size)
         if Client.SizeQuestDialogueMobileProse(label) then return true end
         if not label.unrealQuestObjectiveFace then return false end
         label.unrealQuestObjectiveFace = nil
-        local template = Resolve("GameFontNormalSmall")
-        if template and type(label.SetFontObject) == "function" then
-            pcall(label.SetFontObject, label, template)
+        -- Through SetFont again: a FontString keeps what its own setter gave
+        -- it over a Font object's (FontString:SetFontObject, documented).
+        local fonts = Client.QUEST_DIALOGUE_FONT
+        local path, height = fonts.fallbackPath, fonts.fallbackSize
+        local template = ResolveObject("GameFontNormalSmall")
+        if template and type(template.GetFont) == "function" then
+            local ok, readPath, readHeight = pcall(template.GetFont, template)
+            if ok and type(readPath) == "string" and readPath ~= ""
+                and type(readHeight) == "number" and readHeight > 0 then
+                path, height = readPath, readHeight
+            end
         end
+        pcall(label.SetFont, label, path, height)
         return true
     end
     local path = Client.QUEST_DIALOGUE_FONT.fallbackPath
@@ -26951,6 +26975,7 @@ Client.QUEST_DIALOGUE_TURN_IN = {
         done = { 0.10, 0.45, 0.08 },
         missing = { 0.66, 0.12, 0.05 },
         label = { 0.38, 0.25, 0.10 },
+        warning = { 1, 0.2, 0.2 },
         text = { 0.20, 0.12, 0.04 },
         title = { 0.55, 0.33, 0.02 },
     },
@@ -33070,7 +33095,7 @@ function Client.RenderQuestDialogueTurnIn(frame, turnIn)
         sectionIndex = sectionIndex + 1
         if label then
             Text(label, labelText, maxInnerWidth)
-            if warn then pcall(label.SetTextColor, label, 1, 0.2, 0.2) end
+            Ink(label, warn and layout.INK.warning or layout.INK.label)
             Measure(label)
             Client.AnchorQuestDialogue(label, "TOPLEFT", panel, "TOPLEFT", layout.PAD, -offset)
             Client.ShowObject(label)

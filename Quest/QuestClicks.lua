@@ -305,9 +305,10 @@ end
 -- nothing -- the same honesty rule every other capability in this addon
 -- follows.
 
--- Every area the static data records for this quest's current relation
--- (finisher if complete, objective otherwise), ordered by Database so the
--- first entry is the zone with the most recorded spawns. Carries none of
+-- Every area the quest's current step is in (finisher if complete, else what
+-- the log and the bags leave to do -- QuestTarget:GetLiveAreaIds), so an item
+-- found in one zone and used in another opens the right one. The first entry
+-- is the zone with the most recorded spawns. Carries none of
 -- GetQuestLocations' current-zone filter, so it answers "which zone" even
 -- when nothing can be drawn in the one on screen. Empty for an unmatched
 -- quest, and for one whose bundled record has no coordinate for this relation
@@ -317,6 +318,10 @@ local function QuestAreaIds(quest, complete)
     local database = Database()
     if not database or type(quest.questId) ~= "number" then
         return {}
+    end
+    local questTarget = UQ:GetModule("QuestTarget")
+    if questTarget then
+        return questTarget:GetLiveAreaIds(quest, complete)
     end
     return database:GetQuestAreaIds(quest.questId, complete)
 end

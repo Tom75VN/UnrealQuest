@@ -60,7 +60,11 @@ NameplateQuestIcon.uuiActive = false
 NameplateQuestIcon.externalHides = 0
 NameplateQuestIcon.nameChanges = 0
 NameplateQuestIcon.uuiFlips = 0
-NameplateQuestIcon.shownNow = {}
+-- The first few badges of the last pass and where their plates came from, kept
+-- as references: Record turns them into text only when it samples them.
+NameplateQuestIcon.shownBadges = {}
+NameplateQuestIcon.shownSources = {}
+NameplateQuestIcon.shownCount = 0
 NameplateQuestIcon.shownShape = nil
 NameplateQuestIcon.lastKey = nil
 NameplateQuestIcon.best = {}
@@ -336,15 +340,19 @@ function NameplateQuestIcon:RefreshPlate(plate, matcher, numbers, uiScale, claim
         if Client.ShowNameplateQuestBadge(badge, host, anchor, slot,
                 entry.kind, scale, size, entry.progress) then
             self.shown = self.shown + 1
-            if table.getn(self.shownNow) < 4 then
-                table.insert(self.shownNow, tostring(plate.source) .. ":"
-                    .. Client.DescribeNameplateQuestBadge(badge))
+            if self.shownCount < 4 then
+                self.shownCount = self.shownCount + 1
+                self.shownBadges[self.shownCount] = badge
+                self.shownSources[self.shownCount] = plate.source
             end
         end
         slot = slot + 1
     end
     self:HideBadges(plate, total + 1)
 end
+
+-- The hosts a badge was drawn on this pass. Cleared and reused.
+local claimedHosts = {}
 
 function NameplateQuestIcon:Refresh()
     local plates = self.plates
@@ -364,7 +372,7 @@ function NameplateQuestIcon:Refresh()
         self.uuiFlips = self.uuiFlips + 1
     end
     self.uuiActive = active
-    self.shownNow = {}
+    self.shownCount = 0
     if self.uuiActive then
         self:CollectOverlays()
     end
@@ -380,9 +388,11 @@ function NameplateQuestIcon:Refresh()
         local matcher = UQ:GetModule("ObjectiveMatch")
         local numbers = self:Numbers(matcher)
         local uiScale = Client.GetUIParentScale()
-        local claimed = {}
+        for host in pairs(claimedHosts) do
+            claimedHosts[host] = nil
+        end
         while index <= total do
-            self:RefreshPlate(plates[index], matcher, numbers, uiScale, claimed)
+            self:RefreshPlate(plates[index], matcher, numbers, uiScale, claimedHosts)
             index = index + 1
         end
     end
@@ -438,14 +448,16 @@ function NameplateQuestIcon:Record()
     end
     -- Positions move with the camera; sampled every SHAPE_INTERVAL seconds so
     -- the readout is not rewritten on every pass.
-    local shownCount = table.getn(self.shownNow)
+    local shownCount = self.shownCount
     local now = Client.Now() or 0
     if shownCount > 0 and now >= (self.nextShapeAt or 0) then
         self.nextShapeAt = now + SHAPE_INTERVAL
-        local text = self.shownNow[1]
-        local i = 2
+        local text = nil
+        local i = 1
         while i <= shownCount do
-            text = text .. " | " .. self.shownNow[i]
+            local shape = tostring(self.shownSources[i]) .. ":"
+                .. Client.DescribeNameplateQuestBadge(self.shownBadges[i])
+            text = text and (text .. " | " .. shape) or shape
             i = i + 1
         end
         self.shownShape = text

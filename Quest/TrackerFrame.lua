@@ -162,14 +162,10 @@ local ROW_AREA_CHROME = Client.TRACKER_HEADER_HEIGHT + BODY_PADDING * 2
 -- shorter sentence. Quest rows now share the objective row's "Small" font
 -- template (Compatibility/ClientAPI.lua TRACKER_ROW_FONTS), so they share its
 -- advance width too.
--- Quest rows share the objective row's "Small" font template (see
--- Compatibility/ClientAPI.lua TRACKER_ROW_FONTS), so they share its advance
--- width too. A one-character cushion is subtracted in Fit() itself on top of
--- this, which is what actually protects a long name from running past the
--- row's own edge -- tuning this estimate wider instead would trim ordinary,
--- non-overflowing titles for no reason (a real regression the first pass at
--- this made: "[6] Kobold Camp Cleanup" no longer fit at 156px width).
-local QUEST_CHAR_WIDTH = 5.6
+-- A one-character cushion is subtracted in Fit() itself on top of this, which
+-- is what actually protects a long name from running past the row's own edge --
+-- tuning this estimate wider instead would trim ordinary, non-overflowing
+-- names for no reason.
 local OBJECTIVE_CHAR_WIDTH = 5.4
 -- A uniform extra cushion on top of the per-kind estimate above, applied in
 -- Fit() itself: it is what keeps a long name inside the window even when the
@@ -205,7 +201,7 @@ TrackerFrame.handle = nil
 TrackerFrame.grip = nil
 TrackerFrame.gripHoverShown = nil
 TrackerFrame.lines = {}
-TrackerFrame.signature = nil
+TrackerFrame.drawnHeader = {}
 TrackerFrame.dirty = true
 TrackerFrame.drags = 0
 TrackerFrame.dragFailures = 0
@@ -471,18 +467,56 @@ end
 
 -- Line building ---------------------------------------------------------------
 
-local function AddLine(lines, kind, text, red, green, blue, quest, key, progress, progressDone)
-    table.insert(lines, {
-        kind = kind,
-        text = text,
-        red = red,
-        green = green,
-        blue = blue,
-        quest = quest,
-        key = key,
-        progress = progress,
-        progressDone = progressDone,
-    })
+-- Two line lists used in turn, their line tables included: the refresh builds
+-- one every 0.4s and nearly always finds nothing to redraw. The list on screen
+-- (TrackerFrame.lines) is read again by the page buttons, so a build only ever
+-- writes the other one.
+local lineBuffers = {
+    { lines = {}, pool = {} },
+    { lines = {}, pool = {} },
+}
+
+local function SpareLineBuffer()
+    if lineBuffers[1].lines == TrackerFrame.lines then
+        return lineBuffers[2]
+    end
+    return lineBuffers[1]
+end
+
+local function AddLine(buffer, count, kind, text, red, green, blue, quest, key, progress,
+    progressDone)
+    count = count + 1
+    local line = buffer.pool[count]
+    if line then
+        for field in pairs(line) do
+            line[field] = nil
+        end
+    else
+        line = {}
+        buffer.pool[count] = line
+    end
+    line.kind = kind
+    line.text = text
+    line.red = red
+    line.green = green
+    line.blue = blue
+    line.quest = quest
+    line.key = key
+    line.progress = progress
+    line.progressDone = progressDone
+    buffer.lines[count] = line
+    return count, line
+end
+
+-- Drops what the previous, longer build left behind, last row first so the
+-- list never has a hole in it.
+local function TrimLines(lines, count)
+    local index = table.getn(lines)
+    while index > count do
+        lines[index] = nil
+        index = index - 1
+    end
+    return lines
 end
 
 local function QuestLabel(quest)
@@ -994,8 +1028,13 @@ end
 -- run inside the drawing loop, which stamped the advance one build after the
 -- order had already been decided, so the row that changed rose only on the
 -- following refresh.
+local passSeen = {}
+
 local function NoteProgressPass(quests)
-    local seen = {}
+    local seen = passSeen
+    for title in pairs(seen) do
+        seen[title] = nil
+    end
     local index = 1
     local total = table.getn(quests)
     while index <= total do
@@ -1017,6 +1056,9 @@ end
 -- Zone grouping later gathers the lifted row with the rest of its zone, so the
 -- whole zone rises without writing its header twice.
 local function FloatRecentFirst(quests)
+    if next(advanceSerials) == nil then
+        return quests
+    end
     local lifted = {}
     local rest = {}
     local index = 1
@@ -1216,14 +1258,40 @@ local function NearestDistances(enabled)
         nearestRanks = {}
         return nil
     end
-    local kept = {}
-    for key, rank in pairs(nearestRanks) do
-        if distances[key] then
-            kept[key] = rank
+    for key in pairs(nearestRanks) do
+        if not distances[key] then
+            nearestRanks[key] = nil
         end
     end
-    nearestRanks = kept
     return distances
+end
+
+local function AppendZone(target, quests, zoneKey)
+    local index = 1
+    local total = table.getn(quests)
+    while index <= total do
+        if (quests[index].zone or "") == zoneKey then
+            table.insert(target, quests[index])
+        end
+        index = index + 1
+    end
+end
+
+-- One block per zone, in the order `source` first names them: the zone's
+-- quests in progress, then its complete ones. A zone already in `seen` has its
+-- block.
+local function AppendZoneBlocks(grouped, seen, source, active, complete)
+    local index = 1
+    local total = table.getn(source)
+    while index <= total do
+        local zoneKey = source[index].zone or ""
+        if not seen[zoneKey] then
+            seen[zoneKey] = true
+            AppendZone(grouped, active, zoneKey)
+            AppendZone(grouped, complete, zoneKey)
+        end
+        index = index + 1
+    end
 end
 
 -- Stable partition that moves complete quests after work still in progress.
@@ -1272,51 +1340,9 @@ local function OrderQuestsCompleteLast(quests, groupByZone, recentFirst, topZone
         return ordered
     end
 
-    local groups = {}
-    local zoneOrder = {}
-    local seen = {}
-    local function AddToGroup(quest, kind)
-        local zoneKey = quest.zone or ""
-        local group = groups[zoneKey]
-        if not group then
-            group = { active = {}, complete = {} }
-            groups[zoneKey] = group
-        end
-        if not seen[zoneKey] then
-            seen[zoneKey] = true
-            table.insert(zoneOrder, zoneKey)
-        end
-        table.insert(group[kind], quest)
-    end
-
-    index = 1
-    local activeCount = table.getn(ordered)
-    while index <= activeCount do
-        AddToGroup(ordered[index], "active")
-        index = index + 1
-    end
-    index = 1
-    while index <= completeCount do
-        AddToGroup(complete[index], "complete")
-        index = index + 1
-    end
-
-    local grouped = {}
-    index = 1
-    while index <= table.getn(zoneOrder) do
-        local group = groups[zoneOrder[index]]
-        local scan = 1
-        while scan <= table.getn(group.active) do
-            table.insert(grouped, group.active[scan])
-            scan = scan + 1
-        end
-        scan = 1
-        while scan <= table.getn(group.complete) do
-            table.insert(grouped, group.complete[scan])
-            scan = scan + 1
-        end
-        index = index + 1
-    end
+    local grouped, seen = {}, {}
+    AppendZoneBlocks(grouped, seen, ordered, ordered, complete)
+    AppendZoneBlocks(grouped, seen, complete, ordered, complete)
     return grouped
 end
 
@@ -1375,14 +1401,18 @@ function TrackerFrame:ListsObjectives(quest)
     return show == "all" or (watch and watch:IsTracked(quest)) and true or false
 end
 
+local buildWhere, buildNumbers, buildElsewhere = {}, {}, {}
+
 -- Turns the model into the flat list of rows the window draws. Everything that
 -- decides what is visible -- folds, tracker filters, the objective setting,
 -- zone grouping -- happens here, so the drawing pass below is pure placement.
+-- The list is reused by a later build: read it, never keep it.
 function TrackerFrame:BuildLines()
-    local lines = {}
+    local buffer = SpareLineBuffer()
+    local lineCount = 0
     local state = State()
     if not state then
-        return lines, 0, 0
+        return TrimLines(buffer.lines, 0), 0, 0
     end
 
     local watch = Watch()
@@ -1390,21 +1420,19 @@ function TrackerFrame:BuildLines()
     local showObjectives = Setting("trackerShowObjectives") or "all"
     local groupByZone = Setting("trackerGroupByZone") and true or false
     -- Decided here rather than at draw time so that turning the bars off
-    -- actually changes the line list, and therefore the redraw signature
-    -- Refresh compares -- a draw-time-only gate leaves the signature identical
-    -- and the window never repaints.
+    -- actually changes the line list Refresh compares -- a draw-time-only gate
+    -- leaves the list identical and the window never repaints.
     local progressBars = Setting("trackerProgressBar") and true or false
     local recentFirst = Setting("trackerRecentFirst") and true or false
-    -- Part of the line list, so looting or using up the item changes the
-    -- signature Refresh compares and the button appears or goes.
+    -- Part of the line list Refresh compares, so looting or using up the item
+    -- makes the button appear or go.
     local questItems = Setting("trackerItemButtons") and UQ:GetModule("QuestItems") or nil
     local currentZoneKey, currentAreaId, currentZoneHow, currentInstanceMap = CurrentZone()
-    local where = {
-        zoneKey = currentZoneKey,
-        areaId = currentAreaId,
-        inInstance = currentZoneHow == "instance",
-        instanceMap = currentInstanceMap,
-    }
+    local where = buildWhere
+    where.zoneKey = currentZoneKey
+    where.areaId = currentAreaId
+    where.inInstance = currentZoneHow == "instance"
+    where.instanceMap = currentInstanceMap
     local mapKept = 0
     local quests = state:GetOrderedQuests()
     NoteProgressPass(quests)
@@ -1412,7 +1440,10 @@ function TrackerFrame:BuildLines()
     -- applied. Preserve that same index here so complete-last, recent-first,
     -- hidden quests and a foreign-zone map can move rows without renumbering
     -- the quest they identify.
-    local questNumbers = {}
+    local questNumbers = buildNumbers
+    for numberKey in pairs(questNumbers) do
+        questNumbers[numberKey] = nil
+    end
     local numberIndex = 1
     local numberTotal = table.getn(quests)
     while numberIndex <= numberTotal do
@@ -1436,7 +1467,8 @@ function TrackerFrame:BuildLines()
     -- undone. See "The filter may narrow the window, never empty it" above.
     -- IsOtherZone still runs exactly once per quest per build, as it did when
     -- it was called inline in the drawing loop below.
-    local elsewhereFlags = {}
+    local elsewhereFlags = buildElsewhere
+    TrimLines(elsewhereFlags, 0)
     local zoneFilterDropped = false
     local zoneFilterEmpty = false
     if currentZoneKey then
@@ -1467,7 +1499,7 @@ function TrackerFrame:BuildLines()
                 zoneFilterEmpty = true
             else
                 zoneFilterDropped = true
-                elsewhereFlags = {}
+                TrimLines(elsewhereFlags, 0)
             end
         end
     end
@@ -1507,8 +1539,8 @@ function TrackerFrame:BuildLines()
         if not hidden then
         visibleTotal = visibleTotal + 1
         if pendingZone then
-            AddLine(lines, "zone", pendingZone, COLOR_ZONE[1], COLOR_ZONE[2], COLOR_ZONE[3],
-                nil, pendingZone)
+            lineCount = AddLine(buffer, lineCount, "zone", pendingZone,
+                COLOR_ZONE[1], COLOR_ZONE[2], COLOR_ZONE[3], nil, pendingZone)
             pendingZone = nil
         end
 
@@ -1532,19 +1564,13 @@ function TrackerFrame:BuildLines()
             if watch then
                 tracked = watch:IsTracked(quest) and true or false
             end
-            local line = {
-                kind = "quest",
-                text = QuestLabel(quest),
-                red = red,
-                green = green,
-                blue = blue,
-                quest = quest,
-                key = quest.title,
-                tracked = tracked,
-                following = mainQuest and mainQuest:IsMain(quest.titleKey) or false,
-                questNumber = questNumbers[quest.titleKey],
-                useItem = questItems and questItems:GetUseItem(quest) or nil,
-            }
+            local line
+            lineCount, line = AddLine(buffer, lineCount, "quest", QuestLabel(quest),
+                red, green, blue, quest, quest.title)
+            line.tracked = tracked
+            line.following = mainQuest and mainQuest:IsMain(quest.titleKey) or false
+            line.questNumber = questNumbers[quest.titleKey]
+            line.useItem = questItems and questItems:GetUseItem(quest) or nil
             -- These remain the fallback for a malformed/out-of-range number.
             -- The normal path draws the shared POI number and, for a complete
             -- quest, keeps this bundled icon as a small status mark beside it.
@@ -1558,7 +1584,6 @@ function TrackerFrame:BuildLines()
                 line.questRed, line.questGreen, line.questBlue = 1, 1, 1
                 line.questTexture = Client.FOLLOWING_QUEST_TEXTURE
             end
-            table.insert(lines, line)
 
             -- The automatic fold only decides for a quest the player has not
             -- decided for themselves. Reading it as `manual or automatic`
@@ -1590,11 +1615,11 @@ function TrackerFrame:BuildLines()
                             progress = objective.have / objective.need
                         end
                         if objective.finished then
-                            AddLine(lines, "objective", objective.text,
+                            lineCount = AddLine(buffer, lineCount, "objective", objective.text,
                                 COLOR_OBJECTIVE_DONE[1], COLOR_OBJECTIVE_DONE[2],
                                 COLOR_OBJECTIVE_DONE[3], quest, nil, progress, true)
                         else
-                            AddLine(lines, "objective", objective.text,
+                            lineCount = AddLine(buffer, lineCount, "objective", objective.text,
                                 COLOR_OBJECTIVE[1], COLOR_OBJECTIVE[2], COLOR_OBJECTIVE[3],
                                 quest, nil, progress, false)
                         end
@@ -1614,7 +1639,7 @@ function TrackerFrame:BuildLines()
     -- draw loop's else-branch already clears the row's subject and progress
     -- bar, so it needs no widget pool of its own.
     if zoneFilterEmpty and visibleTotal == 0 then
-        AddLine(lines, "objective", UQ.L("TRACKER_ZONE_EMPTY"),
+        lineCount = AddLine(buffer, lineCount, "objective", UQ.L("TRACKER_ZONE_EMPTY"),
             COLOR_ZONE_EMPTY[1], COLOR_ZONE_EMPTY[2], COLOR_ZONE_EMPTY[3])
     end
 
@@ -1623,7 +1648,7 @@ function TrackerFrame:BuildLines()
     self.mapKept = mapKept
     self.zoneFilterDropped = zoneFilterDropped
     self.zoneFilterEmpty = zoneFilterEmpty
-    return lines, visibleTotal, completed
+    return TrimLines(buffer.lines, lineCount), visibleTotal, completed
 end
 
 -- Drawing ----------------------------------------------------------------------
@@ -2588,6 +2613,49 @@ function TrackerFrame:SetSuppressed(suppressed)
     self:Refresh()
 end
 
+-- Whether the lines just built would draw what is already on screen. Compared
+-- field by field against the drawn list itself: this runs every 0.4s and the
+-- answer is nearly always yes.
+local function SameLines(lines, drawn)
+    local total = table.getn(lines)
+    if table.getn(drawn) ~= total then
+        return false
+    end
+    local index = 1
+    while index <= total do
+        local line, old = lines[index], drawn[index]
+        if line.kind ~= old.kind or line.text ~= old.text
+            or line.tracked ~= old.tracked or line.progress ~= old.progress
+            or line.following ~= old.following or line.questNumber ~= old.questNumber
+            or line.useItem ~= old.useItem or line.red ~= old.red
+            or line.green ~= old.green or line.blue ~= old.blue then
+            return false
+        end
+        index = index + 1
+    end
+    return true
+end
+
+-- Stores the inputs of the window around the lines and says whether they are
+-- the ones it was last drawn with.
+local function SameHeader(drawn, window, mapWindow, questCount, completed)
+    local collapsed = Setting("trackerCollapsed") and true or false
+    local width = Setting("trackerWidth")
+    local height = Setting("trackerHeight")
+    local parentHeight = Client.GetTrackerParentHeight(window)
+    local mapParentHeight = Client.GetTrackerParentHeight(mapWindow)
+    local dots = Setting("mapObjectiveDots") and true or false
+    local same = drawn.questCount == questCount and drawn.completed == completed
+        and drawn.collapsed == collapsed and drawn.width == width
+        and drawn.height == height and drawn.parentHeight == parentHeight
+        and drawn.mapParentHeight == mapParentHeight and drawn.dots == dots
+    drawn.questCount, drawn.completed = questCount, completed
+    drawn.collapsed, drawn.width, drawn.height = collapsed, width, height
+    drawn.parentHeight, drawn.mapParentHeight = parentHeight, mapParentHeight
+    drawn.dots = dots
+    return same
+end
+
 -- Rebuilds the line list and redraws only when the rendered content changes.
 function TrackerFrame:Refresh()
     local window = self.window
@@ -2629,23 +2697,8 @@ function TrackerFrame:Refresh()
 
     local lines, questCount, completed = self:BuildLines()
     self:PreparePendingReveal(lines)
-    local parts = { tostring(questCount), tostring(completed),
-        Setting("trackerCollapsed") and "1" or "0", tostring(Setting("trackerWidth")),
-        tostring(Setting("trackerHeight")),
-        tostring(Client.GetTrackerParentHeight(window)),
-        tostring(Client.GetTrackerParentHeight(self.mapWindow)),
-        Setting("mapObjectiveDots") and "1" or "0" }
-    local index = 1
-    local total = table.getn(lines)
-    while index <= total do
-        local line = lines[index]
-        table.insert(parts, line.kind .. ":" .. tostring(line.text)
-            .. ":" .. tostring(line.tracked) .. ":" .. tostring(line.progress)
-            .. ":" .. tostring(line.following) .. ":" .. tostring(line.questNumber)
-            .. ":" .. tostring(line.useItem))
-        index = index + 1
-    end
-    local signature = table.concat(parts, "|")
+    local unchanged = SameHeader(self.drawnHeader, window, self.mapWindow,
+        questCount, completed) and SameLines(lines, self.lines)
     -- The map copy receives one initial layout so its first presentation is
     -- never blank. Afterwards, model changes while the game UI is visible
     -- update only the HUD copy; the map copy catches up from the same lines on
@@ -2659,7 +2712,7 @@ function TrackerFrame:Refresh()
     end
     local drawMap = not self.mapInitialized or mapPresented ~= false
 
-    if not self.dirty and signature == self.signature then
+    if not self.dirty and unchanged then
         if drawMap and self.mapDirty then
             self:RedrawWindow(self.mapWindow, lines,
                 questCount, completed, true)
@@ -2670,7 +2723,6 @@ function TrackerFrame:Refresh()
         return
     end
     self.dirty = false
-    self.signature = signature
     self.lines = lines
     self:Redraw(lines, questCount, completed, drawMap)
     -- The new size reaches unrealUI's anchor now, not on the next tick.

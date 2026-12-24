@@ -524,7 +524,7 @@ UQ.RegisterLocale("zhCN", {
     ["MOBILE_JOURNAL_EMPTY_LOG"] = "你的任务日志是空的。",
     ["MOBILE_JOURNAL_FAILED"] = "已失败",
     ["MOBILE_JOURNAL_FOLLOW"] = "导航至任务",
-    ["MOBILE_JOURNAL_LEVEL"] = "等级 %d",
+    ["MOBILE_JOURNAL_LEVEL"] = "等级 %s",
     ["MOBILE_JOURNAL_LINK_CHAT"] = "链接任务",
     ["MOBILE_JOURNAL_NO_SELECTION"] = "请选择一个任务。",
     ["MOBILE_JOURNAL_OTHER"] = "其他",

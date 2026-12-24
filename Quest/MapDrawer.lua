@@ -1323,7 +1323,7 @@ function MapDrawer:Refresh(force)
     self:LayoutNotice()
     self.refreshedAt = Client.Now() or 0
     local entries, zoneName, filtered, count = self:BuildEntries()
-    self:SyncSelection(entries)
+    self:SyncSelection()
     -- Another zone on the map starts its list from the top.
     if zoneName ~= self.zoneName then
         self.zoneName = zoneName

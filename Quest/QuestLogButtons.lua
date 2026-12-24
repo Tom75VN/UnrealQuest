@@ -90,9 +90,9 @@ header. The buttons are parented to QuestLogDetailScrollChildFrame (pfQuest's
 "dockFrame"), not QuestLogFrame, so they scroll with the rest of the detail
 pane exactly as pfQuest's own buttons do.
 
-The modern unrealUI path instead grows QuestLogRewardTitleText and places the
-three-button action row after the description and immediately before Rewards.
-It is detected through unrealUI's two named modern panels, which are absent in
+The modern unrealUI path docks into the same heading, with a taller opening for
+its larger buttons, so on every surface the row sits between the objectives and
+the description. It is detected through unrealUI's two named modern panels, which are absent in
 Classic WoW and when unrealUI is not installed.
 
 Two looks, chosen on every poll by Client.UsesQuestLogTexturedButtons. With
@@ -135,7 +135,6 @@ local Client = UQ.Client
 local QuestLogButtons = UQ:NewModule("QuestLogButtons")
 
 local ANCHOR_NAME = "QuestLogDescriptionTitle"
-local MODERN_ANCHOR_NAME = "QuestLogRewardTitleText"
 local DOCK_NAME = "QuestLogDetailScrollChildFrame"
 local PARENT_NAME = "QuestLogFrame"
 local BUTTON_WIDTH = 72
@@ -154,7 +153,6 @@ local MAX_LOG_ROWS = 30
 
 QuestLogButtons.buttons = nil
 QuestLogButtons.currentQuest = nil
-QuestLogButtons.dockTitlePrepared = false
 
 local function QuestState()
     return UQ:GetModule("QuestState")
@@ -177,24 +175,6 @@ local function Translation()
 end
 
 -- Widgets ---------------------------------------------------------------
-
--- Growing QuestLogDescriptionTitle's height is not idempotent to repeat (each
--- call would grow it again), so this runs once per login, guarded by
--- dockTitlePrepared, the moment the title first resolves -- matching
--- pfQuest's own one-shot SetHeight/SetJustifyV call in AddQuestLogIntegration.
-local function PrepareDockTitle()
-    if QuestLogButtons.dockTitlePrepared then
-        return true
-    end
-    local title = Client.GetNamedObject(ANCHOR_NAME)
-    if not title then
-        return false
-    end
-    Client.GrowObjectHeight(title, DOCK_TITLE_EXTRA_HEIGHT)
-    Client.SetFontStringJustifyV(title, "BOTTOM")
-    QuestLogButtons.dockTitlePrepared = true
-    return true
-end
 
 local function EnsureButtons()
     if QuestLogButtons.buttons then
@@ -283,7 +263,8 @@ local function AnchorButtons(buttons)
     Client.SetObjectSize(buttons.track, BUTTON_WIDTH, BUTTON_HEIGHT)
     Client.SetObjectSize(buttons.follow, FOLLOW_BUTTON_WIDTH, BUTTON_HEIGHT)
     local followOffset = (BUTTON_WIDTH + BUTTON_GAP) * 2
-    if anchor and PrepareDockTitle() then
+    if anchor and Client.ReserveQuestLogActionSpace(anchor,
+        DOCK_TITLE_EXTRA_HEIGHT) then
         buttons.classicAnchor = anchor
         -- Left-aligned against the opened space's own left edge (TOPLEFT to
         -- TOPLEFT), not centered under the "Description" header.
@@ -355,12 +336,12 @@ local function HideLevel()
 end
 
 local function AnchorModernButtons(buttons)
-    local anchor = Client.GetNamedObject(MODERN_ANCHOR_NAME)
+    local anchor = Client.GetNamedObject(ANCHOR_NAME)
     local dock = Client.GetNamedObject(DOCK_NAME)
     if not anchor or not dock then
         return false
     end
-    -- These anchors follow the reward block automatically. Re-clearing and
+    -- These anchors follow the heading automatically. Re-clearing and
     -- reapplying them on every poll makes the client briefly reconsider which
     -- widget is under the mouse, producing a repeating hover blink.
     if buttons.modernAnchor == anchor and buttons.modernDock == dock then
@@ -610,7 +591,7 @@ function QuestLogButtons:Refresh()
         -- The 1px accent rule above the action row belongs to uUI's Modern
         -- look; the Dragonflight page art draws its own edge, so it is hidden
         -- there. Read per poll so a late host still follows.
-        local modernAnchor = Client.GetNamedObject(MODERN_ANCHOR_NAME)
+        local modernAnchor = Client.GetNamedObject(ANCHOR_NAME)
         if dock and modernAnchor then
             Client.SetModernQuestLogActionRule(dock, modernAnchor,
                 not modernWow)
@@ -640,7 +621,7 @@ function QuestLogButtons:Refresh()
         -- so the detail-title label stays a modern-only addition.
         HideLevel()
         local dock = Client.GetNamedObject(DOCK_NAME)
-        local modernAnchor = Client.GetNamedObject(MODERN_ANCHOR_NAME)
+        local modernAnchor = Client.GetNamedObject(ANCHOR_NAME)
         if dock and modernAnchor and dock.unrealQuestActionRule then
             Client.SetModernQuestLogActionRule(dock, modernAnchor, false)
         end

@@ -146,7 +146,7 @@ MobileTracker.active = false
 MobileTracker.frame = nil
 MobileTracker.expanded = false
 MobileTracker.inCombat = false
-MobileTracker.signature = nil
+MobileTracker.drawn = nil
 MobileTracker.anchorKey = nil
 MobileTracker.anchorTarget = nil
 MobileTracker.mode = nil
@@ -305,9 +305,15 @@ end
 -- the highlight of the one that changed. A new quest only takes a snapshot.
 function MobileTracker:UpdateFlash(quest, now)
     local key = QuestKey(quest)
-    local texts = {}
+    -- Two snapshots used in turn: the last one is compared against below.
+    local texts = self.spareSnapshot or {}
+    local index = table.getn(texts)
+    while index > 0 do
+        texts[index] = nil
+        index = index - 1
+    end
     local objectives = quest.objectives or {}
-    local index = 1
+    index = 1
     while objectives[index] do
         local objective = objectives[index]
         texts[index] = tostring(objective.text) .. (objective.finished and "|done" or "")
@@ -323,6 +329,7 @@ function MobileTracker:UpdateFlash(quest, now)
         end
     end
     self.snapshotKey = key
+    self.spareSnapshot = self.snapshot
     self.snapshot = texts
     local flash = self.flash
     if flash and (flash.key ~= key or not now or now >= flash.untilTime
@@ -334,15 +341,63 @@ end
 
 -- Lines --------------------------------------------------------------------------
 
+-- Two line lists used in turn, their line tables included: a refresh builds one
+-- four times a second and nearly always finds nothing to redraw. The list last
+-- drawn is what Refresh compares with, so a build only writes the other one.
+-- Read a line, never keep it.
+local lineLists = { {}, {} }
+local linePools = { [lineLists[1]] = {}, [lineLists[2]] = {} }
+
+local function NewLines()
+    local lines = lineLists[1]
+    if lines == MobileTracker.drawnLines then
+        lines = lineLists[2]
+    end
+    local index = table.getn(lines)
+    while index > 0 do
+        lines[index] = nil
+        index = index - 1
+    end
+    return lines
+end
+
+-- One shared table per colour, so lines compare their colours by table. Few
+-- enough to search: the level colours and the quest palette.
+local sharedColors = {}
+
+local function SharedColor(red, green, blue)
+    local index = 1
+    local total = table.getn(sharedColors)
+    while index <= total do
+        local color = sharedColors[index]
+        if color[1] == red and color[2] == green and color[3] == blue then
+            return color
+        end
+        index = index + 1
+    end
+    local color = { red, green, blue }
+    table.insert(sharedColors, color)
+    return color
+end
+
 -- `card` groups the line with the active quest's other rows (flush, no gap).
 -- No highlight is drawn behind them: the panel shows the followed quest, so
 -- marking it said nothing (user request 2026-11-29).
 local function Add(lines, kind, text, color, quest, action, marker, card)
-    local line = {
-        kind = kind, text = text, color = color, quest = quest,
-        action = action, marker = marker, card = card,
-    }
-    table.insert(lines, line)
+    local slot = table.getn(lines) + 1
+    local pool = linePools[lines]
+    local line = pool[slot]
+    if line then
+        for field in pairs(line) do
+            line[field] = nil
+        end
+    else
+        line = {}
+        pool[slot] = line
+    end
+    line.kind, line.text, line.color, line.quest = kind, text, color, quest
+    line.action, line.marker, line.card = action, marker, card
+    lines[slot] = line
     return line
 end
 
@@ -384,7 +439,7 @@ end
 
 local function TitleColor(quest)
     local red, green, blue = Client.GetQuestLevelColor(quest.level)
-    return { red or 1, green or 0.82, blue or 0 }
+    return SharedColor(red or 1, green or 0.82, blue or 0)
 end
 
 -- The title row: the logo shrinks the panel, the chevron folds it, the text
@@ -432,8 +487,7 @@ local function AddList(lines, active, flashIndex)
         if QuestKey(quest) ~= activeKey then
             local line = Add(lines, "quest", QuestTitle(quest), TitleColor(quest), quest, "follow",
                 nil, true)
-            local red, green, blue = UQ.GetQuestColor(quest)
-            line.dot = { red, green, blue }
+            line.dot = SharedColor(UQ.GetQuestColor(quest))
             line.gap = true
             if trackerFrame:ListsObjectives(quest) then
                 AddObjectives(lines, quest, nil)
@@ -449,7 +503,7 @@ local function AddList(lines, active, flashIndex)
 end
 
 function MobileTracker:BuildLines()
-    local lines = {}
+    local lines = NewLines()
     local state = UQ:GetModule("QuestState")
     local tracker = UQ:GetModule("Tracker")
     local quests = state and state:GetOrderedQuests() or {}
@@ -490,8 +544,7 @@ function MobileTracker:BuildLines()
     local title = AddTitle(lines, QuestTitle(active), TitleColor(active), active, "toggle", open)
     -- The quest's point as the map draws it, before its name: the map's dot
     -- in the quest's palette colour (user request 2026-11-29).
-    local red, green, blue = UQ.GetQuestColor(active)
-    title.dot = { red, green, blue }
+    title.dot = SharedColor(UQ.GetQuestColor(active))
     if not open then
         AddCurrent(lines, active, flashIndex)
         return lines, "compact"
@@ -668,7 +721,7 @@ local function OnRowTap(row)
             Client.OpenQuestLogEntry(quest and quest.index)
         end
     end
-    MobileTracker.signature = nil
+    MobileTracker.drawn = nil
     MobileTracker:Refresh()
 end
 
@@ -867,7 +920,7 @@ function MobileTracker:RegisterHostMover()
             return MobileTracker:IsActive() and Setting("trackerEnabled") and true or false
         end,
         function()
-            MobileTracker.signature = nil
+            MobileTracker.drawn = nil
         end)
     if self.hostMover then
         Client.RegisterUnrealUIMobileSliderPanel(MOVER_ID, {
@@ -1108,6 +1161,26 @@ function MobileTracker:CheckAutoClose(now)
     end
 end
 
+-- Whether the lines just built would draw what the panel already shows.
+local function SameLines(lines, drawn)
+    local total = table.getn(lines)
+    if not drawn or table.getn(drawn) ~= total then
+        return false
+    end
+    local index = 1
+    while index <= total do
+        local line, old = lines[index], drawn[index]
+        if line.kind ~= old.kind or line.text ~= old.text or line.action ~= old.action
+                or line.marker ~= old.marker or line.flash ~= old.flash
+                or line.count ~= old.count or line.color ~= old.color
+                or line.dot ~= old.dot then
+            return false
+        end
+        index = index + 1
+    end
+    return true
+end
+
 function MobileTracker:Refresh()
     if UQ.traceNote then UQ.traceNote("mobileTracker") end
     local frame = self.frame
@@ -1122,7 +1195,7 @@ function MobileTracker:Refresh()
     if not self:IsActive() or not Setting("trackerEnabled") or chatOpen
             or (trackerFrame and trackerFrame.suppressed) then
         Client.HideObject(frame)
-        self.signature = nil
+        self.drawn = nil
         return
     end
 
@@ -1142,24 +1215,17 @@ function MobileTracker:Refresh()
         width = spec.HEIGHT.icon + spec.PADDING * 2
     end
 
-    local parts = { mode, tostring(width) }
-    local index = 1
-    while lines[index] do
-        local line = lines[index]
-        table.insert(parts, line.kind .. ":" .. tostring(line.text) .. ":"
-            .. tostring(line.action) .. ":" .. tostring(line.marker) .. ":"
-            .. tostring(line.flash) .. ":" .. tostring(line.count)
-            .. (line.dot and (":" .. line.dot[1] .. "," .. line.dot[2] .. "," .. line.dot[3]) or ""))
-        index = index + 1
-    end
-    local signature = table.concat(parts, "|")
+    local same = self.drawn and self.drawnMode == mode and self.drawnWidth == width
+        and SameLines(lines, self.drawnLines)
     -- A wrapped label's height may only settle a frame after its text is
     -- set (GetStringWidth does, widgets.fontstring_stringwidth_clamped_by_setwidth):
     -- every change is laid out once more on the next pass.
-    local settle = self.settlePending and signature == self.signature
-    self.settlePending = signature ~= self.signature
-    if signature ~= self.signature or settle then
-        self.signature = signature
+    local settle = self.settlePending and same
+    self.settlePending = not same
+    if not same or settle then
+        -- `drawn` cleared from outside forces the next pass to lay out again.
+        self.drawn, self.drawnLines = true, lines
+        self.drawnMode, self.drawnWidth = mode, width
         local heavyDriver = UQ:GetModule("Driver")
         if heavyDriver and heavyDriver.MarkHeavy then heavyDriver:MarkHeavy() end
         self:Redraw(lines, width)
@@ -1182,7 +1248,7 @@ end
 function MobileTracker:SetEnabled(compact)
     SetSetting("trackerMobileCompact", compact and true or false)
     self.listFolded = false
-    self.signature = nil
+    self.drawn = nil
     self:Refresh()
 end
 

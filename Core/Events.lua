@@ -157,7 +157,7 @@ local function DispatchCombatLog(first, second, ...)
     Events.observed[event] = (Events.observed[event] or 0) + 1
     Events.pending[event] = (Events.pending[event] or 0) + 1
 
-    local subevent, sourceGuid, destGuid, destName = Client.ReadCombatLogEvent({ ... })
+    local subevent, sourceGuid, destGuid, destName = Client.ReadCombatLogEvent(...)
     if not subevent then
         return
     end

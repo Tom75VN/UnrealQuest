@@ -476,8 +476,8 @@ local function LinearPieces(values, count, firstX, pieces)
                 local value = values[finish + 1]
                 local nextLow = (value - PROFILE_TOLERANCE - origin) / offset
                 local nextHigh = (value + PROFILE_TOLERANCE - origin) / offset
-                if nextLow > low then nextLow = nextLow else nextLow = low end
-                if nextHigh < high then nextHigh = nextHigh else nextHigh = high end
+                if nextLow < low then nextLow = low end
+                if nextHigh > high then nextHigh = high end
                 if nextLow > nextHigh then break end
                 low, high = nextLow, nextHigh
                 finish = finish + 1
