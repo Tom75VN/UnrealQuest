@@ -181,6 +181,14 @@ local defaults = {
     -- Not an option: set by the support popup's "Don't show again" box
     -- (Core/SupportPopup.lua). Account-wide, like unrealMap's.
     supportPopupDismissed = false,
+    -- Not options: the number and the time of that popup's last showing, for the
+    -- turns the Unreal addons take (libs/UnrealSettings/Like.lua).
+    supportPopupTurn = 0,
+    supportPopupAt = 0,
+
+    -- Not an option: the newer version the update window last showed
+    -- (Core/UpdateNotice.lua), so each one is announced once.
+    updateNoticed = "",
 
     -- Not an option: set by the close button of the mobile map's unrealMap
     -- notice (Quest/MapDrawer.lua), which then never shows again.

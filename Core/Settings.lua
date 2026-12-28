@@ -27,6 +27,12 @@ Detection is a POLL, not a load-order assumption or an event:
   * ADDON_LOADED has no probed record on this client either, so no event may be
     the mechanism (Core/Driver.lua's rule).
 
+Without unrealUI the page registers the same way with the settings window every
+Unreal addon carries a copy of (libs/UnrealSettings), which lists them all: the
+copy of unrealUI's on desktop, of its touch one on mobile, where the rows are
+Core/SettingsTouch.lua's. The tabbed window built below only stands in when
+that window is missing or refuses the page.
+
 The host is decided ONCE, within a bounded window after the player is in the
 world, and never changes afterwards. A host that could flip mid-session would
 mean a page whose regions are parented to a window that is no longer the one on
@@ -53,6 +59,8 @@ local GENERAL_PAGE_ID = TAB_ID .. ".general"
 local DIALOGUE_PAGE_ID = TAB_ID .. ".dialogue"
 local MOBS_PAGE_ID = TAB_ID .. ".mobs"
 local IMPORT_PAGE_ID = TAB_ID .. ".import"
+Settings.pageIds = { general = GENERAL_PAGE_ID, dialogue = DIALOGUE_PAGE_ID,
+    mobs = MOBS_PAGE_ID, import = IMPORT_PAGE_ID }
 
 -- The page's own first line: "Unreal Quest" in the addon's two-tone wordmark,
 -- with the running version after it. The split is the one the TOC Title already
@@ -99,9 +107,13 @@ local HOST_POLL_INTERVAL = 0.5
 -- Generous on purpose: this is a once-per-session decision and the job costs
 -- one global read every half second until it is made.
 local HOST_POLL_SECONDS = 15
+-- The same, when the client reports unrealUI absent or off.
+local HOST_ABSENT_SECONDS = 3
 
 Settings.host = nil           -- nil while undecided, then "unrealui" or "standalone"
 Settings.hostWaited = 0
+-- Without unrealUI, the window the Unreal addons share (Settings:StartSharedHost).
+Settings.shared = nil
 Settings.window = nil
 Settings.handle = nil
 Settings.content = nil
@@ -157,8 +169,10 @@ end
 -- U.CreateRadioGroup, U.CreateSlider), or nil. When unrealUI hosts the page,
 -- its Game Settings window restyles exactly these components, so using them is
 -- what makes this page's controls match every other settings page there.
+--
+-- The window the Unreal addons share without unrealUI has the same names.
 local function HostComponent(name)
-    local host = UnrealUI()
+    local host = Settings.shared or UnrealUI()
     if host and type(host[name]) == "function" then
         return host[name]
     end
@@ -322,9 +336,10 @@ local MOBILE_CONTROL_BOOST = 1.1
 -- height over it.
 local MOBILE_DESIGN_HEIGHT = 340
 local SPLIT_WORLD_MAP = false
--- The standalone window shows the addon's language choice on General
--- (BuildWindow decides, before the page is built).
-local LANGUAGE_IN_PAGE = false
+-- Without unrealUI the addon's language is chosen on General.
+local function LanguageInPage()
+    return Settings.host == "standalone" and not UQ.IsLanguageFollowingUnrealUI()
+end
 -- The full-screen window has no footer (its corner X closes it): only this
 -- margin under the page.
 local FULL_SCREEN_FOOTER = 12
@@ -910,9 +925,7 @@ local function NewPage(parent)
     -- the compatibility layer. Both expose the same current/SetPoint/SetValue
     -- surface, so binding and live application stay host-independent.
     page.Slider = function(key, text, minimum, maximum, step, onLive, layout)
-        local host = UnrealUI()
-        local createSlider = host and type(host.CreateSlider) == "function"
-            and host.CreateSlider or Client.CreateSettingsSlider
+        local createSlider = HostComponent("CreateSlider") or Client.CreateSettingsSlider
         if type(createSlider) ~= "function" then
             return nil
         end
@@ -1023,7 +1036,7 @@ local function AvailableHeight(parent)
     -- because that window fits its pages by scale. Sizing to the parent there
     -- is what gave this page a scrollbar, so the host is asked for the height
     -- that fits (user request, 2026-09-23: this page must not scroll).
-    local host = UnrealUI()
+    local host = Settings.shared or UnrealUI()
     if host and type(host.GetIntegratedSettingsPageHeight) == "function" then
         local ok, visible = pcall(host.GetIntegratedSettingsPageHeight)
         if ok and type(visible) == "number" and visible >= CONTENT_HEIGHT then
@@ -1169,7 +1182,7 @@ local function BuildGeneralSection(page)
     -- the client font cannot draw still finds the way back. Text already on
     -- screen is not retranslated: the chat line asks for a /reload, printed
     -- in the language just chosen.
-    if LANGUAGE_IN_PAGE then
+    if LanguageInPage() then
         page.Gap(ROW_GAP)
         local options = {}
         local languages = UQ.GetLanguages()
@@ -1746,7 +1759,7 @@ function Settings:BuildPage(parent, section)
     -- it with PageTitle -- the standalone window in its header (BuildWindow),
     -- unrealUI's Game Settings window in its page title (user request,
     -- 2026-09-23) -- so a heading here would show the same line twice.
-    if self.host == "standalone" then
+    if self.host == "standalone" and not self.shared then
         -- No heading to sit under here, so the tab strip would otherwise butt
         -- right against the header rule. A little breathing room instead.
         page.Gap(SY(7))
@@ -1918,7 +1931,7 @@ function Settings:BuildPage(parent, section)
         end)
     end
 
-    -- Neither host scrolls this page, so compare its largest section against
+    -- unrealUI and the tabbed window do not scroll this page, so compare its largest section against
     -- the actual host height. The standalone fallback remains 428px; unrealUI
     -- can provide substantially more room and the mob rows consume it.
     local availableHeight = AvailableHeight(parent)
@@ -1937,7 +1950,8 @@ function Settings:BuildPage(parent, section)
     if importHeight > self.pageHeight then
         self.pageHeight = importHeight
     end
-    if self.pageHeight > availableHeight then
+    -- The shared window scrolls its pages; the two others cannot.
+    if self.pageHeight > availableHeight and not self.shared then
         UQ:Warn(UQ.L("SETTINGS_WARN_PAGE_TOO_TALL",
             math.floor(self.pageHeight), math.floor(availableHeight)))
     end
@@ -2011,6 +2025,10 @@ function Settings:RegisterWithUnrealUI(host)
                 after = "profiles",
                 defaultPage = GENERAL_PAGE_ID,
                 icon = SETTINGS_LOGO_TEXTURE,
+                -- Read by the shared window only: the language it is drawn
+                -- in, and the saved table its position is kept in.
+                language = UQ.GetChosenLanguage,
+                saved = function() return Config().store end,
             })
         if not ok or not group then
             return false
@@ -2086,6 +2104,7 @@ function Settings:ResolveHost(force)
                 .. "the function this needs, not by IsAddOnLoaded, which is "
                 .. "DOCUMENTED_NOT_RUNTIME_VERIFIED here and would only report that files loaded")
         else
+            -- The tabbed window: unrealUI's global is taken, so no shared one.
             self.host = "standalone"
             UQ:DeclareCapability("unrealUISettingsHost", "missing",
                 "unrealUI is present but refused the options page -- a page already registered under "
@@ -2099,14 +2118,51 @@ function Settings:ResolveHost(force)
 
     if force then
         self.host = "standalone"
+        self:StartSharedHost()
         UQ:DeclareCapability("unrealUISettingsHost", "missing",
-            "unrealUI was not present after " .. HOST_POLL_SECONDS .. "s of polling, so UnrealQuest "
+            "unrealUI was not present after " .. tostring(math.floor(self.hostWaited))
+            .. "s of polling, so UnrealQuest "
             .. "draws its options in its own window. Polled rather than read once at load: nothing "
             .. "establishes the two addons' load order, the client's TOC dependency fields have no "
             .. "record in the compatibility database, and ADDON_LOADED has no probed record here")
         self:EnsureMinimapButton()
     end
     return self.host
+end
+
+-- Seconds the search for unrealUI lasts. Client.IsAddOnInstalled / Enabled are
+-- only a hint for how soon to stop looking, never for whether unrealUI is
+-- there: that stays the type check above.
+function Settings:HostWaitSeconds()
+    if Client.IsAddOnInstalled("unrealUI") and Client.IsAddOnEnabled("unrealUI") ~= false then
+        return HOST_POLL_SECONDS
+    end
+    return HOST_ABSENT_SECONDS
+end
+
+-- Without unrealUI: this page moves into the one window the Unreal addons
+-- share, registered the way it is with unrealUI. That window hands its pages
+-- 460 units and clips past 473, so the page text is held to that width there.
+local SHARED_TEXT_WIDTH = 460
+
+function Settings:StartSharedHost()
+    local host = Client.ResolveSharedSettingsHost()
+    if self.shared or not host then
+        return self.shared ~= nil
+    end
+    if not self:RegisterWithUnrealUI(host) then
+        return false
+    end
+    self.shared = host
+    self.ownWidths = self.ownWidths or { CONTENT_WIDTH, TEXT_WIDTH }
+    CONTENT_WIDTH = SHARED_TEXT_WIDTH + (CONTENT_WIDTH - TEXT_WIDTH)
+    TEXT_WIDTH = SHARED_TEXT_WIDTH
+    if type(host.RegisterTouchCategory) == "function" then
+        host.RegisterTouchCategory(TAB_ID, function()
+            return Settings:TouchCategory()
+        end)
+    end
+    return true
 end
 
 -- The minimap button --------------------------------------------------------
@@ -2244,7 +2300,15 @@ function Settings:StopMinimapButtonDrag()
     self.minimapDragAngle = nil
 end
 
--- The mobile header's close button -------------------------------------------
+-- Back to the saved spot, unless the player is dragging the button.
+function Settings:RestoreMinimapButton()
+    if self.minimapButton and self.minimapDragAngle == nil then
+        self.minimapAnchor = Client.PlaceMinimapButton(self.minimapButton,
+            Setting("minimapButtonAngle")) or self.minimapAnchor
+    end
+end
+
+-- The mobile header's close button-------------------------------------------
 --
 -- A square red close X over the top-right corner (unrealMap's), reaching
 -- HEADER_CLOSE_OVERHANG past the window's top and right edges. 0: no such
@@ -2324,6 +2388,28 @@ function Settings:ResetPosition()
     self:ApplyStoredPosition()
 end
 
+-- The strip that moves the window. Reported when it cannot be built or the
+-- drag does not take: a drag that silently does nothing is the exact failure
+-- this client already produced once.
+function Settings:AddDragHandle(window, rightInset)
+    local handle = Client.CreateSettingsHandle(window, HANDLE_NAME, rightInset)
+    if not handle then
+        UQ:Warn(UQ.L("SETTINGS_WARN_NO_HANDLE"))
+        return
+    end
+    self.handle = handle
+    Client.SetObjectScript(handle, "OnDragStart", function()
+        if not Client.StartFrameDrag(window) then
+            Settings.dragFailures = Settings.dragFailures + 1
+            UQ:Warn(UQ.L("SETTINGS_WARN_DRAG_FAILED"))
+        end
+    end)
+    Client.SetObjectScript(handle, "OnDragStop", function()
+        Client.StopFrameDrag(window)
+        Settings:CapturePosition()
+    end)
+end
+
 function Settings:BuildWindow()
     if self.window then
         return self.window
@@ -2392,28 +2478,8 @@ function Settings:BuildWindow()
     if HEADER_CLOSE_SIZE > 0 then
         handleInset = HEADER_CLOSE_SIZE - HEADER_CLOSE_OVERHANG
     end
-    local handle = nil
     if not fullScreen then
-        handle = Client.CreateSettingsHandle(window, HANDLE_NAME, handleInset)
-    end
-    if fullScreen then
-        -- Nothing to drag.
-    elseif handle then
-        self.handle = handle
-        Client.SetObjectScript(handle, "OnDragStart", function()
-            if not Client.StartFrameDrag(window) then
-                Settings.dragFailures = Settings.dragFailures + 1
-                -- Visible, never debug-only: a drag that silently does nothing
-                -- is the exact failure this client already produced once.
-                UQ:Warn(UQ.L("SETTINGS_WARN_DRAG_FAILED"))
-            end
-        end)
-        Client.SetObjectScript(handle, "OnDragStop", function()
-            Client.StopFrameDrag(window)
-            Settings:CapturePosition()
-        end)
-    else
-        UQ:Warn(UQ.L("SETTINGS_WARN_NO_HANDLE"))
+        self:AddDragHandle(window, handleInset)
     end
 
     -- unrealMap's footer: the support popup's red three-slice button, 10px up
@@ -2450,8 +2516,7 @@ function Settings:BuildWindow()
     -- The addon's language is a dropdown on the General tab of this window
     -- (BuildGeneralSection), never under unrealUI, which owns it there. To
     -- make room for it, General's world map half takes a tab of its own here.
-    LANGUAGE_IN_PAGE = not UQ.IsLanguageFollowingUnrealUI()
-    if LANGUAGE_IN_PAGE then
+    if LanguageInPage() then
         SPLIT_WORLD_MAP = true
     end
 
@@ -2499,6 +2564,18 @@ end
 
 -- Opening and closing -------------------------------------------------------
 
+-- The submenu's page of the section the player last opened.
+function Settings:LastPageId()
+    if self.activePageTab == "mobs" then
+        return MOBS_PAGE_ID
+    elseif self.activePageTab == "dialogue" then
+        return DIALOGUE_PAGE_ID
+    elseif self.activePageTab == "import" then
+        return IMPORT_PAGE_ID
+    end
+    return GENERAL_PAGE_ID
+end
+
 function Settings:Open()
     -- force: the player asked for the window now, so the decision cannot wait
     -- out the rest of the poll.
@@ -2511,14 +2588,7 @@ function Settings:Open()
             -- Under the submenu, back to the section the player last opened.
             local pageId = TAB_ID
             if self.hostLayout == "group" then
-                pageId = GENERAL_PAGE_ID
-                if self.activePageTab == "mobs" then
-                    pageId = MOBS_PAGE_ID
-                elseif self.activePageTab == "dialogue" then
-                    pageId = DIALOGUE_PAGE_ID
-                elseif self.activePageTab == "import" then
-                    pageId = IMPORT_PAGE_ID
-                end
+                pageId = self:LastPageId()
             end
             local ok, opened = pcall(unrealUI.OpenSettingsPage, pageId)
             if ok and opened then
@@ -2535,6 +2605,16 @@ function Settings:Open()
         end
         UQ:Print(UQ.L("SETTINGS_IN_UNREALUI"))
         return false
+    end
+
+    if self.shared then
+        local ok, opened = pcall(self.shared.OpenSettingsPage, self:LastPageId())
+        if ok and opened then
+            return true
+        end
+        -- It could not open: the tabbed window below still holds every option.
+        self.shared, self.window = nil, nil
+        CONTENT_WIDTH, TEXT_WIDTH = self.ownWidths[1], self.ownWidths[2]
     end
 
     if not self:BuildWindow() then
@@ -2554,6 +2634,9 @@ function Settings:Close()
         -- hide its frame would be exactly the coupling this module avoids.
         return false
     end
+    if self.shared then
+        return pcall(self.shared.CloseSettings)
+    end
     if not self.window then
         return false
     end
@@ -2562,6 +2645,13 @@ function Settings:Close()
 end
 
 function Settings:Toggle()
+    if self.shared then
+        local ok, shown = pcall(self.shared.IsShown)
+        if ok and shown then
+            return self:Close()
+        end
+        return self:Open()
+    end
     if self.window and self.host ~= "unrealui" and Client.IsObjectShown(self.window) then
         return self:Close()
     end
@@ -2575,7 +2665,7 @@ function Settings:GetReport()
         registered = self.host == "unrealui",
         layout = self.hostLayout,
         window = self.window ~= nil,
-        page = self.page ~= nil,
+        page = self.page ~= nil or self.shared ~= nil,
         opens = self.opens,
         dragFailures = self.dragFailures,
         minimapButton = self.minimapButton ~= nil,
@@ -2666,7 +2756,7 @@ function Settings:OnEnable()
         self:ResolveHost(true)
         return
     end
-    -- Do not make a standalone player wait fifteen seconds just because this
+    -- Do not make a standalone player wait for the poll just because this
     -- module also leaves room for unrealUI to finish loading. A later detected
     -- unrealUI hides this provisional copy before it can share the anchor.
     self:EnsureMinimapButton()
@@ -2675,7 +2765,12 @@ function Settings:OnEnable()
     end)
     driver:Schedule("settings.host", HOST_POLL_INTERVAL, function(elapsed)
         Settings.hostWaited = Settings.hostWaited + (elapsed or HOST_POLL_INTERVAL)
-        local host = Settings:ResolveHost(Settings.hostWaited >= HOST_POLL_SECONDS)
+        local host = Settings:ResolveHost(Settings.hostWaited >= Settings:HostWaitSeconds())
+        -- The place set while the UI loads does not always hold, so the saved
+        -- one is applied again on each of these first ticks.
+        if host ~= "unrealui" then
+            Settings:RestoreMinimapButton()
+        end
         if host then
             local running = UQ:GetModule("Driver")
             if running then

@@ -2394,6 +2394,12 @@ local function Handler(message)
         else
             Line(UQ.L("CMD_MODULE_MISSING_REQUIRED"))
         end
+    elseif command == "like" then
+        -- A test: the reminder, even once dismissed.
+        local popup = UQ:GetModule("SupportPopup")
+        if popup then
+            popup:Show()
+        end
     elseif command == "debug" then
         UQ.debug = not UQ.debug
         if UQ.debug then

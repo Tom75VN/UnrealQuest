@@ -35931,9 +35931,11 @@ end
 -- (rendering.parent_alpha_not_propagated). Every region is created on first
 -- show only, so a dismissed popup costs nothing.
 --
--- On the mobile client the text renders larger and wraps further, so the popup
--- is wider and taller and stacks its two buttons (same sizes in unrealUI and
--- unrealMap). Client.IsMobile decides.
+-- It looks like unrealUI's own windows: the addon's emblem, its name and the
+-- question on a band of its colour, then the message beside a heart, then the
+-- buttons. On the mobile client the text renders larger and wraps further, so the
+-- popup is wider and stacks its two buttons (same sizes in unrealMap).
+-- Client.IsMobile decides.
 --
 -- One local table, not one local per helper: this file's main chunk sits at
 -- Lua's 200-active-local limit, and locals inside do...end still count
@@ -35943,25 +35945,45 @@ do
 local Support = {}
 Support.MEDIA = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Support\\"
 Support.PLAIN = "Interface\\Buttons\\WHITE8X8"
+Support.BUTTON_HEIGHT = 30
+-- The popup, from its top: a band of 88, 16, the message, 8, the thanks, 16, the
+-- buttons, 16. Its height follows from its texts. The heart's middle is at 52, as
+-- the emblem's; every text starts at 92.
 Support.LAYOUT = {
     WIDTH = 368,
-    HEIGHT = 148,
-    TEXT_WIDTH = 312,
-    TEXT_TOP = 46,
-    TITLE_TOP = 20,
-    BUTTON_HEIGHT = 30,
-    BUTTON_BOTTOM = 16,
-    -- UnrealUI M.modernWow.corpsePopupButton: the two-button row geometry.
-    SIDE_INSET = 18,
-    PAIR_GAP = 19,
+    TITLE = -38,
+    SUBTITLE = -60,
+    LINE = 16,
+    BUTTON_HEIGHT = 34,
+    BUTTON_WIDTH = 164,
 }
 Support.MOBILE = {
     WIDTH = 420,
-    HEIGHT = 230,
-    TEXT_TOP = 58,
-    TEXT_WIDTH = 372,
-    BUTTON_WIDTH = 300,
-    BUTTON_GAP = 8,
+    TITLE = -35,
+    SUBTITLE = -62,
+    LINE = 22,
+    BUTTON_HEIGHT = 40,
+    BUTTON_WIDTH = 388,
+    STACKED = true,
+}
+Support.POPUP = {
+    BAND = 88,
+    INSET = 8,
+    MARGIN = 16,
+    GAP = 8,
+    EMBLEM = 56,
+    EMBLEM_X = 24,
+    EMBLEM_Y = -20,
+    ICON = 36,
+    ICON_X = 34,
+    ICON_ROW = 52,
+    TEXT_X = 92,
+    LOGO = "Interface\\AddOns\\unrealQuest\\media\\Textures\\Settings\\uQ_logo",
+    LIKE = Support.MEDIA .. "unrealquest-support-like",
+    ARROW = "Interface\\AddOns\\unrealQuest\\libs\\UnrealSettings\\media\\unrealsettings-arrow",
+    TINT = { 0.55, 0.36, 0.10 },
+    RULE = { 1.00, 0.77, 0.29 },
+    IVORY = { 0.886, 0.847, 0.769 },
 }
 
 -- IsAndroidClient returns 1 on the Android client
@@ -36099,7 +36121,8 @@ function Support.MetalFrame(frame, width, height, fillColor)
     Edge(t.right, false, "TOPRIGHT", "BOTTOMRIGHT", -inset + halfR, -reach, -inset + halfR, reach)
 end
 
-function Support.RedButton(parent, text, width, onClick, name)
+function Support.RedButton(parent, text, width, onClick, name, height)
+    height = height or Support.BUTTON_HEIGHT
     local create = Resolve("CreateFrame")
     if not create then
         return nil
@@ -36110,11 +36133,11 @@ function Support.RedButton(parent, text, width, onClick, name)
     end
     local t = Support.BUTTON
     pcall(button.SetWidth, button, width)
-    pcall(button.SetHeight, button, Support.LAYOUT.BUTTON_HEIGHT)
+    pcall(button.SetHeight, button, height)
     pcall(button.EnableMouse, button, true)
     pcall(button.RegisterForClicks, button, "LeftButtonUp")
 
-    local scale = Support.LAYOUT.BUTTON_HEIGHT / t.cellHeight
+    local scale = height / t.cellHeight
     local left = Support.Texture(button, "BACKGROUND", t.path)
     local middle = Support.Texture(button, "BACKGROUND", t.path)
     local right = Support.Texture(button, "BACKGROUND", t.path)
@@ -36162,6 +36185,7 @@ function Support.RedButton(parent, text, width, onClick, name)
     Paint()
 
     local label = Support.Label(button, "GameFontNormal", text)
+    button.unrealQuestLabel = label
     if label then
         pcall(label.SetPoint, label, "CENTER", button, "CENTER", 0, 0)
         pcall(label.SetTextColor, label, 1, 1, 1)
@@ -36354,9 +36378,94 @@ function Client.AddMapDrawerCloseFace(button)
     return t.aspect
 end
 
--- spec: { title, lines = { { text, gap }, ... }, leftText, rightText,
--- onLeft(), onRight() }: two buttons on one row (stacked on mobile, left on
--- top), each closes the popup before its callback. Returns the popup, hidden. `name` must not contain "-".
+-- The settings window the Unreal addons share without unrealUI
+-- (libs/UnrealSettings): the UnrealSettings global, by the functions UnrealQuest
+-- calls on it, or nil.
+function Client.ResolveSharedSettingsHost()
+    local shared = ResolveObject("UnrealSettings")
+    if type(shared) ~= "table" then
+        return nil
+    end
+    local needed = { "RegisterSettingsGroup", "RegisterSettingsTab", "OpenSettingsPage",
+        "CloseSettings", "IsShown" }
+    local index = 1
+    while index <= table.getn(needed) do
+        if type(shared[needed[index]]) ~= "function" then
+            return nil
+        end
+        index = index + 1
+    end
+    return shared
+end
+
+-- Breaks `text` between its words: the client's own wrapping cuts them in two.
+-- Text without spaces (Chinese) is left to the client. Returns the line count.
+function Support.Wrap(label, text, room)
+    local function Width(value)
+        pcall(label.SetText, label, value)
+        local ok, width = pcall(label.GetStringWidth, label)
+        return ok and tonumber(width) or 0
+    end
+    local done, line, count, from = "", "", 1, 1
+    while true do
+        local space = string.find(text, " ", from, true)
+        local word = string.sub(text, from, (space or string.len(text) + 1) - 1)
+        if Width(word) > room then
+            count = math.ceil(Width(text) / room)
+            pcall(label.SetWidth, label, room)
+            return count
+        end
+        local longer = line == "" and word or line .. " " .. word
+        -- A lone "!" (French) stays with its word.
+        if line ~= "" and string.len(word) > 1 and Width(longer) > room then
+            done, line, count = done .. line .. "\n", word, count + 1
+        else
+            line = longer
+        end
+        if not space then
+            break
+        end
+        from = space + 1
+    end
+    pcall(label.SetText, label, done .. line)
+    return count
+end
+
+-- A strip of `color` from the left border, fading from `left` to `right`.
+function Support.Strip(frame, width, height, y, color, left, right)
+    local strip = Support.Texture(frame, "ARTWORK", Support.PLAIN)
+    if not strip then
+        return
+    end
+    pcall(strip.SetWidth, strip, width)
+    pcall(strip.SetHeight, strip, height)
+    pcall(strip.SetPoint, strip, "TOPLEFT", frame, "TOPLEFT", Support.POPUP.INSET, y)
+    if not pcall(strip.SetGradientAlpha, strip, "HORIZONTAL",
+        color[1], color[2], color[3], left, color[1], color[2], color[3], right) then
+        pcall(strip.SetVertexColor, strip, color[1], color[2], color[3], (left + right) / 2)
+    end
+end
+
+function Support.Picture(frame, path, size, point, x, y)
+    local picture = Support.Texture(frame, "ARTWORK", path)
+    if picture then
+        pcall(picture.SetWidth, picture, size)
+        pcall(picture.SetHeight, picture, size)
+        pcall(picture.SetPoint, picture, point, frame, "TOPLEFT", x, y)
+    end
+end
+
+-- LaunchURL opens the player's browser (api.launch_url_opens_browser). Returns whether it
+-- was called.
+function Client.OpenWebPage(url)
+    local launch = Resolve("LaunchURL")
+    return launch and pcall(launch, url) or false
+end
+
+-- spec: { title, question, message, thanks, leftText, rightText, onLeft(),
+-- onRight() }: two buttons on one row (stacked on mobile, left on top), each
+-- closes the popup before its callback. Returns the popup, hidden. `name` must
+-- not contain "-".
 function Client.CreateSupportPopup(name, spec)
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
@@ -36367,47 +36476,56 @@ function Client.CreateSupportPopup(name, spec)
     if not ok or not frame then
         return nil
     end
-    local layout = Support.LAYOUT
-    local mobile = Client.IsMobile() and Support.MOBILE
-    local frameWidth = mobile and mobile.WIDTH or layout.WIDTH
-    local frameHeight = mobile and mobile.HEIGHT or layout.HEIGHT
-    local textWidth = mobile and mobile.TEXT_WIDTH or layout.TEXT_WIDTH
+    local popup = Support.POPUP
+    local layout = Client.IsMobile() and Support.MOBILE or Support.LAYOUT
     pcall(frame.Hide, frame)
     pcall(frame.SetFrameStrata, frame, "DIALOG")
-    pcall(frame.SetWidth, frame, frameWidth)
-    pcall(frame.SetHeight, frame, frameHeight)
+    pcall(frame.SetWidth, frame, layout.WIDTH)
     pcall(frame.SetPoint, frame, "CENTER", parent, "CENTER", 0, 0)
     pcall(frame.EnableMouse, frame, true)
-    Support.MetalFrame(frame, frameWidth, frameHeight)
 
-    local title = Support.Label(frame, "GameFontNormalLarge", spec.title or "")
-    if title then
-        pcall(title.SetPoint, title, "TOP", frame, "TOP", 0, -layout.TITLE_TOP)
-    end
+    local inside = layout.WIDTH - 2 * popup.INSET
+    Support.Strip(frame, inside * 0.85, popup.BAND - popup.INSET, -popup.INSET, popup.TINT, 0.62, 0)
+    Support.Strip(frame, inside, 1, -popup.BAND, popup.RULE, 0.6, 0.15)
+    Support.Picture(frame, popup.LOGO, popup.EMBLEM, "TOPLEFT", popup.EMBLEM_X, popup.EMBLEM_Y)
 
-    local lines = type(spec.lines) == "table" and spec.lines or {}
-    local previous
-    local index = 1
-    local total = table.getn(lines)
-    while index <= total do
-        local line = Support.Label(frame, "GameFontHighlight", lines[index][1])
-        if line then
-            pcall(line.SetWidth, line, textWidth)
-            pcall(line.SetJustifyH, line, "CENTER")
-            if previous then
-                pcall(line.SetPoint, line, "TOP", previous, "BOTTOM", 0, -(lines[index][2] or 0))
-            else
-                pcall(line.SetPoint, line, "TOP", frame, "TOP", 0,
-                    -(mobile and mobile.TEXT_TOP or layout.TEXT_TOP))
+    -- Each text at the middle `y`; `height` is that of its block.
+    local function Text(template, text, color)
+        local label = Support.Label(frame, template, text or "")
+        if label then
+            pcall(label.SetJustifyH, label, "LEFT")
+            if color then
+                pcall(label.SetTextColor, label, color[1], color[2], color[3])
             end
-            previous = line
         end
-        index = index + 1
+        return label
     end
+    local function Place(label, y)
+        if label then
+            pcall(label.SetPoint, label, "LEFT", frame, "TOPLEFT", popup.TEXT_X, y)
+        end
+    end
+    Place(Text("GameFontNormalLarge", spec.title), layout.TITLE)
+    Place(Text("GameFontHighlight", spec.question, popup.IVORY), layout.SUBTITLE)
 
-    local parts = {}
-    local buttonWidth = mobile and mobile.BUTTON_WIDTH
-        or (layout.WIDTH - 2 * layout.SIDE_INSET - layout.PAIR_GAP) / 2
+    local top = popup.BAND + popup.MARGIN
+    local message = Text("GameFontHighlight", "", popup.IVORY)
+    local height = message and layout.LINE * Support.Wrap(message, spec.message or "",
+        layout.WIDTH - popup.TEXT_X - popup.MARGIN) or 0
+    if height < popup.ICON_ROW then
+        height = popup.ICON_ROW
+    end
+    Place(message, -(top + height / 2))
+    Support.Picture(frame, popup.LIKE, popup.ICON, "LEFT", popup.ICON_X, -(top + height / 2))
+    top = top + height + popup.GAP
+    Place(Text("GameFontNormal", spec.thanks), -(top + layout.LINE / 2))
+    top = top + layout.LINE + popup.MARGIN
+
+    local below = layout.STACKED and layout.BUTTON_HEIGHT + popup.GAP or 0
+    local frameHeight = top + below + layout.BUTTON_HEIGHT + popup.MARGIN
+    pcall(frame.SetHeight, frame, frameHeight)
+    Support.MetalFrame(frame, layout.WIDTH, frameHeight)
+
     local function Answer(callback)
         return function()
             Client.HideSupportPopup(frame)
@@ -36416,22 +36534,24 @@ function Client.CreateSupportPopup(name, spec)
             end
         end
     end
-    local left = Support.RedButton(frame, spec.leftText or "", buttonWidth, Answer(spec.onLeft))
-    local right = Support.RedButton(frame, spec.rightText or "", buttonWidth, Answer(spec.onRight))
+    local left = Support.RedButton(frame, spec.leftText or "", layout.BUTTON_WIDTH,
+        Answer(spec.onLeft), nil, layout.BUTTON_HEIGHT)
+    local right = Support.RedButton(frame, spec.rightText or "", layout.BUTTON_WIDTH,
+        Answer(spec.onRight), nil, layout.BUTTON_HEIGHT)
     if not left or not right then
         return nil
     end
-    if mobile then
-        pcall(left.SetPoint, left, "BOTTOM", frame, "BOTTOM", 0,
-            layout.BUTTON_BOTTOM + layout.BUTTON_HEIGHT + mobile.BUTTON_GAP)
-        pcall(right.SetPoint, right, "BOTTOM", frame, "BOTTOM", 0, layout.BUTTON_BOTTOM)
-    else
-        pcall(left.SetPoint, left, "BOTTOMRIGHT", frame, "BOTTOM", -layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
-        pcall(right.SetPoint, right, "BOTTOMLEFT", frame, "BOTTOM", layout.PAIR_GAP / 2, layout.BUTTON_BOTTOM)
+    -- The arrow: this one opens a page.
+    local arrow = Support.Texture(right, "OVERLAY", popup.ARROW)
+    if arrow then
+        pcall(arrow.SetWidth, arrow, 16)
+        pcall(arrow.SetHeight, arrow, 16)
+        pcall(arrow.SetPoint, arrow, "RIGHT", right, "RIGHT", -8, 0)
+        pcall(right.unrealQuestLabel.SetPoint, right.unrealQuestLabel, "CENTER", right, "CENTER", -8, 0)
     end
-    table.insert(parts, left)
-    table.insert(parts, right)
-    frame.unrealQuestParts = parts
+    pcall(left.SetPoint, left, "BOTTOMLEFT", frame, "BOTTOMLEFT", popup.MARGIN, popup.MARGIN + below)
+    pcall(right.SetPoint, right, "BOTTOMRIGHT", frame, "BOTTOMRIGHT", -popup.MARGIN, popup.MARGIN)
+    frame.unrealQuestParts = { left, right }
     return frame
 end
 

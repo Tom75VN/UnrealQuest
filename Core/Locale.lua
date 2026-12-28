@@ -525,6 +525,14 @@ local function FirstRunLanguage()
     return DEFAULT_LANGUAGE
 end
 
+-- The player's own choice, nil while the language is only the default.
+function UQ.GetChosenLanguage()
+    if active ~= FirstRunLanguage() then
+        return active
+    end
+    return nil
+end
+
 -- Decides the language. `force` is what ends the search: without it, an absent
 -- unrealUI leaves the decision open so the poll can try again, exactly as
 -- Settings:ResolveHost does. Returns true once the answer is final.

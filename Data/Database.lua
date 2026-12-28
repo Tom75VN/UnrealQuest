@@ -465,6 +465,161 @@ local DATA_FIXES = {
     { questId = 5233, objectiveObjectIds = { 176393 } },
     { questId = 5225, objectiveObjectIds = { 176392 } },
     { questId = 5235, objectiveObjectIds = { 176392 } },
+    -- Offers the server withdraws once another quest is taken or done
+    -- (VMaNGOS quest_template.RequiredCondition, "quest none"). Several are
+    -- repeatable, so the server never lists them as completed and their marker
+    -- would stay forever: 1641 hands out the Tome of Divinity again until its
+    -- 1642 is started.
+    { questId = 690, withdrawnBy = { 691 } },
+    { questId = 1301, withdrawnBy = { 1302, 1282 } },
+    { questId = 1478, withdrawnBy = { 1473, 1501 } },
+    { questId = 1505, withdrawnBy = { 1498, 1819 } },
+    { questId = 1506, withdrawnBy = { 1473, 1501 } },
+    { questId = 1638, withdrawnBy = { 1639, 1683, 1678 } },
+    { questId = 1641, withdrawnBy = { 1642 } },
+    { questId = 1645, withdrawnBy = { 1646 } },
+    { questId = 1679, withdrawnBy = { 1639, 1683, 1678 } },
+    { questId = 1684, withdrawnBy = { 1639, 1683, 1678 } },
+    { questId = 1793, withdrawnBy = { 1649 } },
+    { questId = 1794, withdrawnBy = { 1649 } },
+    { questId = 1818, withdrawnBy = { 1498, 1819 } },
+    { questId = 1860, withdrawnBy = { 1861, 1880 } },
+    { questId = 1879, withdrawnBy = { 1861, 1880 } },
+    { questId = 1881, withdrawnBy = { 1884, 1882 } },
+    { questId = 1883, withdrawnBy = { 1884, 1882 } },
+    { questId = 2997, withdrawnBy = { 1646 } },
+    { questId = 2998, withdrawnBy = { 1642 } },
+    { questId = 2999, withdrawnBy = { 1646 } },
+    { questId = 3000, withdrawnBy = { 1646 } },
+    { questId = 3681, withdrawnBy = { 1642 } },
+    -- Same, but only once the other quest is turned in.
+    { questId = 960, withdrawnByDone = { 949 } },
+    { questId = 3483, withdrawnByDone = { 3461 } },
+    -- Offers the server holds back until a condition is met (same source).
+    -- One of these quests done:
+    { questId = 4022, prerequisites = { 3481 } },
+    { questId = 4493, prerequisites = { 162, 4267 } },
+    { questId = 4494, prerequisites = { 32, 7732 } },
+    { questId = 5402, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5403, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5404, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5406, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5407, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5408, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5508, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5509, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 5510, prerequisites = { 5401, 5405, 5503 } },
+    { questId = 7641, prerequisites = { 7638, 7670 } },
+    -- 1191 lasts from taking 1190 until 1194 is taken.
+    { questId = 1191, needsTaken = { 1190 }, withdrawnBy = { 1194 } },
+    -- The shards belong to the unfinished Fragments of the Orb of Orahil.
+    { questId = 4962, needsUnfinished = 1799 },
+    { questId = 4963, needsUnfinished = 1799 },
+    -- 4023 is the variant for a character without the molt 3481 leads to.
+    { questId = 4023, withdrawnWithItem = { 3481, 10575 } },
+    -- Mining; the server also wants rank 230, which is not readable here.
+    { questId = 4083, skill = 186 },
+    -- Battleground quests with one version per level bracket: the exclusive
+    -- group is missing from part of each group's records.
+    { questId = 8291, close = { 7788, 7871, 7872, 7873, 8291 } },
+    { questId = 7875, close = { 7789, 7874, 7875, 7876, 8294 } },
+    { questId = 8294, close = { 7789, 7874, 7875, 7876, 8294 } },
+    { questId = 8154, close = { 8080, 8154, 8155, 8156, 8297 } },
+    { questId = 8155, close = { 8080, 8154, 8155, 8156, 8297 } },
+    { questId = 8156, close = { 8080, 8154, 8155, 8156, 8297 } },
+    { questId = 8297, close = { 8080, 8154, 8155, 8156, 8297 } },
+    { questId = 8123, close = { 8123, 8160, 8161, 8162, 8299 } },
+    { questId = 8160, close = { 8123, 8160, 8161, 8162, 8299 } },
+    { questId = 8161, close = { 8123, 8160, 8161, 8162, 8299 } },
+    { questId = 8162, close = { 8123, 8160, 8161, 8162, 8299 } },
+    { questId = 8299, close = { 8123, 8160, 8161, 8162, 8299 } },
+    { questId = 7887, close = { 7886, 7887, 7888, 7921 } },
+    { questId = 7888, close = { 7886, 7887, 7888, 7921 } },
+    { questId = 7923, close = { 7922, 7923, 7924, 7925 } },
+    { questId = 7924, close = { 7922, 7923, 7924, 7925 } },
+    { questId = 7925, close = { 7922, 7923, 7924, 7925 } },
+    { questId = 8081, close = { 8081, 8157, 8158, 8159 } },
+    { questId = 8157, close = { 8081, 8157, 8158, 8159 } },
+    { questId = 8158, close = { 8081, 8157, 8158, 8159 } },
+    { questId = 8159, close = { 8081, 8157, 8158, 8159 } },
+    { questId = 8124, close = { 8124, 8163, 8164, 8165 } },
+    { questId = 8163, close = { 8124, 8163, 8164, 8165 } },
+    { questId = 8164, close = { 8124, 8163, 8164, 8165 } },
+    { questId = 8165, close = { 8124, 8163, 8164, 8165 } },
+}
+
+-- Quests that need EVERY quest of a list turned in, where `pre` alone means
+-- any one of them. Several lists are alternatives. Transcribed from VMaNGOS:
+-- predecessors in a negative ExclusiveGroup, plus "quest rewarded" AND
+-- conditions.
+local NEEDS_ALL = {
+    [6] = { { 18, 33 } },
+    [171] = { { 558, 4822 } },
+    [207] = { { 203, 204 } },
+    [208] = { { 188, 193, 197 } },
+    [247] = { { 2, 23, 24 } },
+    [558] = { { 1479, 1558, 1687 } },
+    [574] = { { 203, 204 } },
+    [588] = { { 585, 586 } },
+    [598] = { { 596, 629 } },
+    [715] = { { 712, 714 } },
+    [716] = { { 712, 714 } },
+    [734] = { { 712, 714 } },
+    [915] = { { 910, 911, 1800 } },
+    [925] = { { 910, 911, 1800 } },
+    [1079] = { { 1074, 1077 } },
+    [1080] = { { 1074, 1077 } },
+    [1082] = { { 1083, 1084 } },
+    [1091] = { { 1079, 1080 } },
+    [1106] = { { 1104, 1105 } },
+    [1107] = { { 1104, 1105 } },
+    [1119] = { { 621, 1118 } },
+    [1271] = { { 1222, 1258 } },
+    [1276] = { { 1268, 1273, 1323 } },
+    [1436] = { { 1434, 1435 } },
+    [1952] = { { 1948, 1951 } },
+    [2764] = { { 2761, 2762, 2763 } },
+    [2765] = { { 2761, 2762, 2763 } },
+    [2853] = { { 2848, 2849, 2850 }, { 2851, 2852 } },
+    [2860] = { { 2855, 2856, 2857 }, { 2858, 2859 } },
+    [3129] = { { 3127, 3128 } },
+    [3321] = { { 2771, 2772, 2773 } },
+    [3721] = { { 648, 836, 2767 } },
+    [3903] = { { 18, 33 } },
+    [4321] = { { 4285, 4287, 4288 } },
+    [4642] = { { 4293, 4294 } },
+    [4822] = { { 1479, 1558, 1687 } },
+    [4964] = { { 4962, 4976 } },
+    [4975] = { { 4963, 4976 } },
+    [5206] = { { 5168, 5181 } },
+    [5502] = { { 915, 925 } },
+    [5742] = { { 5542, 5543, 5544 } },
+    [6135] = { { 6022, 6042, 6133 } },
+    [6136] = { { 6022, 6042, 6133 } },
+    [6144] = { { 6135, 6136 } },
+    [6163] = { { 6135, 6136 } },
+    [6583] = { { 6582, 6583, 6584 } },
+    [6584] = { { 6582, 6583, 6584 } },
+    [6585] = { { 6582, 6583, 6584 } },
+    [6821] = { { 6804, 6805 } },
+    [7583] = { { 7581, 7582 } },
+    [7629] = { { 7625, 7630 } },
+    [7630] = { { 7626, 7627, 7628 } },
+    [7643] = { { 7640, 7648 } },
+    [7732] = { { 7730, 7731 } },
+    [7795] = { { 7791, 7793, 7794 } },
+    [7800] = { { 7792, 7798, 7799 } },
+    [7805] = { { 7802, 7803, 7804 } },
+    [7811] = { { 7807, 7808, 7809 } },
+    [7818] = { { 7813, 7814, 7817 } },
+    [7823] = { { 7820, 7821, 7822 } },
+    [7824] = { { 7826, 7827, 7831 } },
+    [7836] = { { 7833, 7834, 7835 } },
+    [8314] = { { 8309, 8310 } },
+    [8728] = { { 8578, 8587, 8620 } },
+    [8742] = { { 8729, 8730, 8741 } },
+    [9339] = { { 9324, 9325, 9326 } },
+    [9365] = { { 9330, 9331, 9332 } },
 }
 
 -- Adds ids to one list-valued relation, creating it when absent.
@@ -499,6 +654,21 @@ end
 local function ApplyDataFix(fix)
     local quest = db.quests and db.quests[fix.questId]
     if type(quest) ~= "table" then
+        return
+    end
+
+    if not (fix.itemId or fix.objectiveUnitIds or fix.objectiveObjectIds) then
+        -- An availability fix, read by Quest/QuestEligibility.lua.
+        AppendRelationIds(quest, "pre", fix.prerequisites)
+        AppendRelationIds(quest, "close", fix.close)
+        AppendRelationIds(quest, "withdrawnBy", fix.withdrawnBy)
+        AppendRelationIds(quest, "withdrawnByDone", fix.withdrawnByDone)
+        AppendRelationIds(quest, "needsTaken", fix.needsTaken)
+        quest.needsUnfinished = fix.needsUnfinished
+        quest.withdrawnWithItem = fix.withdrawnWithItem
+        if quest.skill == nil then
+            quest.skill = fix.skill
+        end
         return
     end
 
@@ -575,6 +745,12 @@ local function ApplyDataFixes()
     while index <= total do
         ApplyDataFix(DATA_FIXES[index])
         index = index + 1
+    end
+    local questId, lists
+    for questId, lists in pairs(NEEDS_ALL) do
+        if type(db.quests[questId]) == "table" then
+            db.quests[questId].needsAll = lists
+        end
     end
 end
 

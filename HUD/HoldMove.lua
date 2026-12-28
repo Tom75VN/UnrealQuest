@@ -9,7 +9,7 @@ its top-left corner is saved as shares of the screen.
 A hold is read from the arrow's handle Button: a held still touch delivers
 OnMouseDown and OnMouseUp together and never an OnClick, while a tap delivers
 OnClick in the same frame (emulator 2026-12-01, unrealUI mobile/quickmove.lua;
-.claude-shared/mobile-client.md "Touch input"). So only a touch that lands on
+the mobile client notes, "Touch input"). So only a touch that lands on
 the arrow itself counts: never a camera drag, nor a touch on a window above it.
 The handle exists on mobile only while the option is on, and takes no touch
 otherwise. The drag follows the cursor, as Quest/MobileTracker.lua's does.

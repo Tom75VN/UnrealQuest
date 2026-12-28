@@ -1,6 +1,6 @@
 # Support popup texture attribution
 
-These two sheets draw the support reminder popup
+These files draw the support reminder popup
 (`Client.CreateSupportPopup` in `Compatibility/ClientAPI.lua`,
 `Core/SupportPopup.lua`). Its checkbox uses `../Settings/checkbox-modern.tga`
 (see `CHECKBOX-ATTRIBUTION.md` there).
@@ -9,6 +9,7 @@ These two sheets draw the support reminder popup
 | --- | --- | --- | --- |
 | `unrealquest-support-metal.tga` | 512x2048 | unrealMap `Media/Textures/UI/unrealmap-popup-metal.tga` = unrealUI `media/Textures/modern-wow/ui/character-create-diamond-metal.tga` | diamond-metal housing, cells from UnrealUI `M.modernWow.metalFrame` |
 | `unrealquest-support-button.tga` | 512x2048 | unrealMap `Media/Textures/UI/unrealmap-popup-button.tga` = unrealUI `media/Textures/modern-wow/buttons/128RedButton.tga` | red button three-slice, pressed row and hover glow, cells from UnrealUI `M.modernWow.button128Red` |
+| `unrealquest-support-like.tga` | 64x64 | unrealUI `media/Textures/Warfront/icon-like.tga`, a heart drawn by code for unrealUI (its `tools/make_warfront_promo_art.py`): original art, not from the sources below | icon beside the message |
 
 Copied byte-for-byte and renamed to unique basenames, because this client
 resolves addon textures by basename (`textures.addon_paths_resolved_by_basename`).

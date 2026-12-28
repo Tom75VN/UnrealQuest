@@ -3,7 +3,7 @@ classes, professions) and its index.
 
 Sources (the art project's game-ready exports, BLP2 DXT5, 512x128: the art on
 the right, the left side faded to alpha 0):
-    zones        D:/Development/unrealQuest_Data/Zones-Image/Runtime/<slug>.blp
+    zones        C:/Developement/unrealQuest_Data/Zones-Image/Runtime/<slug>.blp
                  (override with UQ_ZONE_ART_SOURCE)
     dungeons     <that folder>/../#Dungeons/Runtime/<slug>.blp
     raids        <that folder>/../#Raids/Runtime/<slug>.blp
@@ -48,7 +48,7 @@ from PIL import Image
 
 ROOT = os.getcwd()
 SOURCE = os.environ.get("UQ_ZONE_ART_SOURCE",
-                        "D:/Development/unrealQuest_Data/Zones-Image/Runtime")
+                        "C:/Developement/unrealQuest_Data/Zones-Image/Runtime")
 SOURCE_BASE = os.path.dirname(os.path.normpath(SOURCE))
 TEXTURES = os.path.join(ROOT, "media", "Textures", "QuestLog")
 DATABASE = os.path.join(ROOT, "Database")

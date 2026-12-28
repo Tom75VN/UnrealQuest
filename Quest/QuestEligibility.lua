@@ -19,6 +19,10 @@ The record fields this reads, and how many quests carry each:
   event  342 quests   seasonal world event id
   pre   2399 quests   alternative prerequisite quest(s)
   skill  144 quests   required profession/secondary skill line id
+  close  283 quests   exclusive group, the quest itself included
+
+`withdrawnBy`, `withdrawnByDone`, `withdrawnWithItem`, `needsTaken`,
+`needsUnfinished` and `needsAll` come from the fix tables in Data/Database.lua.
 
 The race and class bits are derived from the numeric ids the client returns,
 which is measured behaviour here (UnitRace/UnitClass both return a third
@@ -64,6 +68,64 @@ local function HasBit(mask, bit)
         return false
     end
     return math.floor(mask / bit) - math.floor(mask / (bit * 2)) * 2 == 1
+end
+
+-- Repeatable battleground turn-ins grouped by level bracket: the server never
+-- records them as completed, so a done sibling does not close them.
+local REPEATABLE_GROUP = {
+    [7886] = true, [7887] = true, [7888] = true, [7921] = true,
+    [7922] = true, [7923] = true, [7924] = true, [7925] = true,
+    [8081] = true, [8157] = true, [8158] = true, [8159] = true,
+    [8124] = true, [8163] = true, [8164] = true, [8165] = true,
+}
+
+-- True when a quest in `ids` other than questId is done, or in the log when
+-- activeQuestIds is given.
+local function AnyTaken(ids, questId, activeQuestIds, questHistory)
+    if type(ids) ~= "table" then
+        return false
+    end
+    local index = 1
+    local total = table.getn(ids)
+    while index <= total do
+        local id = ids[index]
+        if id ~= questId and ((type(activeQuestIds) == "table" and activeQuestIds[id])
+            or (questHistory and questHistory:IsDone(id))) then
+            return true
+        end
+        index = index + 1
+    end
+    return false
+end
+
+-- True when every quest of at least one list is done.
+local function AnyListDone(lists, questHistory)
+    local listIndex = 1
+    local listTotal = table.getn(lists)
+    while listIndex <= listTotal do
+        local ids = lists[listIndex]
+        local index = 1
+        local total = table.getn(ids)
+        while index <= total and questHistory and questHistory:IsDone(ids[index]) do
+            index = index + 1
+        end
+        if index > total then
+            return true
+        end
+        listIndex = listIndex + 1
+    end
+    return false
+end
+
+-- withdrawnWithItem = { questId, itemId }: over once that quest is done and
+-- the item is in the bags. The server also counts the bank, which is not
+-- readable away from a banker, so an item not found leaves the quest shown.
+local function HasWithdrawingItem(pair, questHistory)
+    if type(pair) ~= "table" or not questHistory or not questHistory:IsDone(pair[1]) then
+        return false
+    end
+    local bagItems = UQ:GetModule("BagItems")
+    return bagItems ~= nil and bagItems:Carries(pair[2]) == true
 end
 
 local function BitForId(id)
@@ -421,6 +483,31 @@ function QuestEligibility:IsOfferable(questId, activeQuestIds, questHistory)
         if not oneComplete then
             return false, "prerequisite"
         end
+    end
+
+    if record.needsAll and not AnyListDone(record.needsAll, questHistory) then
+        return false, "prerequisite"
+    end
+    if record.needsTaken
+        and not AnyTaken(record.needsTaken, questId, activeQuestIds, questHistory) then
+        return false, "prerequisite"
+    end
+    if record.needsUnfinished then
+        local state = type(activeQuestIds) == "table" and activeQuestIds[record.needsUnfinished]
+        if not state or state == "complete" then
+            return false, "prerequisite"
+        end
+    end
+
+    -- The server offers one quest of an exclusive group, never a second.
+    if AnyTaken(record.close, questId, activeQuestIds,
+        not REPEATABLE_GROUP[questId] and questHistory or nil) then
+        return false, "exclusive"
+    end
+    if AnyTaken(record.withdrawnBy, questId, activeQuestIds, questHistory)
+        or AnyTaken(record.withdrawnByDone, questId, nil, questHistory)
+        or HasWithdrawingItem(record.withdrawnWithItem, questHistory) then
+        return false, "withdrawn"
     end
 
     return true

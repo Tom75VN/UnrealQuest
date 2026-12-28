@@ -8,7 +8,7 @@ import etcpak
 from PIL import Image
 
 
-DATA_ROOT = r"D:\Development\unrealQuest_Data\Zones-Image"
+DATA_ROOT = r"C:\Developement\unrealQuest_Data\Zones-Image"
 GENERATED_ROOT = r"C:\Users\User\.codex\generated_images\01a227d9-14d3-7243-ae0c-01604f946530"
 ASSETS = (
     ("the-barrens", "exec-252b788d-8545-4893-914d-bb46a0fe4d66.png"),

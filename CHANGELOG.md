@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.1
+
+### Added
+
+- A window tells you to update when a guild or group member has a newer UnrealQuest.
+
+### Changed
+
+- Options: without unrealUI, the settings window now looks the same and lists your other Unreal addons in its left menu.
+- The like reminder is easier to read, and its button opens Unreal Quest's page.
+- Like reminders: only one Unreal addon asks per login, each in turn.
+
+### Fixed
+
+- World map and minimap: some finished quests, such as the paladin's Tome of Divinity, still showed as available.
+- World map and minimap: about 80 quests showed as available before you had finished the quests they require.
+
+#### Desktop
+
+- Minimap button: after a /reload, it could go back to its first place.
+
 ## 0.10.0
 
 ### Changed

@@ -24,7 +24,7 @@ import os
 from PIL import Image, ImageChops, ImageDraw
 
 # Generator inputs live outside the addon folder (override with UQ_SOURCE_ART).
-SOURCE_ART = os.environ.get("UQ_SOURCE_ART", "D:/Development/unrealQuest_Data/#backup/unrealQuest-media")
+SOURCE_ART = os.environ.get("UQ_SOURCE_ART", "C:/Developement/unrealQuest_Data/#backup/unrealQuest-media")
 STRIP_SOURCE = os.path.join(SOURCE_ART, "questpoi-v3.png")
 STRIP_OUTPUT = os.path.join("media", "Textures", "Map", "Pins", "questpoi.tga")
 GLYPH_SOURCE = os.path.join(SOURCE_ART, "UIQuestPOINumberIcons.tga")

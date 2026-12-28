@@ -36,7 +36,7 @@ import sys
 from PIL import Image
 
 # Generator input lives outside the addon folder (override with UQ_SOURCE_ART).
-SOURCE = os.path.join(os.environ.get("UQ_SOURCE_ART", "D:/Development/unrealQuest_Data/#backup/unrealQuest-media"), "8268353.png")
+SOURCE = os.path.join(os.environ.get("UQ_SOURCE_ART", "C:/Developement/unrealQuest_Data/#backup/unrealQuest-media"), "8268353.png")
 OUTPUT = os.path.join("media", "Textures", "Tracker", "QuestTrackerSheet.tga")
 SHEET = (1024, 512)
 # Regions smaller than this many pixels are stray specks, not elements.

@@ -2402,7 +2402,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.0'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.1'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -6797,6 +6797,33 @@ check("tooltip rows parse into a slot and stats, Equip: effects included",
     local s = item.stats
     return item.group == 'ONEHAND' and s.MDPS == 8.9 and s.STR == 2 and s.SPI == -1
         and s.CRIT == 1 and s.AP == 12 and s.SCHOOL_FIRE == 7 and s.HIT == nil
+end)()"""))
+
+# A quest leaving the log moves the ones below it up: the marks kept for that
+# entry for a second belong to the quest that left.
+check("another quest at the same log entry gets its own marks at once", rt.eval("""(function()
+    local C, advisor = UnrealQuest.Client, UnrealQuest:GetModule('GearAdvisor')
+    local saved = { C.GetQuestLogEntry, C.GetQuestLogItemDetails, C.GetQuestLogItemTooltipLines }
+    local title, item, reads = 'First Quest', 'Tunic of Westfall', 0
+    C.GetQuestLogEntry = function() return title, 10 end
+    C.GetQuestLogItemDetails = function()
+        reads = reads + 1
+        return { choices = { { name = item, usable = true, index = 1 } }, rewards = {} }
+    end
+    C.GetQuestLogItemTooltipLines = function()
+        return { { text = item }, { left = 'Chest', right = 'Leather' }, { text = '10 Armor' } }
+    end
+    advisor.logCache = nil
+    local _, first = advisor:GetQuestLogMarks(3)
+    advisor:GetQuestLogMarks(3)
+    local once = reads == 1
+    title, item = 'Second Quest', 'Forest Leather Belt'
+    local _, second = advisor:GetQuestLogMarks(3)
+    C.GetQuestLogEntry, C.GetQuestLogItemDetails, C.GetQuestLogItemTooltipLines =
+        saved[1], saved[2], saved[3]
+    advisor.logCache = nil
+    return once and first.choices[1].name == 'Tunic of Westfall'
+        and second.choices[1].name == 'Forest Leather Belt'
 end)()"""))
 
 rt.execute("""
@@ -15130,6 +15157,67 @@ check("seasonal event quests are hidden by default", rt.eval("""(function()
     UnrealQuestDB.showEventQuests = false
     return shown == true
 end)()"""))
+# The Tome of Divinity (1641) is repeatable: the server's completed list never
+# holds it, so its successor 1642 is what ends the offer. 2998/3681 are one
+# exclusive group; 960 ends only once 949 is turned in.
+rt.execute("""
+function UQ_TestOffer(id, active, done)
+    local e = UnrealQuest:GetModule('QuestEligibility')
+    local oldRace, oldClass, oldLevel = e.raceBit, e.classBit, e.level
+    e.raceBit, e.classBit, e.level = 1, 2, 60
+    local history = { IsDone = function(self, q) return done[q] == true end }
+    local ok, reason = e:IsOfferable(id, active, history)
+    e.raceBit, e.classBit, e.level = oldRace, oldClass, oldLevel
+    return ok and 'offered' or reason
+end
+""")
+for label, call, expected in (
+    ("a repeatable book quest is offered before its chain", "1641, {}, {}", "offered"),
+    ("it is withdrawn while the chain is active", "1641, {[1642]=true}, {}", "withdrawn"),
+    ("it is withdrawn once the chain is done", "1641, {}, {[1642]=true}", "withdrawn"),
+    ("a breadcrumb is offered when no sibling was taken", "2998, {}, {}", "offered"),
+    ("a done sibling closes an exclusive quest", "2998, {}, {[3681]=true}", "exclusive"),
+    ("an active sibling closes an exclusive quest", "2998, {[3681]=true}, {}", "exclusive"),
+    ("a quest never closes itself", "2998, {}, {[2998]=true}", "offered"),
+    ("a done-only withdrawal ignores the active quest", "960, {[949]=true}, {[944]=true}", "offered"),
+    ("a done-only withdrawal applies after turn-in", "960, {}, {[944]=true,[949]=true}", "withdrawn"),
+    ("a battleground bracket closes its other versions", "8154, {}, {[8155]=true}", "exclusive"),
+    ("one of several required quests is not enough", "207, {}, {[203]=true}", "prerequisite"),
+    ("all required quests unlock the next", "207, {}, {[203]=true,[204]=true}", "offered"),
+    ("a predecessor group must be complete", "208, {}, {[188]=true}", "prerequisite"),
+    ("a complete predecessor group unlocks", "208, {}, {[188]=true,[193]=true,[197]=true}", "offered"),
+    ("either alternative group unlocks",
+     "2853, {}, {[2851]=true,[2852]=true}", "offered"),
+    ("any one commission unlocks scourgestones", "5402, {}, {[5405]=true}", "offered"),
+    ("scourgestones wait for a commission", "5402, {}, {}", "prerequisite"),
+    ("Zamek waits for Keeping Pace", "1191, {}, {}", "prerequisite"),
+    ("Zamek helps while Keeping Pace is active", "1191, {[1190]=true}, {}", "offered"),
+    ("Zamek stops once the schematics are taken", "1191, {[1194]=true}, {[1190]=true}", "withdrawn"),
+    ("a repeatable group ignores a done sibling", "7886, {}, {[7873]=true,[7921]=true}", "offered"),
+):
+    got = rt.eval("UQ_TestOffer(" + call + ")")
+    check(label, got == expected, str(got))
+check("a shard needs its orb quest unfinished", rt.eval("""(function()
+    local e = UnrealQuest:GetModule('QuestEligibility')
+    local race, class, level = e.raceBit, e.classBit, e.level
+    e.raceBit, e.classBit, e.level = 1, 256, 60
+    local history = { IsDone = function() return false end }
+    local open = e:IsOfferable(4962, { [1799] = true }, history)
+    local complete = e:IsOfferable(4962, { [1799] = 'complete' }, history)
+    local absent = e:IsOfferable(4962, {}, history)
+    e.raceBit, e.classBit, e.level = race, class, level
+    return open == true and complete == false and absent == false
+end)()"""))
+check("the molt variant ends only with the item in the bags", rt.eval("""(function()
+    local bags = UnrealQuest:GetModule('BagItems')
+    local old = bags.Carries
+    bags.Carries = function(self, id) return id == 10575 end
+    local with = UQ_TestOffer(4023, {}, { [3481] = true })
+    bags.Carries = function() return false end
+    local without = UQ_TestOffer(4023, {}, { [3481] = true })
+    bags.Carries = old
+    return with == 'withdrawn' and without == 'offered'
+end)()"""))
 check("an unresolvable player attribute never blanks the map", rt.eval("""(function()
     local e = UnrealQuest:GetModule('QuestEligibility')
     UQ_TEST_RACE = { nil, nil, nil }
@@ -20917,6 +21005,26 @@ check("a UIParent span change re-runs the tracker's screen guard", rt.eval("""(f
     return untouched and waited and pulled and clamped
 end)()"""))
 
+# The clock reads 0 in the loading events of a reload, then the uptime
+# (knowledge api.gettime_zero_at_entering_world).
+check("after a reload the tracker's screen guard still waits for the window", rt.eval("""(function()
+    local tracker = UnrealQuest:GetModule('TrackerFrame')
+    local clock = UQ_TEST_CLOCK
+    tracker.positionChecked, tracker.positionCheckAt = nil, nil
+    UQ_TEST_CLOCK = 0
+    tracker:CheckPositionOnScreen()
+    UQ_TEST_CLOCK = clock
+    tracker:CheckPositionOnScreen()
+    UQ_TEST_CLOCK = clock + 2
+    tracker:CheckPositionOnScreen()
+    local waited = not tracker.positionChecked
+    UQ_TEST_CLOCK = clock + 3
+    tracker:CheckPositionOnScreen()
+    local done = tracker.positionChecked == true
+    UQ_TEST_CLOCK = clock
+    return waited and done
+end)()"""))
+
 rt.execute("""
     UQ_TEST_ALLOW_STARTMOVING = false
     UnrealQuestTrackerHandle:GetScript('OnDragStart')()
@@ -24286,6 +24394,21 @@ rt.execute("""
 check("after the bounded wait the first tracked quest is the fallback", rt.eval(
     "UnrealQuestMobileTracker:IsShown() "
     "and string.find(UnrealQuestMobileTrackerRowtitle1.unrealQuestLabel.text, 'Kobold', 1, true) ~= nil"))
+check("after a reload that wait starts with the clock, not at zero", rt.eval("""(function()
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    local clock = UQ_TEST_CLOCK
+    UQ_TEST_CLOCK = 0
+    mobile.followWaitUntil = GetTime() + 12
+    local loading = mobile:IsWaitingForFollowed()
+    UQ_TEST_CLOCK = clock
+    local first = mobile:IsWaitingForFollowed()
+    UQ_TEST_CLOCK = clock + 11
+    local later = mobile:IsWaitingForFollowed()
+    UQ_TEST_CLOCK = clock + 12
+    local over = mobile:IsWaitingForFollowed()
+    UQ_TEST_CLOCK = clock
+    return loading and first and later and not over and mobile.followWaitUntil == nil
+end)()"""))
 rt.execute("""
     local mainQuest = UnrealQuest:GetModule('MainQuest')
     mainQuest.titleKey = UQ_TEST_MOBILE_MAIN[1]
@@ -25708,6 +25831,7 @@ rt.execute("""
     settings.host = nil
     settings.hostWaited = 0
     settings.page = nil
+    settings.registered, settings.shared, settings.window = nil, nil, nil
     -- The main tick loop above already ran a full resolution with no unrealUI
     -- in sight, which is exactly the standalone branch -- so its button has to
     -- be cleared too, or "unrealUI hosts the page, so we add no button" would
@@ -26472,24 +26596,53 @@ rt.execute("SlashCmdList.UNREALQUEST('config')")
 check("/uq config returns to the section the player last opened",
       rt.eval("UnrealUI.opened == 'unrealquest.mobs'"))
 
-print("settings: UnrealQuest's own window when unrealUI is absent")
+print("settings: the window the Unreal addons share when unrealUI is absent")
 rt.execute("""
     UnrealUI = nil
     local settings = UnrealQuest:GetModule('Settings')
     settings.host = nil
     settings.hostWaited = 0
     settings.page = nil
+    settings.registered = nil
+    settings.hostLayout = nil
+    settings.shared, settings.window = nil, nil
+    settings.activePageTab = 'general'
+    settings.liveSliders = {}
     settings.minimapButton = nil
     settings.minimapAnchor = nil
     setglobal('UnrealQuestMinimapButton', nil)
+    -- Built by the hosted tests above; the names must come from this window.
+    for name in pairs(_G) do
+        if type(name) == 'string' and string.find(name, '^UnrealQuestSettings') then
+            setglobal(name, nil)
+        end
+    end
     settings:OnEnable()
     UQ_TEST_TICK(0.5, 4)
 """)
 check("an absent unrealUI does not settle the host on the first tick",
       rt.eval("UnrealQuest:GetModule('Settings').host == nil"))
 rt.execute("UQ_TEST_TICK(0.5, 30)")
-check("the host falls back to the addon's own window once the poll window closes",
-      rt.eval("UnrealQuest:GetModule('Settings').host == 'standalone'"))
+check("the host falls back to the shared window once the poll window closes",
+      rt.eval("UnrealQuest:GetModule('Settings').host == 'standalone' "
+              "and UnrealQuest:GetModule('Settings').shared == UnrealSettings"))
+check("the wait is short when unrealUI is not installed and longer when it is enabled",
+      rt.eval("""(function()
+    local settings = UnrealQuest:GetModule('Settings')
+    local before = UQ_TEST_ADDONS.unrealUI
+    UQ_TEST_ADDONS.unrealUI = nil
+    local absent = settings:HostWaitSeconds()
+    UQ_TEST_RegisterAddOn('unrealUI', false, false)
+    local off = settings:HostWaitSeconds()
+    UQ_TEST_RegisterAddOn('unrealUI', true, false)
+    local on = settings:HostWaitSeconds()
+    UQ_TEST_ADDONS.unrealUI = before
+    return absent == 3 and off == 3 and on == 15
+end)()"""))
+check("nothing is put under unrealUI's name", rt.eval(
+    "getglobal('UnrealUI') == nil "
+    "and UnrealSettings.copies.unrealQuest == UnrealSettings.VERSION "
+    "and not UnrealQuest.IsLanguageFollowingUnrealUI()"))
 check("the capability records the missing host",
       rt.eval("UnrealQuest:GetCapability('unrealUISettingsHost') == 'missing'"))
 
@@ -26510,9 +26663,10 @@ check("the minimap button shows the addon logo inside the tracking ring", rt.eva
 
 rt.execute("UnrealQuestMinimapButton:GetScript('OnClick')()")
 check("clicking the minimap button opens the options window",
-      rt.eval("getglobal('UnrealQuestSettings') ~= nil and UnrealQuestSettings:IsShown()"))
+      rt.eval("getglobal('UnrealSettingsWindow') ~= nil and UnrealSettingsWindow:IsShown() "
+              "and getglobal('UnrealQuestSettings') == nil"))
 rt.execute("UnrealQuestMinimapButton:GetScript('OnClick')()")
-check("clicking it again closes the window", rt.eval("UnrealQuestSettings:IsShown() == false"))
+check("clicking it again closes the window", rt.eval("UnrealSettingsWindow:IsShown() == false"))
 
 rt.execute("SlashCmdList.UNREALQUEST('config button off')")
 check("/uq config button off hides the minimap button",
@@ -26523,92 +26677,88 @@ check("/uq config button on brings it back",
       rt.eval("UnrealQuestMinimapButton:IsShown() and UnrealQuestDB.minimapButton == true"))
 
 rt.execute("SlashCmdList.UNREALQUEST('config')")
-check("/uq config builds and shows the standalone window",
-      rt.eval("getglobal('UnrealQuestSettings') ~= nil and UnrealQuestSettings:IsShown()"))
-# 496x428 of content either way: the same builder must not be laid out twice.
-# The window is 512 tall, not 520: 428 content + 46 footer + a 38 header (the
-# logo and wordmark only). The content box is unchanged.
-check("the standalone window's content box matches unrealUI's",
-      rt.eval("UnrealQuestSettings:GetWidth() == 520 and UnrealQuestSettings:GetHeight() == 512"),
-      f"{rt.eval('UnrealQuestSettings:GetWidth()')}x{rt.eval('UnrealQuestSettings:GetHeight()')}")
-check("the standalone title places the addon logo before its wordmark", rt.eval("""(function()
-    local logo = UnrealQuestSettings.unrealQuestTitleLogo
-    local title = UnrealQuestSettings.unrealQuestTitle
-    return logo ~= nil and title ~= nil
-        and logo:GetTexture()
-            == 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Settings\\\\uQ_logo'
-        and logo:GetWidth() == 26 and logo:GetHeight() == 26
-        and title.point[2] == logo and title.point[3] == 'RIGHT'
+check("/uq config shows the shared window",
+      rt.eval("UnrealSettings.IsShown() and UnrealSettingsWindow:IsShown()"))
+check("the list holds UnrealQuest's four pages with General selected", rt.eval("""(function()
+    local lib = UnrealSettings
+    local group = lib.FindGroup('unrealquest')
+    return table.getn(lib.groups) == 1 and table.getn(group.pages) == 4
+        and group.pages[1].label == UnrealQuest.L('SETTINGS_TAB_GENERAL')
+        and group.pages[4].label == UnrealQuest.L('SETTINGS_TAB_IMPORT')
+        and lib.ActivePage() == 'unrealquest.general'
+        and group.pages[2].frame == nil
+        and group.icon == 'Interface\\\\AddOns\\\\unrealQuest\\\\media\\\\Textures\\\\Settings\\\\uQ_logo'
 end)()"""))
-check("the same builder runs against our own content frame",
-      rt.eval("table.getn(UnrealQuestSettingsContent.regions) >= 3"))
-check("standalone imports the uUI slider's composite contract",
-      rt.eval("UnrealQuest:GetModule('Settings').liveSliders[1].control.uuiParts ~= nil "
-              "and table.getn(UnrealQuest:GetModule('Settings').liveSliders[1].control.uuiParts) > 0"))
-check("the standalone world-map-dot slider keeps the requested bounds",
-      rt.eval("""(function()
-    local entry = UnrealQuest:GetModule('Settings').liveSliders[3]
-    return entry ~= nil and entry.key == 'mapObjectiveDotScale'
-        and entry.control.min == 50 and entry.control.max == 150
+check("the shared window has no tab strip and keeps World map on General",
+      rt.eval("getglobal('UnrealQuestSettingsGeneralTab') == nil "
+              "and getglobal('UnrealQuestSettingsWorldMapTab') == nil "
+              "and getglobal('UnrealQuestSettingsMapObjectiveDots') ~= nil"))
+check("the page is made of the shared window's own controls",
+      rt.eval("UnrealQuest:GetModule('Settings').liveSliders[1].control.readout ~= nil "
+              "and getglobal('UnrealQuestSettingsMapObjectiveDots') ~= nil"))
+check("the two dot sliders keep the requested bounds", rt.eval("""(function()
+    local live = UnrealQuest:GetModule('Settings').liveSliders
+    if live[3].key ~= 'mapObjectiveDotScale' or live[4].key ~= 'minimapObjectiveDotScale' then return false end
+    for index = 3, 4 do
+        local control = live[index].control
+        local kept = control.current
+        control.SetValue(0)
+        local low = control.current
+        control.SetValue(500)
+        local high = control.current
+        control.SetValue(kept)
+        if low ~= 50 or high ~= 150 then return false end
+    end
+    return true
 end)()"""))
-check("the standalone minimap-dot slider keeps the requested bounds",
-      rt.eval("""(function()
-    local entry = UnrealQuest:GetModule('Settings').liveSliders[4]
-    return entry ~= nil and entry.key == 'minimapObjectiveDotScale'
-        and entry.control.min == 50 and entry.control.max == 150
-end)()"""))
-# Same builder, so the same controls, opened on the stored values.
-check("the same two style checkboxes are built in the standalone window",
-      rt.eval("getglobal('UnrealQuestSettingsMapObjectiveDots') ~= nil "
-              "and UnrealQuestSettingsMapObjectiveDots.label ~= nil "
-              "and UnrealQuestSettingsMapObjectiveAreas.label ~= nil"))
 rt.execute("""
+    -- What a shared checkbox draws, and a click on its row.
+    function UQ_TEST_BOX(name)
+        for _, control in ipairs(UnrealSettings.FindPage(UnrealSettings.ActivePage()).widgets) do
+            if type(control) == 'table' and control.box and control.box == getglobal(name) then return control end
+        end
+    end
     UnrealQuestDB.mapObjectiveDots = false
     UnrealQuestDB.mapObjectiveAreas = true
-    UnrealQuest:GetModule('Settings').page.refresh()
+    UnrealSettings.Refresh()
 """)
-check("they open on the stored values", rt.eval("""(function()
-    local Client = UnrealQuest.Client
-    return Client.GetSettingsCheckbox(UnrealQuestSettingsMapObjectiveDots) == false
-        and Client.GetSettingsCheckbox(UnrealQuestSettingsMapObjectiveAreas) == true
+check("the two style checkboxes open on the stored values", rt.eval("""(function()
+    return UQ_TEST_BOX('UnrealQuestSettingsMapObjectiveDots').value == false
+        and UQ_TEST_BOX('UnrealQuestSettingsMapObjectiveAreas').value == true
 end)()"""))
 rt.execute("UnrealQuestSettingsMapObjectiveDots:GetScript('OnClick')()")
 check("both can be ticked at once", rt.eval("""(function()
-    local Client = UnrealQuest.Client
     return UnrealQuestDB.mapObjectiveDots == true and UnrealQuestDB.mapObjectiveAreas == true
-        and Client.GetSettingsCheckbox(UnrealQuestSettingsMapObjectiveDots) == true
-        and Client.GetSettingsCheckbox(UnrealQuestSettingsMapObjectiveAreas) == true
+        and UQ_TEST_BOX('UnrealQuestSettingsMapObjectiveDots').value == true
+        and UQ_TEST_BOX('UnrealQuestSettingsMapObjectiveAreas').value == true
 end)()"""))
 rt.execute("UnrealQuestSettingsMapObjectiveAreas:GetScript('OnClick')()")
 check("unticking Areas greys out Show all areas", rt.eval("""(function()
     return UnrealQuestDB.mapObjectiveAreas == false
-        and UnrealQuestSettingsMapShowAllAreas.mouseEnabled == false
+        and UQ_TEST_BOX('UnrealQuestSettingsMapShowAllAreas').enabled == false
 end)()"""))
 rt.execute("""
     UnrealQuestDB.mapObjectiveDots = true
     UnrealQuestDB.mapObjectiveAreas = false
-    UnrealQuest:GetModule('Settings').page.refresh()
+    UnrealSettings.Refresh()
 """)
 
 rt.execute("""
     local slider = UnrealQuest:GetModule('Settings').liveSliders[1].control
-    slider.thumb:GetScript('OnDragStart')()
-    slider.thumb.dragLeft = slider.track:GetLeft()
-        + (slider.track:GetWidth() - slider.thumb:GetWidth()) * 0.75
+    -- The forward arrow, one step a click.
+    for _ = 1, 100 do
+        if slider.current < 75 then slider.uuiParts[4]:GetScript('OnClick')() end
+    end
     UQ_TEST_TICK(0.05, 1)
 """)
-check("moving the standalone slider changes the saved opacity before release",
+check("moving the slider changes the saved opacity at once",
       rt.eval("UnrealQuestDB.trackerBackgroundOpacity == 75"))
-check("moving the standalone slider changes only the tracker background in real time",
+check("moving the slider changes only the tracker background in real time",
       rt.eval("UnrealQuestTracker.unrealQuestBackground.vertex[4] == 0.75 "
               "and UnrealQuestTracker:GetAlpha() == 1"))
 check("the map tracker keeps its fixed 40% background whatever the slider says",
       rt.eval("UnrealQuestMapTracker.unrealQuestBackground.vertex[4] == 0.4 "
               "and UnrealQuestMapTracker.unrealQuestFollowingOpacity == 40"))
-rt.execute("""
-    local slider = UnrealQuest:GetModule('Settings').liveSliders[1].control
-    slider.thumb:GetScript('OnDragStop')()
-""")
 rt.execute("""
     local entry = UnrealQuest:GetModule('Settings').liveSliders[2]
     entry.control.current = 200
@@ -26618,7 +26768,7 @@ check("moving the alert-range slider stores the new distance",
       rt.eval("UnrealQuestDB.rareAlertRange == 200"))
 rt.execute("""
     UnrealQuest:GetModule('Config'):Set('rareAlertRange', 120)
-    UnrealQuest:GetModule('Settings').page.refresh()
+    UnrealSettings.Refresh()
     local entry = UnrealQuest:GetModule('Settings').liveSliders[3]
     local pins = UnrealQuest:GetModule('WorldMapPins')
     pins.areaVisibleCount = 1
@@ -26626,7 +26776,7 @@ rt.execute("""
     entry.control.current = 50
     UnrealQuest:GetModule('Settings'):RefreshLiveSliders()
 """)
-check("the standalone world-map-dot slider resizes existing dots live",
+check("the world-map-dot slider resizes existing dots live",
       rt.eval("UnrealQuestDB.mapObjectiveDotScale == 50 "
               "and UnrealQuest:GetModule('WorldMapPins').areaPool[1].width == 4.5"))
 rt.execute("""
@@ -26634,50 +26784,135 @@ rt.execute("""
     entry.control.current = 50
     UQ_TEST_TICK(0.05, 1)
 """)
-check("the standalone minimap-dot slider resizes existing dots live",
+check("the minimap-dot slider resizes existing dots live",
       rt.eval("UnrealQuestDB.minimapObjectiveDotScale == 50 "
               "and UnrealQuest:GetModule('MinimapPins').objectivePool[1].width == 5.4"))
 
-# The drag is the tracker's measured five-factor recipe, not a new one.
-rt.execute("UnrealQuestSettingsHandle:GetScript('OnDragStart')()")
-check("the settings drag applies SetMovable immediately before the drag",
-      rt.eval("UnrealQuestSettings:IsMovable()"))
-check("the settings drag runs the warm-up pair, then the real StartMoving",
-      rt.eval("UnrealQuestSettings.startMovingCalls == 2 and UnrealQuestSettings.stopMovingCalls == 1"),
-      str(rt.eval("UnrealQuestSettings.startMovingCalls")))
-rt.execute("""
-    UnrealQuestSettings:SetPoint('CENTER', UIParent, 'CENTER', 40, -60)
-    UnrealQuestSettingsHandle:GetScript('OnDragStop')()
-""")
-check("the dropped position is captured UIParent-relative, from the window's edges",
-      rt.eval("UnrealQuestDB.settingsPoint == 'CENTER' and UnrealQuestDB.settingsX == 40 "
-              "and UnrealQuestDB.settingsY == -60"),
-      str(rt.eval("UnrealQuestDB.settingsY")))
 check("no backslash-bearing value reaches the saved settings",
-      rt.eval("string.find(tostring(UnrealQuestDB.settingsPoint), '\\\\', 1, true) == nil"))
+      rt.eval("string.find(tostring((UnrealQuestDB.settingsWindow or {}).point), '\\\\', 1, true) == nil"))
 
 rt.execute("SlashCmdList.UNREALQUEST('config')")
-check("/uq config closes the standalone window again",
-      rt.eval("UnrealQuestSettings:IsShown() == false"))
-check("closing hides the page's own regions, not just the window", rt.eval("""(function()
-    local function Hidden(region)
-        if region.uuiParts then
-            for _, part in ipairs(region.uuiParts) do
-                if not Hidden(part) then return false end
-            end
-            return true
-        end
-        return not region:IsShown()
+check("/uq config closes the shared window again",
+      rt.eval("UnrealSettingsWindow:IsShown() == false and not UnrealSettings.IsShown()"))
+
+print("settings: the other Unreal addons in the shared window")
+rt.execute("""
+    UQ_TEST_HUB = { builds = 0, refreshes = 0, checked = nil, slid = nil, picked = nil }
+    local ui = UnrealSettings
+    -- Homefront before Map: the list keeps its own order.
+    ui.RegisterSettingsGroup('homefront', 'Homefront', { defaultPage = 'homefront.general' })
+    ui.RegisterSettingsTab('homefront.general', 'Language', function(content)
+        local radio = ui.CreateRadioGroup(content, { width = 200,
+            items = { { value = 'a', text = 'A' }, { value = 'b', text = 'B' } }, value = 'a',
+            onChange = function(value) UQ_TEST_HUB.picked = value end })
+        radio.SetPoint('TOPLEFT', content, 'TOPLEFT', 0, -30)
+        UQ_TEST_HUB.radio = radio
+        return { radio }
+    end, { parent = 'homefront' })
+    ui.RegisterSettingsGroup('unrealmap', 'Unreal Map', { defaultPage = 'unrealmap.general' })
+    ui.RegisterSettingsTab('unrealmap.general', 'General', function(content)
+        UQ_TEST_HUB.builds = UQ_TEST_HUB.builds + 1
+        local header = ui.CreateSectionHeader(content, { text = 'Heading', width = 460, y = -4 })
+        local box = ui.CreateCheckbox(content, { name = 'UQTestHubBox', text = 'Box',
+            textWidth = 400, value = true, rowHover = true,
+            onChange = function(value) UQ_TEST_HUB.checked = value end })
+        box.SetPoint('TOPLEFT', content, 'TOPLEFT', 0, -30)
+        local slider = ui.CreateSlider(content, { name = 'UQTestHubSlider', text = 'Slide',
+            width = 220, min = 0, max = 100, step = 5, value = 50,
+            onChange = function(value) UQ_TEST_HUB.slid = value end })
+        slider.SetPoint('TOPLEFT', content, 'TOPLEFT', 0, -90)
+        local drop = ui.CreateDropdown(content, { name = 'UQTestHubDrop', width = 220,
+            items = { { value = 1, text = 'One' }, { value = 2, text = 'Two' } }, value = 2 })
+        drop.SetPoint('TOPLEFT', content, 'TOPLEFT', 240, -90)
+        local label = ui.CreateSettingsLabel(content, {})
+        label:SetPoint('TOPLEFT', content, 'TOPLEFT', 0, -120)
+        local button = ui.CreateButton(content, { text = 'Go', width = 120, height = 22,
+            onClick = function() UQ_TEST_HUB.clicked = true end })
+        button:SetPoint('TOPLEFT', content, 'TOPLEFT', 0, -150)
+        UQ_TEST_HUB.box, UQ_TEST_HUB.slider = box, slider
+        UQ_TEST_HUB.drop, UQ_TEST_HUB.button = drop, button
+        return { header, box, slider, drop, label, button },
+            function() UQ_TEST_HUB.refreshes = UQ_TEST_HUB.refreshes + 1 end
+    end, { parent = 'unrealmap', after = 'unrealmap' })
+    ui.RegisterSettingsTab('broken', 'Broken', function() error('sibling error') end)
+""")
+check("the shared window lists the other addons in unrealUI's order", rt.eval("""(function()
+    local names = ''
+    for _, group in ipairs(UnrealSettings.groups) do
+        names = names .. group.id .. ' '
     end
-    for _, region in ipairs(UnrealQuest:GetModule('Settings').page.widgets) do
-        if not Hidden(region) then return false end
-    end
-    return true
+    return string.find(names, '^unrealquest unrealmap homefront ') ~= nil
 end)()"""))
-# A composite's extra regions are not in the widget list; missing them would
-# leave a checkbox's label floating over a closed window.
-check("closing also hides a composite control's label",
-      rt.eval("UnrealQuestSettingsMapObjectiveDots.label:IsShown() == false"))
+check("an id already in use keeps its first page", rt.eval("""(function()
+    local lib = UnrealSettings
+    local group, page = lib.FindGroup('unrealmap'), lib.FindPage('broken')
+    return lib.RegisterSettingsGroup('unrealmap', 'Again') == group
+        and lib.RegisterSettingsTab('broken', 'Again', function() end) == page
+        and page.label == 'Broken'
+end)()"""))
+rt.execute("UQ_TEST_HUB.opened = UnrealSettings.OpenSettingsPage('unrealmap')")
+check("another addon's page opens in the window by its group, built once", rt.eval("""(function()
+    return UQ_TEST_HUB.opened == true and UnrealSettingsWindow:IsShown()
+        and UnrealSettings.ActivePage() == 'unrealmap.general'
+        and UQ_TEST_HUB.builds == 1 and UQ_TEST_HUB.refreshes >= 1
+        and UQTestHubBox:IsShown() and UQ_TEST_HUB.box.label:IsShown()
+end)()"""))
+check("switching to it hides the UnrealQuest page",
+      rt.eval("not UnrealSettings.FindPage('unrealquest.general').frame:IsShown() "
+              "or not UnrealQuestSettingsMapObjectiveDots:IsShown()"))
+rt.execute("""
+    UQTestHubBoxRow:GetScript('OnClick')()
+    UQ_TEST_HUB.button:GetScript('OnClick')()
+""")
+check("its checkbox and button reach its own callbacks",
+      rt.eval("UQ_TEST_HUB.checked == false and UQ_TEST_HUB.clicked == true "
+              "and UQ_TEST_HUB.drop.value == 2"))
+rt.execute("""
+    UQ_TEST_HUB.slider.uuiParts[4]:GetScript('OnClick')()
+    UQ_TEST_HUB.stepped = UQ_TEST_HUB.slider.current
+    UQ_TEST_TICK(0.05, 1)
+""")
+check("a slider arrow moves one step and reports it to the addon",
+      rt.eval("UQ_TEST_HUB.stepped == 55 and UQ_TEST_HUB.slid == 55"),
+      str(rt.eval("tostring(UQ_TEST_HUB.stepped) .. '/' .. tostring(UQ_TEST_HUB.slid)")))
+rt.execute("""
+    UQ_TEST_HUB.slid = nil
+    UQ_TEST_HUB.slider.SetValue(20)
+    UQ_TEST_TICK(0.05, 1)
+""")
+check("setting a slider from its own addon is not reported back",
+      rt.eval("UQ_TEST_HUB.slider.current == 20 and UQ_TEST_HUB.slid == nil"))
+rt.execute("""
+    UnrealSettings.OpenSettingsPage('homefront')
+    UQ_TEST_HUB.radio.uuiParts[2].row:GetScript('OnClick')()
+""")
+check("a radio group keeps one choice and reports it", rt.eval("""(function()
+    return UQ_TEST_HUB.picked == 'b' and UQ_TEST_HUB.radio.uuiParts[1].value == false
+        and UQ_TEST_HUB.radio.uuiParts[2].value == true
+end)()"""))
+check("a page that fails to build is reported and leaves the window working", rt.eval("""(function()
+    local report, reported = UnrealSettings.ReportError, nil
+    local before = geterrorhandler
+    geterrorhandler = function() return function(text) reported = text end end
+    UnrealSettings.OpenSettingsPage('broken')
+    geterrorhandler = before
+    return reported ~= nil and string.find(reported, 'sibling error', 1, true) ~= nil
+        and UnrealSettingsWindow:IsShown() and UnrealSettings.OpenSettingsPage('unrealmap') == true
+        and UQ_TEST_HUB.builds == 1
+end)()"""))
+rt.execute("UnrealSettings.OpenSettings()")
+check("the window closes through its own call as well",
+      rt.eval("not UnrealSettingsWindow:IsShown() and not UnrealSettings.IsShown()"))
+rt.execute("SlashCmdList.UNREALQUEST('config')")
+check("/uq config still opens UnrealQuest's own last page",
+      rt.eval("UnrealSettings.ActivePage() == 'unrealquest.general'"))
+rt.execute("""
+    UnrealSettings.OpenSettingsPage('unrealquest.dialogue')
+    UnrealSettings.OpenSettingsPage('unrealquest.mobs')
+    UnrealSettings.OpenSettingsPage('unrealquest.import')
+""")
+check("each page opened reports itself as the last one", rt.eval(
+    "UnrealSettings.ActivePage() == 'unrealquest.import'"))
 
 # pfQuest history import -------------------------------------------------------
 #
@@ -26957,7 +27192,7 @@ check("the options page carries the completed-quest import button",
 
 def status_line_contains(fragment):
     return rt.eval("""(function()
-    for _, region in ipairs(UnrealQuestSettingsContent.regions) do
+    for _, region in ipairs(UnrealSettings.FindPage('unrealquest.import').frame.regions) do
         if region.text and string.find(region.text, '%s', 1, true) then
             return true
         end
@@ -26970,7 +27205,7 @@ def import_label():
     return rt.eval("UnrealQuestSettingsCompletedQuestImport.unrealQuestLabel.text")
 
 
-rt.execute("UnrealQuest:GetModule('Settings').page.refresh()")
+rt.execute("UnrealSettings.Refresh()")
 check("without the server query the Import page says so",
       status_line_contains("cannot ask the server for completed quests")
       and rt.eval("UnrealQuest.capabilities.completedQuestHistory.state == 'missing'"))
@@ -26996,7 +27231,7 @@ rt.execute("""
     UnrealQuest.Client.ForgetSymbol('GetQuestsCompleted')
     UnrealQuest:GetModule('QuestHistory'):MarkDone(7)
     UQ_TEST_QQ_LIST = {47, 54, 61, 85, 7, 999999}
-    UnrealQuest:GetModule('Settings').page.refresh()
+    UnrealSettings.Refresh()
 """)
 check("with the query available the page offers an import",
       import_label() == "Import completed quests"
@@ -28307,19 +28542,52 @@ end)()"""))
 check("the dropdown face is the settings-UI bed, not a flat button", rt.eval(
     "getglobal('UnrealQuestSettingsLanguageMenu') ~= nil "
     "and UnrealQuestSettingsLanguage.unrealQuestLabel ~= nil"))
-check("World map has its own tab beside it in the standalone window", rt.eval(
-    "getglobal('UnrealQuestSettingsWorldMapTab') ~= nil"))
-check("the five tabs fit the page width", rt.eval("""(function()
+# The tabbed window, used when the shared one refuses the page. Built here,
+# then put away.
+check("without the shared window the five tabs still fit their own", rt.eval("""(function()
+    local settings = UnrealQuest:GetModule('Settings')
+    local kept = { shared = settings.shared, window = settings.window, sliders = settings.liveSliders,
+        tab = settings.activePageTab, handle = settings.handle, open = UnrealSettings.OpenSettingsPage }
+    settings.window, settings.page = nil, nil
+    UnrealSettings.OpenSettingsPage = function() return false end
+    local opened = settings:Open()
+    UnrealSettings.OpenSettingsPage = kept.open
     local last = UnrealQuestSettingsImportTab
-    local point = last and last.point
-    return point ~= nil and point[4] + last:GetWidth() <= 484
+    local ok = opened and getglobal('UnrealQuestSettingsWorldMapTab') ~= nil
+        and settings.window:GetWidth() == 520 and settings.window:GetHeight() == 512
+        and last.point[4] + last:GetWidth() <= 484
+    settings:Close()
+    settings.shared, settings.window, settings.page = kept.shared, kept.window, nil
+    settings.liveSliders, settings.activePageTab = kept.sliders, kept.tab
+    settings.handle = kept.handle
+    return ok and true or false
 end)()"""))
-# A frame here keeps only its LAST SetPoint, which for the handle is the
-# TOPRIGHT edge: with no flag row, it runs the full header.
-check("the drag handle spans the whole header", rt.eval(
-    "UnrealQuestSettingsHandle.point[1] == 'TOPRIGHT' "
-    "and UnrealQuestSettingsHandle.point[4] == 0"),
-    str(rt.eval("UnrealQuestSettingsHandle.point[4]")))
+# The copy of another Unreal addon serves as well: whichever loaded first.
+check("a shared settings window that is already there hosts UnrealQuest", rt.eval("""(function()
+    local settings = UnrealQuest:GetModule('Settings')
+    local kept = { window = settings.window, lib = UnrealSettings, shared = settings.shared,
+        host = settings.host, registered = settings.registered }
+    local lib = { pages = {}, shown = false }
+    lib.RegisterSettingsGroup = function(id) lib.group = id return {} end
+    lib.RegisterSettingsTab = function(id) table.insert(lib.pages, id) return {} end
+    lib.RegisterTouchCategory = function(id, provider) lib.touchId, lib.provider = id, provider end
+    lib.OpenSettingsPage = function(id) lib.opened, lib.shown = id, true return true end
+    lib.CloseSettings = function() lib.shown = false end
+    lib.IsShown = function() return lib.shown end
+    UnrealSettings = lib
+    settings.shared, settings.host, settings.registered, settings.window = nil, nil, nil, nil
+    settings:Toggle()
+    local opened = lib.shown and lib.opened == settings:LastPageId()
+    settings:Toggle()
+    local touch = lib.provider()
+    local ok = opened and not lib.shown and settings.shared == lib and getglobal('UnrealUI') == nil
+        and lib.group == 'unrealquest' and table.getn(lib.pages) == 4
+        and lib.touchId == 'unrealquest' and table.getn(touch.pages) == 4
+    UnrealSettings = kept.lib
+    settings.shared, settings.host = kept.shared, kept.host
+    settings.registered, settings.window = kept.registered, kept.window
+    return ok and true or false
+end)()"""))
 check("English is the resolved default with no unrealUI present", rt.eval(
     "UnrealQuest.GetLanguage() == 'enUS' "
     "and UnrealQuest.IsLanguageFollowingUnrealUI() == false"))

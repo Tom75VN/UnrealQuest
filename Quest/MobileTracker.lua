@@ -290,6 +290,12 @@ function MobileTracker:IsWaitingForFollowed()
         return false
     end
     local now = Client.Now()
+    -- Set while a reload loads, when the clock reads 0 (knowledge
+    -- api.gettime_zero_at_entering_world): the wait starts now.
+    if now and untilTime <= FOLLOW_WAIT then
+        untilTime = now + FOLLOW_WAIT
+        self.followWaitUntil = untilTime
+    end
     if not now or now >= untilTime or not UQ:IsFeatureEnabled("mainQuestWaypoint") then
         self.followWaitUntil = nil
         return false

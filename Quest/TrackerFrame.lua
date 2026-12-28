@@ -2842,8 +2842,10 @@ function TrackerFrame:CheckPositionOnScreen()
     if self.positionChecked or self.dragging or self.resizeStartX or self.hostAnchor then
         return
     end
+    -- The clock reads 0 while a reload loads (knowledge
+    -- api.gettime_zero_at_entering_world): a delay started then is over at once.
     local now = Client.Now()
-    if not now then
+    if not now or now <= 0 then
         return
     end
     if not self.positionCheckAt then

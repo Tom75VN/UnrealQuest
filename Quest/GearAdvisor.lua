@@ -704,7 +704,8 @@ end
 -- of { name, usable, index }): the Quest Log, the mobile journal and the
 -- dialogue's progress page. The same evaluation as the quest-giver window,
 -- with the tooltips read through SetQuestLogItem. Cached per entry; the item
--- list is re-read at most every LOG_READ_INTERVAL while the result is complete.
+-- list is re-read at most every LOG_READ_INTERVAL while the result is complete,
+-- and at once when a quest leaving the log moved another one to this entry.
 local LOG_READ_INTERVAL = 1
 
 function GearAdvisor:GetQuestLogMarks(questIndex)
@@ -713,8 +714,9 @@ function GearAdvisor:GetQuestLogMarks(questIndex)
     end
     self.logCache = self.logCache or {}
     local now = Client.Now() or 0
+    local title = Client.GetQuestLogEntry(questIndex)
     local cache = self.logCache[questIndex]
-    if cache and not cache.incomplete and cache.readAt
+    if cache and not cache.incomplete and cache.readAt and cache.title == title
         and now - cache.readAt < LOG_READ_INTERVAL then
         return cache.marks, cache.items
     end
@@ -736,7 +738,7 @@ function GearAdvisor:GetQuestLogMarks(questIndex)
     elseif cache.incomplete then
         cache.incomplete = cache.incomplete + 1
     end
-    cache.readAt = now
+    cache.readAt, cache.title = now, title
     return cache.marks, cache.items
 end
 

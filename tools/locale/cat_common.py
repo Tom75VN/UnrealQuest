@@ -30,10 +30,10 @@ STRINGS.update({
     "喜欢吗？",
 ),
 "SUPPORT_POPUP_MESSAGE": (
-    "Give a like to this addon from the launcher",
-    "Mettez un like a cet addon depuis le launcher",
-    "Поставьте лайк этому аддону в лаунчере",
-    "请在启动器中为此插件点赞",
+    "Press the heart on its page to add your like.",
+    "Appuyez sur le coeur de sa page pour mettre votre like.",
+    "Нажмите на сердечко на его странице, чтобы поставить лайк.",
+    "请在插件页面点击爱心来点赞。",
 ),
 "SUPPORT_POPUP_THANKS": (
     "THANKS FOR YOUR SUPPORT!",
@@ -1122,6 +1122,40 @@ STRINGS.update({
 
 # --- settings page -----------------------------------------------------------
 STRINGS.update({
+# The rows of the touch settings window (Core/SettingsTouch.lua).
+"SETTINGS_TOUCH_TRACKER": ("Quest tracker", "Suivi des quêtes", "Список заданий", "任务追踪"),
+"SETTINGS_TOUCH_COMPACT_NOTE": (
+    "Your followed quest only. Off: every quest of the zone, with scrolling.",
+    "La quête suivie seule. Non : toutes les quêtes de la zone, à faire défiler.",
+    "Только отслеживаемое задание. Выкл.: все задания зоны с прокруткой.",
+    "仅显示正在跟随的任务。关闭后滚动显示本区域所有任务。",
+),
+"SETTINGS_TOUCH_RARE": (
+    "Rare alert", "Alerte de rares", "Оповещение о редких существах", "稀有提醒"),
+"SETTINGS_TOUCH_AREAS_NOTE": (
+    "Quest objectives drawn as areas on the world map.",
+    "Objectifs de quête affichés en zones sur la carte du monde.",
+    "Цели заданий показаны областями на карте мира.",
+    "在世界地图上以区域显示任务目标。",
+),
+"SETTINGS_TOUCH_DOTS_NOTE": (
+    "Quest objectives drawn as dots on the world map.",
+    "Objectifs de quête affichés en points sur la carte du monde.",
+    "Цели заданий показаны точками на карте мира.",
+    "在世界地图上以圆点显示任务目标。",
+),
+"SETTINGS_TOUCH_MINIMAP": ("Minimap", "Minicarte", "Мини-карта", "小地图"),
+"SETTINGS_TOUCH_MARKERS": (
+    "Navigator and icons", "Navigateur et icônes", "Навигатор и значки", "导航与图标"),
+"SETTINGS_TOUCH_QUESTS": (
+    "Quests and sharing", "Quêtes et partage", "Задания и объявления", "任务与通报"),
+"SETTINGS_TOUCH_IMPORT": ("Import", "Importer", "Импорт", "导入"),
+"SETTINGS_TOUCH_ZONES": (
+    "Matching zones", "Zones correspondantes", "Подходящие зоны", "匹配的区域"),
+"SETTINGS_TOUCH_PAGE": (
+    "Page %s / %s", "Page %s / %s", "Страница %s / %s", "第 %s 页 / 共 %s 页"),
+"SETTINGS_TOUCH_TYPE_HINT": (
+    "Tap to type", "Touchez pour écrire", "Нажмите для ввода", "点击输入"),
 "SETTINGS_TAB_GENERAL": ("General", "General", "Общие", "常规"),
 "SETTINGS_TAB_DIALOGUE": (
     u"Quest dialogue", u"Dialogue de quete", u"Диалог заданий", u"任务对话"),

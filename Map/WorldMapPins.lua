@@ -5650,19 +5650,7 @@ function WorldMapPins:Refresh()
 
     -- Built once per refresh and reused by the giver pass below: a quest
     -- already in the player's log is never also "still to take".
-    local activeQuestIds = {}
-    while questIndex <= questTotal do
-        local activeQuest = quests[questIndex]
-        local activeIds = GetQuestMapIds(activeQuest)
-        local activeIdIndex = 1
-        local activeIdTotal = table.getn(activeIds)
-        while activeIdIndex <= activeIdTotal do
-            activeQuestIds[activeIds[activeIdIndex]] = true
-            activeIdIndex = activeIdIndex + 1
-        end
-        questIndex = questIndex + 1
-    end
-    questIndex = 1
+    local activeQuestIds = self:BuildActiveQuestIds(quests)
 
     -- A hidden quest stays fully active (activeQuestIds above is unaffected,
     -- so its giver never reappears as "still to take"); only its own area
@@ -6156,7 +6144,8 @@ function WorldMapPins:IsResolvedQuest(quest)
 end
 
 -- Quest IDs already in the player's log, which is what makes a giver's quest
--- "taken" rather than "still to take".
+-- "taken" rather than "still to take". The value is "complete" for a quest
+-- ready to hand in, true otherwise.
 function WorldMapPins:BuildActiveQuestIds(quests)
     local active = {}
     local index = 1
@@ -6167,7 +6156,7 @@ function WorldMapPins:BuildActiveQuestIds(quests)
         local idIndex = 1
         local idTotal = table.getn(ids)
         while idIndex <= idTotal do
-            active[ids[idIndex]] = true
+            active[ids[idIndex]] = quest.isComplete == 1 and "complete" or true
             idIndex = idIndex + 1
         end
         index = index + 1
