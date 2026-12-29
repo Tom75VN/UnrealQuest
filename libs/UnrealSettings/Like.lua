@@ -55,9 +55,11 @@ local TEXT = {
 -- mobile client are half as large again.
 local DESKTOP = {
   width = 368, title = -38, question = -60, line = 16, buttonWidth = 164, buttonHeight = 34,
+  close = 20,
 }
 local TOUCH = {
   width = 420, title = -35, question = -62, line = 22, buttonWidth = 388, buttonHeight = 40, stacked = true,
+  close = 36,
 }
 local BAND, INSET, MARGIN, SPACE, TEXT_X, ROW = 88, 8, 16, 8, 92, 52
 
@@ -197,12 +199,15 @@ local function Build(id, addon)
   panel:SetHeight(top + below + size.buttonHeight + MARGIN)
   draw.Metal(panel)
 
+  local function Close()
+    panel:Hide()
+    Place()
+  end
   local function Button(key, onClick)
     local button = lib.CreateButton(panel, {
       name = name .. key, width = size.buttonWidth, height = size.buttonHeight,
       onClick = function()
-        panel:Hide()
-        Place()
+        Close()
         onClick()
       end,
     })
@@ -222,6 +227,8 @@ local function Build(id, addon)
   arrow:SetWidth(16)
   arrow:SetHeight(16)
   arrow:SetPoint("RIGHT", like, "RIGHT", -8, 0)
+  -- No answer: asked again at a later login.
+  draw.CloseButton(panel, name .. "Close", size.close, Close)
   return panel
 end
 

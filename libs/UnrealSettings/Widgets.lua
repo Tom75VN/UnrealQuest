@@ -27,7 +27,7 @@
 -- To change it: raise VERSION, then bring every copy up to date.
 
 local FOLDER = "unrealQuest"
-local VERSION = 4
+local VERSION = 5
 
 if type(UnrealSettings) ~= "table" then UnrealSettings = {} end
 local lib = UnrealSettings
@@ -1118,8 +1118,34 @@ local function Header(panel, width, height, inset, emblem, x, y, layer)
   end
 end
 
+-- The red X in the top right corner of the update and like windows.
+local function CloseButton(panel, name, size, onClick)
+  local sheet = SHEET.close
+  local normal, pushed, lit = { 40, 74, 2, 40 }, { 40, 74, 82, 120 }, { 116, 150, 2, 40 }
+  local button = Frame("Button", name, panel)
+  button:SetWidth(size)
+  button:SetHeight(size)
+  button:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -8, -8)
+  button:EnableMouse(true)
+  local face, glow = Piece(button, "ARTWORK", sheet, normal), Piece(button, "OVERLAY", sheet, lit)
+  face:SetAllPoints(button)
+  glow:SetAllPoints(button)
+  glow:SetBlendMode("ADD")
+  glow:Hide()
+  button:SetScript("OnEnter", function() glow:Show() end)
+  button:SetScript("OnLeave", function()
+    glow:Hide()
+    SetCell(face, sheet, normal)
+  end)
+  button:SetScript("OnMouseDown", function() SetCell(face, sheet, pushed) end)
+  button:SetScript("OnMouseUp", function() SetCell(face, sheet, normal) end)
+  button:SetScript("OnClick", onClick)
+  button.uuiPadClose = true -- unrealUI: the controller's B presses it
+  return button
+end
+
 lib.draw = {
   COLOR = COLOR, Read = Read, Number = Number, Show = Show, Frame = Frame, SetCell = SetCell,
   Piece = Piece, Fill = Fill, Label = Label, AttachDrag = AttachDrag, Metal = Metal,
-  Wrap = Wrap, Picture = Picture, Header = Header,
+  Wrap = Wrap, Picture = Picture, Header = Header, CloseButton = CloseButton,
 }

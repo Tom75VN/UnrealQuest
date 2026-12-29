@@ -35956,6 +35956,7 @@ Support.LAYOUT = {
     LINE = 16,
     BUTTON_HEIGHT = 34,
     BUTTON_WIDTH = 164,
+    CLOSE = 20,
 }
 Support.MOBILE = {
     WIDTH = 420,
@@ -35965,6 +35966,7 @@ Support.MOBILE = {
     BUTTON_HEIGHT = 40,
     BUTTON_WIDTH = 388,
     STACKED = true,
+    CLOSE = 36,
 }
 Support.POPUP = {
     BAND = 88,
@@ -36464,8 +36466,8 @@ end
 
 -- spec: { title, question, message, thanks, leftText, rightText, onLeft(),
 -- onRight() }: two buttons on one row (stacked on mobile, left on top), each
--- closes the popup before its callback. Returns the popup, hidden. `name` must
--- not contain "-".
+-- closes the popup before its callback. The corner X only closes it. Returns the
+-- popup, hidden. `name` must not contain "-".
 function Client.CreateSupportPopup(name, spec)
     local create = Resolve("CreateFrame")
     local parent = ResolveObject("UIParent")
@@ -36552,6 +36554,12 @@ function Client.CreateSupportPopup(name, spec)
     pcall(left.SetPoint, left, "BOTTOMLEFT", frame, "BOTTOMLEFT", popup.MARGIN, popup.MARGIN + below)
     pcall(right.SetPoint, right, "BOTTOMRIGHT", frame, "BOTTOMRIGHT", -popup.MARGIN, popup.MARGIN)
     frame.unrealQuestParts = { left, right }
+    local cross = Client.CreateCornerCloseButton(frame, name .. "Close", layout.CLOSE, Answer())
+    if cross then
+        pcall(cross.SetPoint, cross, "TOPRIGHT", frame, "TOPRIGHT", -popup.INSET, -popup.INSET)
+        cross.uuiPadClose = true -- unrealUI: the controller's B presses it
+        table.insert(frame.unrealQuestParts, cross)
+    end
     return frame
 end
 

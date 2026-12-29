@@ -146,29 +146,6 @@ local function BuildContent(panel, size, k, inset, layer, Title, Line)
     room = (size.width - size.textX - size.textRight) * k }
 end
 
-local function BuildClose(panel)
-  local sheet = lib.SHEET.close
-  local normal, pushed, lit = { 40, 74, 2, 40 }, { 40, 74, 82, 120 }, { 116, 150, 2, 40 }
-  local button = Frame("Button", NAME .. "Close", panel)
-  button:SetWidth(20)
-  button:SetHeight(20)
-  button:SetPoint("TOPRIGHT", panel, "TOPRIGHT", -8, -8)
-  button:EnableMouse(true)
-  local face, glow = draw.Piece(button, "ARTWORK", sheet, normal), draw.Piece(button, "OVERLAY", sheet, lit)
-  face:SetAllPoints(button)
-  glow:SetAllPoints(button)
-  glow:SetBlendMode("ADD")
-  glow:Hide()
-  button:SetScript("OnEnter", function() glow:Show() end)
-  button:SetScript("OnLeave", function()
-    glow:Hide()
-    draw.SetCell(face, sheet, normal)
-  end)
-  button:SetScript("OnMouseDown", function() draw.SetCell(face, sheet, pushed) end)
-  button:SetScript("OnMouseUp", function() draw.SetCell(face, sheet, normal) end)
-  button:SetScript("OnClick", Close)
-end
-
 local function BuildPanel(width, height)
   local panel = Frame("Frame", NAME, UIParent)
   panel:Hide()
@@ -195,7 +172,7 @@ local function BuildDesktop()
   button.label:Hide()
   local label = Label(button, "GameFontNormal", COLOR.white, "", nil, "CENTER")
   label:SetPoint("CENTER", button, "CENTER", 0, 0)
-  BuildClose(panel)
+  draw.CloseButton(panel, NAME .. "Close", 20, Close)
   built.button = label
   return built
 end

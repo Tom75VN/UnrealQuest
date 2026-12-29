@@ -957,17 +957,41 @@ end
 
 -- An edit-mode drop stores the point the client collapsed the drag onto,
 -- which may be CENTER or a bottom one: the panel would then grow upward or
--- both ways as it opens. Converted back from where it stands, outside edit
--- mode.
+-- both ways as it opens. Converted back to TOPLEFT outside edit mode.
+--
+-- Only `point` is ours. unrealUI re-expresses every stored position against
+-- the nearest screen edge or centre through `relativePoint` (its
+-- core/screenguard.lua U.PinStoredPosition). Asking for TOPLEFT there too
+-- undid that on every pass, saving the place the panel was drawn at: one
+-- pulled on screen while open, or read while the screen size changed on the
+-- way back from the Android desktop, became the saved one (user report
+-- 2026-12-29). So the conversion uses the stored offsets and the panel's
+-- size, never its live edges or the screen's size.
 function MobileTracker:KeepHostPointTopLeft()
     if Client.IsUnrealUIMobileEditMode() then
         return
     end
     local position = Client.GetUnrealUIMobileMoverPosition(MOVER_ID)
-    if not position or (position.point == "TOPLEFT" and position.relativePoint == "TOPLEFT") then
+    if not position or position.point == "TOPLEFT" then
         return
     end
-    self:SaveHostCorner(Client.GetMobileTrackerCorner(self.frame))
+    local point, x, y = position.point, tonumber(position.x), tonumber(position.y)
+    local width, height = Client.GetObjectWidth(self.frame), Client.GetObjectHeight(self.frame)
+    if type(point) ~= "string" or not x or not y or not width or not height then
+        return
+    end
+    if string.find(point, "RIGHT", 1, true) then
+        x = x - width
+    elseif not string.find(point, "LEFT", 1, true) then
+        x = x - width / 2
+    end
+    if string.find(point, "BOTTOM", 1, true) then
+        y = y + height
+    elseif not string.find(point, "TOP", 1, true) then
+        y = y + height / 2
+    end
+    Client.SaveUnrealUIMobileMoverPosition(MOVER_ID, self.frame, "TOPLEFT",
+        position.relativePoint or point, x, y)
 end
 
 -- Moving -------------------------------------------------------------------------

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.2
+
+### Changed
+
+- Like reminder: a close button at the top right, to decide later.
+
+### Fixed
+
+#### Mobile
+
+- With unrealUI, quest tracker: moved from where you placed it after folding it or leaving and reopening the game.
+
 ## 0.10.1
 
 ### Added

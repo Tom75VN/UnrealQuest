@@ -2402,7 +2402,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.1'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.2'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -24231,6 +24231,36 @@ check("edit mode owns the anchor; outside it the point stays TOPLEFT and a hold-
         and UnrealQuestDB.trackerMobileX == false
         and UnrealQuest:GetModule('MobileTracker').move == nil
 """))
+# unrealUI re-expresses a stored position against the nearest screen reference
+# (relativePoint, pinned): that record is left alone through folds and a
+# screen-size change, or its place drifts (user report 2026-12-29). Another
+# held corner is converted from the stored offsets, not the live edges.
+rt.execute("""
+    local mobile = UnrealQuest:GetModule('MobileTracker')
+    local id, frame = 'unrealQuest.mobileTracker', UnrealQuestMobileTracker
+    local pinned = { point = 'TOPLEFT', relativePoint = 'RIGHT', x = -300.25, y = 40.5, pinned = true }
+    UQ_TEST_UUI_POS[id] = pinned
+    local screen = UnrealQuest.Client.GetMobileTrackerParentSize
+    for pass = 1, 6 do
+        mobile.expanded = not mobile.expanded
+        UnrealQuest.Client.GetMobileTrackerParentSize = function() return 500 + pass * 90, 900 - pass * 70 end
+        mobile:Refresh()
+    end
+    UnrealQuest.Client.GetMobileTrackerParentSize = screen
+    mobile.expanded = false
+    mobile:Refresh()
+    UQ_TEST_UUI_PIN_KEPT = UQ_TEST_UUI_POS[id] == pinned and pinned.x == -300.25 and pinned.y == 40.5
+    local width, height = frame:GetWidth(), frame:GetHeight()
+    UQ_TEST_UUI_POS[id] = { point = 'BOTTOMRIGHT', relativePoint = 'RIGHT', x = -20, y = 10 }
+    mobile:KeepHostPointTopLeft()
+    local position = UQ_TEST_UUI_POS[id]
+    UQ_TEST_UUI_CONVERTED = position.point == 'TOPLEFT' and position.relativePoint == 'RIGHT'
+        and position.x == -20 - width and position.y == 10 + height
+""")
+check("the place unrealUI pinned survives folding the mobile tracker and a screen-size change",
+      rt.eval("UQ_TEST_UUI_PIN_KEPT"))
+check("another held corner becomes TOPLEFT from the stored offsets, same screen reference",
+      rt.eval("UQ_TEST_UUI_CONVERTED"))
 rt.execute("""
     local nav = UnrealQuest:GetModule('Navigator')
     local savedPinned = nav.IsPinned
