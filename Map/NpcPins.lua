@@ -66,6 +66,16 @@ local MOB_HOVER_DURATION = 0.16
 -- at creation -- a pin that carried a node last frame may carry a vendor next.
 local NODE_WORLD_PIN_SIZE = WORLD_PIN_SIZE / 2
 local NODE_MINIMAP_PIN_SIZE = MINIMAP_PIN_SIZE / 2
+-- Dungeon and raid entrances: the game's portal, turning on the world map. `icon` -> its sheet
+-- of 64 pictures (Client.SetWorldMapPinPicture). Everywhere else the still icon is drawn.
+local TURNING = {
+    ["dungeon-entrance"] = "dungeon-entrance-turning",
+    ["raid-entrance"] = "raid-entrance-turning",
+}
+local TURNING_PICTURES = 64
+-- Seconds of a whole turn, and the icon's size: half of it is glow.
+local TURNING_SECONDS = 4
+local TURNING_WORLD_PIN_SIZE = 20
 local MINIMAP_MARGIN = 2
 -- The ring around the one tracked-mob spawn HUD/MobNavigator.lua's arrow is
 -- currently aiming at. Same artwork, same padding and the same -1 level boost
@@ -84,6 +94,8 @@ local NAV_MARK_LEVEL_BOOST = -1
 -- same value and the same reason as Map/MinimapPins.lua's EDGE_ALPHA.
 local MINIMAP_EDGE_ALPHA = 0.55
 local MAX_PINS = 480
+-- On screen at once on unrealMap's seamless map, all zones together.
+local MAX_SCENE_PINS = 800
 -- World nodes come in the hundreds per zone where services come in dozens, so
 -- one global ceiling would let the first category alphabetically consume the
 -- whole budget and silently erase the rest of the selection. The budget is
@@ -817,6 +829,12 @@ function NpcPins:TooltipLines(target, showRemoveHint)
             r = 0, g = 1, b = 0,
         })
     end
+    if showRemoveHint and self:HasDungeonQuests(target) then
+        table.insert(lines, {
+            text = UQ.L("DUNGEON_MARKER_HINT"),
+            r = 0, g = 1, b = 0,
+        })
+    end
     if REVIEW_REMOVAL_ENABLED and showRemoveHint and target.rankLabelKey then
         table.insert(lines, {
             text = UQ.L("NPC_RARE_REMOVE_HINT"),
@@ -1000,6 +1018,27 @@ function NpcPins:CloseLootPanel()
         driver:Unschedule("map.lootcache")
         driver:Unschedule("map.lootwatch")
     end
+end
+
+-- A dungeon or raid marker opens its quests (Quest/DungeonWindow.lua). Desktop
+-- only: on mobile the journal's header button opens that window.
+function NpcPins:HasDungeonQuests(target)
+    if type(target) ~= "table" or target.sourceType ~= "instance" or Client.IsMobile() then
+        return false
+    end
+    local database = Database()
+    return UQ:GetModule("DungeonWindow") ~= nil
+        and table.getn(database:GetDungeonQuestIds(target.sourceId)) > 0
+end
+
+function NpcPins:OpenDungeonQuests(pin)
+    local target = pin and pin.unrealQuestNpcTarget
+    local window = UQ:GetModule("DungeonWindow")
+    if not window or not self:HasDungeonQuests(target) then
+        return false
+    end
+    Client.HideMapTooltip(pin)
+    return window:Open(target.sourceId)
 end
 
 -- Open state is tracked here, per pin AND creature: pins are pooled, so after
@@ -1387,7 +1426,7 @@ function NpcPins:GetWorldPin(index)
                 if REVIEW_REMOVAL_ENABLED then
                     NpcPins:ShowRemoveMenu(pin)
                 end
-            else
+            elseif not NpcPins:OpenDungeonQuests(pin) then
                 NpcPins:ToggleLootPanel(pin)
             end
         end
@@ -1532,8 +1571,26 @@ function NpcPins:NavMarkPoint(areaId)
     return x, y
 end
 
-function NpcPins:DrawWorldNavMark(alpha)
+-- The same in canvas fractions; on unrealMap's seamless map in any zone on
+-- screen.
+function NpcPins:WorldNavMarkPoint()
+    if self.scene then
+        local navigator = MobNavigator()
+        if not navigator then
+            return nil
+        end
+        local targetAreaId, x, y = navigator:GetTarget()
+        return UQ:GetModule("ContinentPins"):ScenePoint(self.scene, targetAreaId, x, y)
+    end
     local x, y = self:NavMarkPoint(self.lastAreaId)
+    if not x then
+        return nil
+    end
+    return x / 100, y / 100
+end
+
+function NpcPins:DrawWorldNavMark(alpha)
+    local x, y = self:WorldNavMarkPoint()
     local mark = x and self:GetWorldNavMark()
     if not mark then
         self:HideNavMark(self.worldNavMark)
@@ -1544,42 +1601,102 @@ function NpcPins:DrawWorldNavMark(alpha)
     Client.SetWorldMapPinSize(mark, size, size)
     Client.SetWorldMapPinAlpha(mark, alpha)
     self.worldNavMarkVisible =
-        Client.PositionWorldMapPin(mark, x / 100, y / 100) and true or false
+        Client.PositionWorldMapPin(mark, x, y) and true or false
     if not self.worldNavMarkVisible then
         Client.HideObject(mark)
     end
     return self.worldNavMarkVisible
 end
 
+-- The picture every entrance shows now.
+local function TurningPicture()
+    local now = Client.Now()
+    if type(now) ~= "number" then
+        return 0
+    end
+    local picture = math.floor(now / TURNING_SECONDS * TURNING_PICTURES)
+    return picture - math.floor(picture / TURNING_PICTURES) * TURNING_PICTURES
+end
+
+-- Steps the entrances in view; ends itself once none is, or the map is closed. Held with the
+-- other map jobs while the map moves (Driver:SetMoveHold).
+function NpcPins:TurnEntrances()
+    local picture, turning = TurningPicture(), false
+    if Client.IsWorldMapOpen() ~= false then
+        local index = 1
+        while index <= self.worldVisible do
+            local pin = self.worldPool[index]
+            if pin and pin.unrealQuestPicture then
+                Client.SetWorldMapPinPicture(pin, picture)
+                turning = true
+            end
+            index = index + 1
+        end
+    end
+    if not turning then
+        local driver = UQ:GetModule("Driver")
+        if driver then
+            driver:Unschedule("map.entranceturn")
+        end
+    end
+    return turning
+end
+
+local function RunTurnEntrances()
+    NpcPins:TurnEntrances()
+end
+
 function NpcPins:DrawWorldMap()
+    local turning, picture = false, TurningPicture()
     local alpha = self.worldFocusDimmed and FOCUS_DIM_ALPHA or FOCUS_FULL_ALPHA
+    local scene = UQ:GetModule("WorldMapPins")
+    local continentPins = UQ:GetModule("ContinentPins")
     local visible = 0
     local index = 1
     local total = table.getn(self.targets)
     while index <= total do
         local target = self.targets[index]
-        local pin = self:GetWorldPin(visible + 1)
+        local x, y, inView = target.x / 100, target.y / 100, true
+        if self.scene then
+            -- Pins for the window only: every zone's points would be thousands.
+            x, y, inView = continentPins:ScenePoint(
+                self.scene, target.areaId, target.x, target.y)
+            inView = inView and visible < MAX_SCENE_PINS
+        end
+        local pin = inView and self:GetWorldPin(visible + 1)
         if pin then
             pin.unrealQuestNpcTarget = target
             Client.SetWorldMapPinAlpha(pin, alpha)
             local size = WORLD_PIN_SIZE
+            local sheet = type(target.icon) == "string" and TURNING[target.icon]
             if target.small then size = NODE_WORLD_PIN_SIZE end
+            if sheet then size = TURNING_WORLD_PIN_SIZE end
             self:ApplyPinSize(pin, size, false)
-            if type(target.icon) == "string" then
+            if sheet then
+                Client.SetWorldMapPinTexture(pin, Client.NPC_SERVICE_ICON_ROOT .. sheet)
+                Client.SetWorldMapPinPicture(pin, picture)
+                turning = true
+            elseif type(target.icon) == "string" then
                 Client.SetWorldMapPinTexture(pin, Client.NPC_SERVICE_ICON_ROOT .. target.icon)
             else
                 Client.SetWorldMapPinTexture(pin, Client.MINIMAP_OBJECTIVE_TEXTURE)
                 Client.SetWorldMapPinColor(pin, target.red, target.green, target.blue)
             end
-            if Client.PositionWorldMapPin(pin, target.x / 100, target.y / 100) then
+            if Client.PositionWorldMapPin(pin, x, y) then
                 visible = visible + 1
             else
                 Client.HideObject(pin)
             end
         end
         index = index + 1
+        -- A share per frame behind unrealMap's marker layer.
+        if scene and scene.sceneRunning then scene:Breathe(inView and 1 or 0.1) end
     end
     self.worldVisible = HidePoolFrom(self.worldPool, visible + 1)
+    local driver = turning and UQ:GetModule("Driver")
+    if driver then
+        driver:Schedule("map.entranceturn", TURNING_SECONDS / TURNING_PICTURES, RunTurnEntrances)
+    end
     self:DrawWorldNavMark(alpha)
 end
 
@@ -1717,6 +1834,34 @@ function NpcPins:DrawMinimapNavMark(report, areaId, yards, yardsPerPixel, rim)
     return self.minimapNavMarkVisible
 end
 
+-- The points of every zone of unrealMap's seamless map (`scene`). A zone is
+-- collected once per selection.
+function NpcPins:SceneTargets(scene, selected, selectedCount, trackedMobs)
+    local targets = {}
+    local continentPins = UQ:GetModule("ContinentPins")
+    local pins = UQ:GetModule("WorldMapPins")
+    local areaIndex = 1
+    local areaTotal = table.getn(scene.areaIds)
+    while areaIndex <= areaTotal do
+        local areaId = scene.areaIds[areaIndex]
+        local found = self.sceneAreaTargets[areaId]
+        if not found then
+            found = continentPins:WithoutRepeats(
+                self:BuildTargets(areaId, selected, selectedCount, trackedMobs), areaId)
+            self.sceneAreaTargets[areaId] = found
+            if pins and pins.sceneRunning then pins:Breathe(pins.SCENE_UNITS_MAX) end
+        end
+        local index = 1
+        local total = table.getn(found)
+        while index <= total do
+            table.insert(targets, found[index])
+            index = index + 1
+        end
+        areaIndex = areaIndex + 1
+    end
+    return targets
+end
+
 function NpcPins:Refresh()
     local selected, selectedCount, signature, trackedMobs = self:Selection()
     if selectedCount == 0 then
@@ -1751,16 +1896,25 @@ function NpcPins:Refresh()
         return
     end
 
-    if self.dirty or self.lastAreaId ~= viewedAreaId
+    local continentPins = UQ:GetModule("ContinentPins")
+    local scene = viewedAreaId and continentPins and continentPins:SeamlessScene() or nil
+    if self.dirty or self.lastAreaId ~= viewedAreaId or self.scene ~= scene
         or self.lastPlayerAreaId ~= playerAreaId
         or self.lastSelectionSignature ~= signature then
-        if viewedAreaId then
+        if self.dirty or not scene or not self.sceneAreaTargets
+            or self.lastSelectionSignature ~= signature then
+            self.sceneAreaTargets = scene and {} or nil
+        end
+        if scene then
+            self.targets = self:SceneTargets(scene, selected, selectedCount, trackedMobs)
+        elseif viewedAreaId then
             self.targets = self:BuildTargets(viewedAreaId, selected, selectedCount,
                 trackedMobs)
         else
             self.targets = {}
         end
-        if playerAreaId and playerAreaId == viewedAreaId then
+        self.scene = scene
+        if playerAreaId and playerAreaId == viewedAreaId and not scene then
             self.minimapTargets = self.targets
         elseif playerAreaId then
             self.minimapTargets = self:BuildTargets(playerAreaId, selected,
@@ -1794,7 +1948,7 @@ function NpcPins:Refresh()
         local pins = UQ:GetModule("WorldMapPins")
         drawKey = pins and pins.WorldLayerDrawKey and pins:WorldLayerDrawKey() or "open"
         -- The tracked creature's ring moves with MobNavigator's target.
-        local markX, markY = self:NavMarkPoint(self.lastAreaId)
+        local markX, markY = self:WorldNavMarkPoint()
         drawKey = drawKey .. ":" .. tostring(markX) .. ":" .. tostring(markY)
     end
     -- Nothing is drawn while markers are hidden for a moving map: placing a

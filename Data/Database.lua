@@ -1749,6 +1749,23 @@ local function PatrolZones(routeId)
     return zones
 end
 
+-- The road network (Database/roads.lua) for Data/RoadGraph.lua, its only reader:
+-- { roads = [continent] -> text, digits, island, capitals }, continent 0 the Eastern
+-- Kingdoms and 1 Kalimdor. nil without it.
+function Database:GetRoadData()
+    if not db or type(db.roads) ~= "table" or type(db.roadDigits) ~= "string"
+        or type(db.roadIsland) ~= "table" or type(db.roadCapitals) ~= "table" then
+        return nil
+    end
+    local data = self.roadData
+    if not data then
+        data = { roads = db.roads, digits = db.roadDigits, island = db.roadIsland,
+            capitals = db.roadCapitals }
+        self.roadData = data
+    end
+    return data
+end
+
 -- Permanent open-world patrol routes for one creature in one direct area.
 -- The lightweight unit index points into the two regional route files. Route
 -- points already use the same database-area percentages as unit coordinates,
@@ -2428,6 +2445,149 @@ function Database:GetQuestInstanceMaps(questId)
     questInstanceMapCache[questId] = maps
     questInstanceMapCacheCount = questInstanceMapCacheCount + 1
     return maps
+end
+
+-- The dungeon quest lists (Database/dungeon_quests.lua): the quest IDs filed
+-- under one instance map, shared and read-only. Empty for an unknown map.
+function Database:GetDungeonQuestIds(mapId)
+    local lists = db and db.dungeon_quests
+    local ids = type(lists) == "table" and lists[mapId]
+    return type(ids) == "table" and ids or {}
+end
+
+-- The items a dungeon quest rewards, all of them first, then the ones to choose
+-- from: { itemId, count, choice, icon, quality }. icon is a texture path.
+function Database:GetDungeonQuestRewards(questId)
+    local list = {}
+    local rewards = db and type(db.dungeon_rewards) == "table" and db.dungeon_rewards[questId]
+    local function Add(pairsList, choice)
+        local index = 1
+        while type(pairsList) == "table" and pairsList[index] do
+            local item = db.dungeon_reward_items and db.dungeon_reward_items[pairsList[index]]
+            table.insert(list, { itemId = pairsList[index], count = pairsList[index + 1],
+                choice = choice, icon = item and "Interface\\Icons\\" .. item[1],
+                quality = item and item[2] })
+            index = index + 2
+        end
+    end
+    if rewards then
+        Add(rewards.R, false)
+        Add(rewards.C, true)
+    end
+    return list
+end
+
+-- The one instance no area carries the name of, as the game writes it.
+local INSTANCE_NAMES = {
+    [531] = {
+        frFR = "Temple d'Ahn'Qiraj",
+        ruRU = "\208\165\209\128\208\176\208\188 \208\144\208\189'\208\154\208\184\209\128\208\176\208\182\208\176",
+        zhCN = "\229\174\137\229\133\182\230\139\137\231\165\158\230\174\191",
+    },
+}
+
+-- An instance's name in the addon's language, as its quests are written: the
+-- game's own, through the area carrying it. The client's language where that one
+-- has none, then the bundled English name.
+function Database:GetInstanceName(mapId)
+    local language = UQ.GetLanguage and UQ.GetLanguage() or locale
+    if not self.instanceNames or self.instanceNamesLanguage ~= language then
+        self:GetInstanceMapForArea(0)
+        local names, areas = {}, {}
+        local chosen = ExactLocaleTable("zones", language)
+        local areaId, instanceMap
+        for areaId, instanceMap in pairs(self.instanceAreaIndex) do
+            local name = chosen and chosen[areaId] or self:GetZoneName(areaId)
+            -- Several areas can carry one instance: always the same one.
+            if type(name) == "string" and name ~= ""
+                and (not areas[instanceMap] or areaId < areas[instanceMap]) then
+                areas[instanceMap] = areaId
+                names[instanceMap] = name
+            end
+        end
+        local fixed
+        for instanceMap, fixed in pairs(INSTANCE_NAMES) do
+            names[instanceMap] = fixed[language] or names[instanceMap]
+        end
+        if UQ.PrepareTranslatedGameText then
+            local name
+            for instanceMap, name in pairs(names) do
+                names[instanceMap] = UQ.PrepareTranslatedGameText(name, language)
+            end
+        end
+        self.instanceNames, self.instanceNamesLanguage = names, language
+    end
+    local record = db and type(db.instances) == "table" and db.instances[mapId]
+    return self.instanceNames[mapId] or (record and record.name) or tostring(mapId)
+end
+
+-- 0 for a dungeon, 1 for a raid.
+function Database:GetInstanceType(mapId)
+    local record = db and type(db.instances) == "table" and db.instances[mapId]
+    return record and record.type or 0
+end
+
+-- Every instance of one type (0 dungeon, 1 raid) that has quests, by level:
+-- { mapId, name, minimum, low, high }.
+function Database:GetInstanceList(instanceType)
+    local list = {}
+    if not db or type(db.instances) ~= "table" then
+        return list
+    end
+    local mapId, record
+    for mapId, record in pairs(db.instances) do
+        if record.type == instanceType and table.getn(self:GetDungeonQuestIds(mapId)) > 0 then
+            local levels = type(record.levels) == "table" and record.levels or {}
+            table.insert(list, { mapId = mapId, name = self:GetInstanceName(mapId),
+                minimum = record.min, low = levels[1], high = levels[2] })
+        end
+    end
+    table.sort(list, function(a, b)
+        local first = a.low or a.minimum or 0
+        local second = b.low or b.minimum or 0
+        if first ~= second then
+            return first < second
+        end
+        return a.mapId < b.mapId
+    end)
+    return list
+end
+
+-- The instance a creature found nowhere else is in, or nil.
+function Database:GetUnitInstanceMap(unitId)
+    local maps = db and type(db.instance_only_units) == "table"
+        and db.instance_only_units[unitId]
+    if type(maps) ~= "table" then
+        return nil
+    end
+    local found = nil
+    local mapId, present
+    for mapId, present in pairs(maps) do
+        if present == true and (not found or mapId < found) then
+            found = mapId
+        end
+    end
+    return found
+end
+
+-- The first recorded outdoor entrance of an instance: areaId, x, y, or nil.
+function Database:GetInstanceEntrance(mapId)
+    self:GetInstanceEntrances(0)
+    local bestArea, best = nil, nil
+    local areaId, bucket
+    for areaId, bucket in pairs(self.instanceEntranceIndex or {}) do
+        local index = 1
+        while index <= table.getn(bucket) do
+            if bucket[index].sourceId == mapId and (not bestArea or areaId < bestArea) then
+                bestArea, best = areaId, bucket[index]
+            end
+            index = index + 1
+        end
+    end
+    if not best then
+        return nil
+    end
+    return bestArea, best.x, best.y
 end
 
 -- True when any recorded work of the quest -- an objective creature or the

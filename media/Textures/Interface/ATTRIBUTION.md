@@ -13,6 +13,15 @@ against these exact canvases.
 | `128GoldRedButton.tga` | 512x1024 | `buttons/128GoldRedButton.tga` | Gold-rimmed red three-slice button: the quest log's Following button. |
 | `QuestLogRedButton.tga` | 256x128 | `ui/red-button.tga` | Dragonflight octagonal button atlas: a 5x3 grid of 34x38 cells, first at (2,2), stepping 38 across and 40 down. The close column and the shared hover glow are drawn, on the standalone Quest Log's close button and as the tracker's hover glow. |
 
+These files come from elsewhere:
+
+| file | size | copied from | use |
+| --- | --- | --- | --- |
+| `uq-gauges.tga` | 128x128 | UnrealHomefront's `media/Textures/UHGauges.tga`, byte-for-byte, same author | Gauge track and fills of the dungeon quests window (`Client.Art.GAUGE`). |
+| `uq-gold-frame.tga` | 128x64 | The bevelled frame of UnrealHomefront's `UHFrames`, same author, from its painting `Frames.png`, turned grey and packed by `tools/make_window_border.py` | Line and shape of the boxes inside the dungeon quests window (`Client.Art.PANEL`). |
+| `../Icons/dungeon-entrance.tga`, `../Icons/raid-entrance.tga` and their `-turning.blp` | 64x64, 512x512 | The game's dungeon and raid portal icons, painted larger and supplied by the author, packed by unrealMap's `tools/build_entrance_art.py`. Blizzard Entertainment design; not a licence grant. | Entrances: turning on the world map (64 pictures), still on the minimap, in menus and in the dungeon quests window. |
+| `../Icons/quest-locked.tga` | 32x32 | WoW Forever `interface/lfgframe/ui-lfg-icon-lock`, converted from PNG to RLE 32-bit TGA, no pixel changed. Blizzard Entertainment UI art; not a licence grant. | Lock of a quest that cannot be taken yet, in the same window. |
+
 Basenames stay unique across the addon: this client resolves addon textures
 by basename (`textures.addon_paths_resolved_by_basename`).
 

@@ -155,7 +155,8 @@ local QUEST_NUMBER_SIZE = Client.WORLD_MAP_QUEST_POI_SIZE
 -- turn-in ring beside it, the turn-in "?" 5, the giver "!" 6, and the service,
 -- mob and vendor pins 7 (Map/NpcPins.lua, Map/QuestVendorPins.lua). Every step
 -- is strict, so no two overlapping kinds are left to draw order: the circle
--- and its glow cover the dots under them.
+-- and its glow cover the dots under them. The followed quest's number is the
+-- exception: it rises above all of these (Client.FOLLOWED_QUEST_NUMBER_LIFT).
 local QUEST_NUMBER_LEVEL_BOOST = 4
 local REFRESH_INTERVAL = 0.25
 local OBJECTIVE_FOCUS_RELEASE = 1
@@ -204,6 +205,8 @@ local OBJECTIVE_DOT_LEVEL_BOOST = 1
 -- a numeric band, so growth cannot collide with any other map-pin pool.
 
 local MAX_GIVER_MARKERS = 100
+-- Per kind of marker while unrealMap's seamless map shows several zones.
+WorldMapPins.SCENE_MARKERS = { quests = 150, givers = 400, turnIns = 250 }
 local MAX_GIVER_LOCATIONS = 200
 -- Objective frames now own a named namespace. This numeric offset only has to
 -- stay clear of the numbered quest markers and the other bounded
@@ -559,11 +562,18 @@ local function MinimapPins()
     return UQ:GetModule("MinimapPins")
 end
 
-local function HidePoolFrom(pool, first)
+-- `breathe`: may pause between two frames (WorldMapPins:Breathe); never from
+-- inside a guarded call.
+local function HidePoolFrom(pool, first, breathe)
     local index = first
     local total = table.getn(pool)
     while index <= total do
-        Client.HideObject(pool[index])
+        local frame = pool[index]
+        local units = breathe and (frame.unrealQuestDetached and 0.1 or 0.5)
+        Client.HideObject(frame)
+        if units then
+            WorldMapPins:Breathe(units)
+        end
         index = index + 1
     end
     return first - 1
@@ -580,21 +590,21 @@ local function HideAllPools()
         return
     end
     WorldMapPins.poolsHidden = true
-    WorldMapPins.visibleCount = HidePoolFrom(WorldMapPins.pool, 1)
-    WorldMapPins.areaVisibleCount = HidePoolFrom(WorldMapPins.areaPool, 1)
+    WorldMapPins.visibleCount = HidePoolFrom(WorldMapPins.pool, 1, true)
+    WorldMapPins.areaVisibleCount = HidePoolFrom(WorldMapPins.areaPool, 1, true)
     WorldMapPins:EndHoverTooltip()
     local contours = AreaContours()
     if contours then contours:HideAll() end
-    WorldMapPins.dotBorderVisibleCount = HidePoolFrom(WorldMapPins.dotBorderPool, 1)
-    WorldMapPins.giverVisibleCount = HidePoolFrom(WorldMapPins.giverPool, 1)
-    WorldMapPins.patrolVisibleCount = HidePoolFrom(WorldMapPins.patrolPool, 1)
-    WorldMapPins.strokeVisibleCount = HidePoolFrom(WorldMapPins.strokePool, 1)
-    WorldMapPins.hoverStrokeVisibleCount = HidePoolFrom(WorldMapPins.hoverStrokePool, 1)
-    WorldMapPins.turnInVisibleCount = HidePoolFrom(WorldMapPins.turnInPool, 1)
+    WorldMapPins.dotBorderVisibleCount = HidePoolFrom(WorldMapPins.dotBorderPool, 1, true)
+    WorldMapPins.giverVisibleCount = HidePoolFrom(WorldMapPins.giverPool, 1, true)
+    WorldMapPins.patrolVisibleCount = HidePoolFrom(WorldMapPins.patrolPool, 1, true)
+    WorldMapPins.strokeVisibleCount = HidePoolFrom(WorldMapPins.strokePool, 1, true)
+    WorldMapPins.hoverStrokeVisibleCount = HidePoolFrom(WorldMapPins.hoverStrokePool, 1, true)
+    WorldMapPins.turnInVisibleCount = HidePoolFrom(WorldMapPins.turnInPool, 1, true)
     WorldMapPins.followedTurnInVisibleCount = HidePoolFrom(
-        WorldMapPins.followedTurnInPool, 1)
+        WorldMapPins.followedTurnInPool, 1, true)
     WorldMapPins.hoverTurnInRingVisibleCount = HidePoolFrom(
-        WorldMapPins.hoverTurnInRingPool, 1)
+        WorldMapPins.hoverTurnInRingPool, 1, true)
     if WorldMapPins.navigatorDebugPin then
         Client.HideObject(WorldMapPins.navigatorDebugPin)
     end
@@ -655,6 +665,21 @@ local OFFSCREEN_REAPPLY_INTERVAL = 10
 -- Pool slots re-placed per frame when markers come back after a moving map
 -- (WorldMapPins:StepStagedRestore): about 0.1 s for a zoomed quest-heavy zone.
 local RESTORE_SLOTS_PER_TICK = 160
+-- The same share when only the window moved: most slots are compared, not written.
+WorldMapPins.VIEW_SLOTS_PER_TICK = 400
+-- The same share behind unrealMap's marker layer after a zoom: nothing is on
+-- screen, so it takes a few more frames and none of them is felt.
+WorldMapPins.LAYER_SLOTS_PER_TICK = 50
+-- Work of a scene rebuild per frame behind unrealMap's marker layer
+-- (WorldMapPins:Breathe), in marker placements.
+WorldMapPins.SCENE_UNITS_PER_TICK = 40
+-- More of it for each further zone of unrealMap's seamless map, up to the
+-- second value: many zones must not take many seconds.
+WorldMapPins.SCENE_UNITS_PER_ZONE = 10
+WorldMapPins.SCENE_UNITS_MAX = 160
+-- Coroutines made for that in one session (WorldMapPins:SceneWorker). Past it a
+-- scene is built in one go: a longer frame, never a freed coroutine.
+WorldMapPins.SCENE_THREAD_LIMIT = 200
 
 -- The relevant-bag signature beside the view below exists because an item-use
 -- objective target is drawn only while its own item is carried. It deliberately
@@ -726,7 +751,15 @@ local function ProfessionSignature()
     return eligibility and eligibility:ProfessionSignature() or ""
 end
 
+-- unrealMap's seamless map: every zone on screen, or nil on any other map
+-- (ContinentPins:SeamlessScene).
+function WorldMapPins:SeamlessScene()
+    local continentPins = UQ:GetModule("ContinentPins")
+    return continentPins and continentPins:SeamlessScene() or nil
+end
+
 local function ViewSignature(areaId, report)
+    local scene = WorldMapPins:SeamlessScene()
     return tostring(areaId) .. "|" .. tostring(report and report.mapFile)
         .. "|" .. tostring(report and report.continent)
         .. "|" .. tostring(report and report.zoneIndex)
@@ -740,6 +773,7 @@ local function ViewSignature(areaId, report)
         .. "|" .. tostring(ObjectiveDotSize())
         .. "|" .. tostring(LowLevelQuestsEnabled())
         .. "|" .. ProfessionSignature()
+        .. "|" .. tostring(scene and scene.key)
 end
 
 local function RelevantBagSignature(itemIds)
@@ -2067,6 +2101,11 @@ function WorldMapPins:FollowZoomMove()
     -- Client.GetWorldMapZoom (which cannot reach Config itself).
     local config = UQ:GetModule("Config")
     Client.worldMapMoveHideWanted = config and config:Get("mapHideMarkersOnMove") == true
+    -- unrealMap's marker layer hides the markers and asks for them again
+    -- (PrepareLayer): a move has nothing to follow here.
+    if Client.WorldMapLayerHides() then
+        return
+    end
     -- Every frame for the whole session, so a closed map costs one cheap
     -- check instead of the zoom read below (several guarded calls into the
     -- map hosts, and on the stock mobile map a canvas measure). Nothing moves
@@ -2213,6 +2252,12 @@ function WorldMapPins:StepStagedRestore(flush)
     if remaining > 0 then
         self.restoreTicks = (self.restoreTicks or 0) + 1
         local budget = self.restoreSlotsPerTick or RESTORE_SLOTS_PER_TICK
+        local viewOnly = self.layerStep and not cursor.zoomed
+        if viewOnly then
+            budget = self.VIEW_SLOTS_PER_TICK
+        elseif self.layerStep then
+            budget = self.LAYER_SLOTS_PER_TICK
+        end
         local fraction = 1
         if not flush and budget < remaining then
             fraction = budget / remaining
@@ -2228,7 +2273,11 @@ function WorldMapPins:StepStagedRestore(flush)
                 if steps > left then
                     steps = left
                 end
-                Client.ReapplyWorldMapPins(self[source[1]], first + steps - 1, first)
+                if viewOnly then
+                    Client.UpdateWorldMapPinsInView(self[source[1]], first + steps - 1, first)
+                else
+                    Client.ReapplyWorldMapPins(self[source[1]], first + steps - 1, first)
+                end
                 cursor[index] = first + steps
                 remaining = remaining + left - steps
             end
@@ -2276,9 +2325,13 @@ function WorldMapPins:FinishMarkersAfterMove()
     self.lastFollowMove = nil
     -- The stamp layer is always shown, even with no stamp on it yet.
     Client.ReapplyWorldMapStrokeLayer()
-    local names = { "NpcPins", "QuestVendorPins" }
+    -- PrepareLayer gives the service and vendor layers a frame each.
+    if self.layerStep then
+        return
+    end
+    local names = { "NpcPins", "QuestVendorPins", "MapGuide", "QuestRoute" }
     local index = 1
-    while index <= 2 do
+    while index <= 4 do
         local layer = UQ:GetModule(names[index])
         if layer and layer.DrawWorldMap and ((layer.worldVisible or 0) > 0
             or layer.worldNavMarkVisible) then
@@ -2290,6 +2343,240 @@ function WorldMapPins:FinishMarkersAfterMove()
     if driver and driver.SetMoveHold then
         driver:SetMoveHold(false)
     end
+end
+
+-- unrealMap's marker layer (Client.GetWorldMapMarkerCanvas) ------------------
+--
+-- The layer is hidden with one call when the map starts to move and shown with
+-- one when everything on it is ready, so neither end of a move walks the pools.
+-- In between, at rest and still hidden, PrepareLayer is asked once a frame and
+-- does one share: the scene (rebuilt after a change of zone, else brought up to
+-- the new window or scale), then the service pins, then the vendor pins.
+
+-- A rebuild pauses here once it did its share of the frame. Only inside
+-- PrepareLayer's coroutine: every other rebuild runs through, as before.
+function WorldMapPins:Breathe(units)
+    if not self.sceneRunning then
+        return
+    end
+    self.breath = (self.breath or 0) + units
+    if self.breath >= (self.sceneUnits or self.SCENE_UNITS_PER_TICK) then
+        self.breath = 0
+        coroutine.yield()
+    end
+end
+
+-- Whether what is on the layer was drawn for another view than the map's.
+function WorldMapPins:SceneStale()
+    local mapContext = MapContext()
+    if self.dirty or self.pendingSceneDirty or self.poolsHidden or not mapContext
+        or not self.lastSignature then
+        return true
+    end
+    local areaId, report, reason = mapContext:GetViewedZone(true)
+    if areaId then
+        return ViewSignature(areaId, report) ~= self.lastSignature
+            or RelevantBagSignature(self.relevantBagItemIds) ~= self.lastBagSignature
+    end
+    return reason ~= "continentView" or not string.find(self.lastSignature,
+        "continent|" .. tostring(report and report.continent) .. "|", 1, true)
+end
+
+-- A coroutine that touched a widget must never be garbage-collected: the client
+-- keeps its Lua state and uses it again on a later field write, which crashed
+-- the game (knowledge.json / lua.collected_coroutine_widget_write_crash). So one
+-- worker takes job after job, and every worker ever made stays in
+-- `sceneThreads`, also one cut short or stopped by an error.
+local SCENE_DONE = {}
+
+local function SceneLoop(work)
+    while true do
+        work()
+        work = coroutine.yield(SCENE_DONE)
+    end
+end
+
+-- The idle worker, else a new one; nil when the scene must be built in one go.
+function WorldMapPins:SceneWorker()
+    local thread = self.idleSceneThread
+    self.idleSceneThread = nil
+    if thread then
+        return thread
+    end
+    if type(coroutine) ~= "table" or type(coroutine.create) ~= "function" then
+        return nil
+    end
+    local threads = self.sceneThreads
+    if not threads then
+        threads = {}
+        self.sceneThreads = threads
+    end
+    if table.getn(threads) >= self.SCENE_THREAD_LIMIT then
+        return nil
+    end
+    thread = coroutine.create(SceneLoop)
+    table.insert(threads, thread)
+    return thread
+end
+
+-- One frame of `work`, which pauses itself through Breathe; true at its end.
+function WorldMapPins:StepScene(work)
+    local thread = self.sceneThread
+    local ok, result
+    if not thread then
+        thread = self:SceneWorker()
+        if not thread then
+            ok, result = pcall(work)
+            if not ok then
+                self.sceneError = tostring(result)
+            end
+            return true, ok
+        end
+        self.sceneThread = thread
+        self.breath = 0
+    end
+    self.sceneRunning = true
+    -- `work` is read only by a worker that starts a job.
+    ok, result = coroutine.resume(thread, work)
+    self.sceneRunning = nil
+    if ok and result ~= SCENE_DONE then
+        return false
+    end
+    self.sceneThread = nil
+    if ok then
+        self.idleSceneThread = thread
+    else
+        self.sceneError = tostring(result)
+    end
+    return true, ok
+end
+
+-- A half-built scene is dropped whole: the next one starts from slot 1. Its
+-- worker cannot be reused and stays in `sceneThreads`.
+function WorldMapPins:AbortLayer()
+    if self.sceneThread then
+        self.sceneThread = nil
+        if self.layerRebuilds then
+            self.dirty = true
+            -- HideAllPools may have been cut short.
+            self.poolsHidden = false
+        end
+    end
+    -- A restore cut short has placed only part of the pools for this scale.
+    if self.restoring then
+        self.lastZoomScale = nil
+    end
+    self.restoring = nil
+    self.layerStep = nil
+end
+
+function WorldMapPins:ReleaseLayer()
+    self.layerStep = nil
+    self.lastFollowMove = nil
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.SetMoveHold then
+        driver:SetMoveHold(false)
+    end
+end
+
+function WorldMapPins:HideLayer()
+    self:AbortLayer()
+    -- A hidden frame receives no OnLeave (Client.SyncWorldMapMarkersHidden).
+    local hovered = Client.worldMapHoveredPin
+    Client.worldMapHoveredPin = nil
+    if hovered and type(hovered.unrealQuestOnLeave) == "function" then
+        pcall(hovered.unrealQuestOnLeave)
+    end
+    Client.worldMapMarkersHidden = true
+    local driver = UQ:GetModule("Driver")
+    if driver and driver.SetMoveHold then
+        driver:SetMoveHold(driver.moveHoldEnabled ~= false)
+    end
+    Client.CarryPressedWorldMapPin()
+end
+
+local LAYER_STEPS = { "scene", "NpcPins", "QuestVendorPins" }
+
+function WorldMapPins:PrepareLayer(first)
+    if first or not self.layerStep then
+        self:AbortLayer()
+        Client.worldMapMarkersHidden = nil
+        Client.worldMapNumbersHidden = nil
+        self.layerStep = 1
+        self.layerRebuilds = self:SceneStale()
+        local zoom = Client.GetWorldMapZoom()
+        local width, height = Client.GetWorldMapCanvasSize()
+        local zoomed = zoom.zoom ~= self.lastZoomScale
+            or width ~= self.lastCanvasWidth or height ~= self.lastCanvasHeight
+        -- All of it is placed here, whatever changed: ReapplyVisiblePools then
+        -- finds nothing to force in one frame once the layer is back.
+        self.lastZoomMove, self.lastZoomScale = zoom.version, zoom.zoom
+        self.lastCanvasWidth, self.lastCanvasHeight = width, height
+        -- The settle sweep only for a map that has just opened: these markers
+        -- are placed on a map that is already drawn.
+        if self.lastGameUIHidden == false then
+            self:MarkSettling()
+        end
+        self.lastGameUIHidden = Client.IsWorldMapOpen()
+        if not self.layerRebuilds then
+            self:StartStagedRestore(zoomed)
+        end
+    end
+    local name = LAYER_STEPS[self.layerStep]
+    local done, ok = self:StepScene(function()
+        if name ~= "scene" then
+            -- Their own refresh: it finds the targets of a new zone, then draws.
+            local layer = UQ:GetModule(name)
+            if layer and layer.Refresh then
+                layer.lastWorldDrawAt = nil
+                layer:Refresh()
+            end
+        elseif self.layerRebuilds then
+            self:Refresh()
+        elseif type(coroutine) ~= "table" or not self.sceneRunning then
+            self:StepStagedRestore(true)
+        else
+            while self.restoring do
+                self:StepStagedRestore()
+                coroutine.yield()
+            end
+        end
+    end)
+    if not done then
+        return false
+    end
+    if name == "scene" then
+        if ok == false then
+            self.dirty = true
+        end
+        -- Built: a move that cuts the next steps short redoes only those.
+        self.layerRebuilds = nil
+    end
+    self.layerStep = self.layerStep + 1
+    if LAYER_STEPS[self.layerStep] then
+        return false
+    end
+    -- Two frames at most: not worth a step of its own.
+    local guide = UQ:GetModule("MapGuide")
+    if guide then
+        guide.lastWorldDrawAt = nil
+        guide:Refresh()
+    end
+    local route = UQ:GetModule("QuestRoute")
+    if route then
+        route:DrawWorldMap()
+    end
+    self:ReleaseLayer()
+    return true
+end
+
+Client.worldMapLayerHooks.hide = function() WorldMapPins:HideLayer() end
+Client.worldMapLayerHooks.held = function() return Client.worldMapPressedPin ~= nil end
+Client.worldMapLayerHooks.prepare = function(first) return WorldMapPins:PrepareLayer(first) end
+Client.worldMapLayerHooks.closed = function()
+    WorldMapPins:AbortLayer()
+    Client.worldMapMarkersHidden = nil
+    WorldMapPins:ReleaseLayer()
 end
 
 -- Opens the full-rate window above. Called wherever the layer has just been
@@ -2348,7 +2635,7 @@ function WorldMapPins:CollectClusterQuests(area)
         or type(area.unrealQuestMapY) ~= "number" then
         return quests, 0
     end
-    local width, height = Client.GetWorldMapCanvasSize()
+    local width, height = self:ClusterCanvasSize()
     if not width or not height then
         return quests, 0
     end
@@ -3145,12 +3432,12 @@ end
 
 -- The followed quest breathes on the map, so the player finds it at a glance
 -- (user request 2026-12-14): its number markers, turn-in ring and dot rims
--- fade out and back for as long as it is followed. Fields, not locals: this
--- chunk is near the 200-local limit.
--- On mobile it only runs long enough to find the quest, `mobileCycles` breaths
--- from the map opening or the followed quest changing (user request
--- 2026-12-15). A whole number of them, so it ends at full opacity.
-WorldMapPins.FOLLOW_BLINK = { hz = 0.9, floor = 0.2, interval = 0.05, mobileCycles = 4 }
+-- fade out and back. Fields, not locals: this chunk is near the 200-local
+-- limit.
+-- It only runs long enough to find the quest, `cycles` breaths from the map
+-- opening or the followed quest changing, on every platform (user request
+-- 2026-12-30). A whole number of them, so it ends at full opacity.
+WorldMapPins.FOLLOW_BLINK = { hz = 0.9, floor = 0.2, interval = 0.05, cycles = 3 }
 
 -- A frame the reveal flash holds is its own writer; one a hover has faded
 -- keeps that fade (`dimmed`).
@@ -3183,10 +3470,15 @@ function WorldMapPins:RunFollowBlink()
     local elapsed = now - self.followBlinkStart
     local wave = 0.5 + 0.5 * math.cos(elapsed * blink.hz * 6.2831853)
     local alpha = blink.floor + (1 - blink.floor) * wave
-    if Client.IsMobile() and elapsed * blink.hz >= blink.mobileCycles then
-        -- One last pass hands every marker back at full opacity.
+    local rings = self.followedTurnInVisibleCount or 0
+    local borders = self.dotBorderVisibleCount or 0
+    if elapsed * blink.hz >= blink.cycles then
+        -- One last pass hands every marker back at full opacity: the whole
+        -- pools, since a frame hidden mid-breath would be reused faded.
         self.followBlinkDone = true
         alpha = 1
+        rings = table.getn(self.followedTurnInPool)
+        borders = table.getn(self.dotBorderPool)
     end
     local index = 1
     local total = table.getn(self.pool)
@@ -3205,12 +3497,12 @@ function WorldMapPins:RunFollowBlink()
     end
     local dimmed = self.focusDimApplied
     index = 1
-    while index <= (self.followedTurnInVisibleCount or 0) do
+    while index <= rings do
         self:BlinkPin(self.followedTurnInPool[index], alpha, dimmed)
         index = index + 1
     end
     index = 1
-    while index <= (self.dotBorderVisibleCount or 0) do
+    while index <= borders do
         self:BlinkPin(self.dotBorderPool[index], alpha, dimmed)
         index = index + 1
     end
@@ -4010,6 +4302,11 @@ local function CollectFlashTargets(questId)
     if vendors and vendors.AppendFlashTargets then
         vendors:AppendFlashTargets(targets, questId)
     end
+    -- The mark of "Show on map" (Map/MapGuide.lua).
+    local guide = UQ:GetModule("MapGuide")
+    if guide then
+        guide:AppendFlashTargets(targets, questId)
+    end
     return targets
 end
 
@@ -4219,6 +4516,17 @@ end
 -- Only visible pins are considered: a pooled pin that fell out of range on
 -- the last rebuild keeps its stale map fractions, and the visible counts are
 -- the only thing that separates a placed marker from a hidden one.
+-- The canvas the cluster radius is measured on: as drawn on unrealMap's seamless
+-- map, where far more markers meet than on the canvas at its own size.
+function WorldMapPins:ClusterCanvasSize()
+    local width, height = Client.GetWorldMapCanvasSize()
+    local zoom = Client.GetWorldMapZoom()
+    if width and height and zoom.seamless then
+        return width * zoom.zoom, height * zoom.zoom
+    end
+    return width, height
+end
+
 function WorldMapPins:AppendNearbyPins(cluster, hovered, pool, visibleCount, width, height)
     local omitted = 0
     local index = 1
@@ -4254,7 +4562,7 @@ function WorldMapPins:CollectClusterPins(pin)
     if type(pin.unrealQuestMapX) ~= "number" or type(pin.unrealQuestMapY) ~= "number" then
         return cluster, 0
     end
-    local width, height = Client.GetWorldMapCanvasSize()
+    local width, height = self:ClusterCanvasSize()
     if not width or not height then
         return cluster, 0
     end
@@ -4915,6 +5223,55 @@ function WorldMapPins:CollectPatrolSegments(database, unitIds, areaId)
     return segments
 end
 
+-- The same for every zone of unrealMap's seamless map (`scene`), each segment
+-- with its zone and its length on the shown zone's canvas; without a scene, the
+-- one zone's.
+function WorldMapPins:CollectScenePatrols(database, unitIds, areaId, scene)
+    if not scene then
+        return self:CollectPatrolSegments(database, unitIds, areaId)
+    end
+    local segments = {}
+    if scene.wide or type(unitIds) ~= "table" then
+        return segments
+    end
+    local byArea = {}
+    local unitId
+    for unitId in pairs(unitIds) do
+        local record = database:GetUnit(unitId)
+        local coords = type(record) == "table" and record.coords
+        local index = 1
+        local total = type(coords) == "table" and table.getn(coords) or 0
+        while index <= total do
+            local pointArea = coords[index][3]
+            if pointArea and scene.boxes[pointArea] then
+                byArea[pointArea] = byArea[pointArea] or {}
+                byArea[pointArea][unitId] = true
+            end
+            index = index + 1
+        end
+    end
+    local sceneIndex = 1
+    local sceneTotal = table.getn(scene.areaIds)
+    while sceneIndex <= sceneTotal do
+        local sceneArea = scene.areaIds[sceneIndex]
+        if byArea[sceneArea] then
+            local found = self:CollectPatrolSegments(database, byArea[sceneArea], sceneArea)
+            local high = scene.boxes[sceneArea][4]
+            local index = 1
+            local total = table.getn(found)
+            while index <= total do
+                local segment = found[index]
+                segment.areaId = sceneArea
+                segment.length = segment.length * high
+                table.insert(segments, segment)
+                index = index + 1
+            end
+        end
+        sceneIndex = sceneIndex + 1
+    end
+    return segments
+end
+
 -- One pass along the collected route, stamping at a fixed spacing. Contiguous
 -- segments share the running distance, so a stamp never restarts at a shared
 -- endpoint and the source's many short segments produce an evenly spaced path
@@ -4942,7 +5299,8 @@ local function WalkPatrolPath(mapContext, areaId, segments, report, spacing, lim
             local progress = distanceToNext / segment.length
             local x = segment.x1 + (segment.x2 - segment.x1) * progress
             local y = segment.y1 + (segment.y2 - segment.y1) * progress
-            local mapX, mapY = mapContext:DatabaseToCurrentMap(areaId, x, y, report)
+            local mapX, mapY = mapContext:DatabaseToCurrentMap(
+                segment.areaId or areaId, x, y, report)
             if mapX and mapY then
                 local result = visit(placed + 1, mapX, mapY, segment)
                 if result then
@@ -5165,8 +5523,9 @@ function WorldMapPins:DrawHoverPatrol()
         and database and mapContext and self.renderEnabled
         and not self.patrolSceneUnitIds[unitId]
         and Client.GetWorldMapCanvas() then
-        local segments = self:CollectPatrolSegments(
-            database, { [unitId] = true }, areaId)
+        report.seamless = self:SeamlessScene()
+        local segments = self:CollectScenePatrols(
+            database, { [unitId] = true }, areaId, report.seamless)
         if table.getn(segments) > 0 then
             local spacing, pixelsPerUnit = PatrolStrokeSpacing()
             if spacing and spacing > 0 then
@@ -5424,7 +5783,112 @@ function WorldMapPins:ChargePassGap()
     return self.areaCreates or 0
 end
 
+-- What Refresh draws -- one zone, or every zone of unrealMap's seamless map ------
+
+-- { quest, number (its place in the log), areaId } per quest and zone it has
+-- points in; without a scene, every quest once.
+function WorldMapPins:SceneJobs(scene, areaId, quests)
+    local jobs = {}
+    local continentPins = UQ:GetModule("ContinentPins")
+    local index = 1
+    local total = table.getn(quests)
+    while index <= total do
+        local quest = quests[index]
+        if not scene then
+            jobs[index] = { quest = quest, number = index, areaId = areaId }
+        else
+            local areaIds = continentPins:QuestSceneAreas(
+                scene, GetQuestMapIds(quest), quest.isComplete == 1)
+            local areaIndex = 1
+            local areaTotal = table.getn(areaIds)
+            while areaIndex <= areaTotal do
+                table.insert(jobs, { quest = quest, number = index, areaId = areaIds[areaIndex] })
+                areaIndex = areaIndex + 1
+            end
+            self:Breathe(2)
+        end
+        index = index + 1
+    end
+    return jobs
+end
+
+function WorldMapPins:SceneGivers(scene, areaId, database)
+    if not scene then
+        return database:GetAreaQuestGivers(areaId, MAX_GIVER_LOCATIONS)
+    end
+    local continentPins = UQ:GetModule("ContinentPins")
+    local givers = {}
+    local areaIndex = 1
+    local areaTotal = table.getn(scene.areaIds)
+    while areaIndex <= areaTotal do
+        local sceneArea = scene.areaIds[areaIndex]
+        local found = continentPins:WithoutRepeats(
+            database:GetAreaQuestGivers(sceneArea, MAX_GIVER_LOCATIONS), sceneArea)
+        local index = 1
+        local total = table.getn(found)
+        while index <= total do
+            table.insert(givers, found[index])
+            index = index + 1
+        end
+        self:Breathe(10)
+        areaIndex = areaIndex + 1
+    end
+    return givers
+end
+
+function WorldMapPins:SceneTurnIns(scene, areaId, database, quests, config)
+    local inProgress = ShowInProgressTurnIns()
+    if not scene then
+        return CollectTurnInPoints(database, quests, areaId, inProgress, config)
+    end
+    local continentPins = UQ:GetModule("ContinentPins")
+    local byArea = {}
+    local index = 1
+    local total = table.getn(quests)
+    while index <= total do
+        local quest = quests[index]
+        if quest.isComplete == 1 or inProgress then
+            local areaIds = continentPins:QuestSceneAreas(scene, GetQuestMapIds(quest), true)
+            local areaIndex = 1
+            local areaTotal = table.getn(areaIds)
+            while areaIndex <= areaTotal do
+                local held = byArea[areaIds[areaIndex]]
+                if not held then
+                    held = {}
+                    byArea[areaIds[areaIndex]] = held
+                end
+                table.insert(held, quest)
+                areaIndex = areaIndex + 1
+            end
+        end
+        index = index + 1
+    end
+    local points = {}
+    index = 1
+    total = table.getn(scene.areaIds)
+    while index <= total do
+        local sceneArea = scene.areaIds[index]
+        if byArea[sceneArea] then
+            local found = continentPins:WithoutRepeats(CollectTurnInPoints(
+                database, byArea[sceneArea], sceneArea, inProgress, config), sceneArea)
+            local pointIndex = 1
+            local pointTotal = table.getn(found)
+            while pointIndex <= pointTotal do
+                table.insert(points, found[pointIndex])
+                pointIndex = pointIndex + 1
+            end
+        end
+        index = index + 1
+    end
+    return points
+end
+
 function WorldMapPins:Refresh()
+    -- A rebuild is under way, a share per frame (StepScene): this one waits.
+    if self.sceneThread and not self.sceneRunning then
+        self.dirty = true
+        return
+    end
     local createsBefore = self:ChargePassGap()
     local canvas = Client.GetWorldMapCanvas()
     if not canvas then
@@ -5619,6 +6083,19 @@ function WorldMapPins:Refresh()
     local dotsMode = ObjectiveDotsEnabled()
     local areasMode = ObjectiveAreasEnabled()
     local showAllAreas = ShowAllAreasEnabled()
+    -- Every zone on screen of unrealMap's seamless map. A wide view has every icon but
+    -- no dot nor route: areas instead, the followed quest's alone unless the player
+    -- shows them all (user request, 2026-12-30).
+    local scene = self:SeamlessScene()
+    report.seamless = scene
+    self.sceneUnits = nil
+    if scene then
+        self.sceneUnits = math.min(self.SCENE_UNITS_MAX, self.SCENE_UNITS_PER_TICK
+            + self.SCENE_UNITS_PER_ZONE * (table.getn(scene.areaIds) - 1))
+        if scene.wide then
+            dotsMode, areasMode = false, true
+        end
+    end
     self.objectiveDotsMode = dotsMode
     local areaContours = AreaContours()
     if areaContours then
@@ -5645,8 +6122,10 @@ function WorldMapPins:Refresh()
     local quests = questState:GetOrderedQuests()
     self.relevantBagItemIds = self:GetRelevantBagItemIds(quests)
     self.lastBagSignature = RelevantBagSignature(self.relevantBagItemIds)
-    local questIndex = 1
-    local questTotal = table.getn(quests)
+    -- One pass per quest and zone.
+    local jobs = self:SceneJobs(scene, areaId, quests)
+    local jobIndex = 1
+    local jobTotal = table.getn(jobs)
 
     -- Built once per refresh and reused by the giver pass below: a quest
     -- already in the player's log is never also "still to take".
@@ -5655,10 +6134,14 @@ function WorldMapPins:Refresh()
     -- A hidden quest stays fully active (activeQuestIds above is unaffected,
     -- so its giver never reappears as "still to take"); only its own area
     -- tiles and turn-in marker are withheld below.
-    while questIndex <= questTotal do
-        local quest = quests[questIndex]
+    while jobIndex <= jobTotal do
+        local quest, questIndex = jobs[jobIndex].quest, jobs[jobIndex].number
+        local areaId = jobs[jobIndex].areaId
         local locations, unknown, usedIds = CollectQuestMapLocations(
             quest, areaId, quest and quest.isComplete == 1, rebuildConfig)
+        if scene then
+            locations = UQ:GetModule("ContinentPins"):WithoutRepeats(locations, areaId)
+        end
         if usedIds > 0 then
             matchedQuests = matchedQuests + 1
             local complete = quest.isComplete == 1
@@ -5692,6 +6175,7 @@ function WorldMapPins:Refresh()
                 while AREA_RENDER_ENABLED and locationIndex <= locationTotal do
                     local location = locations[locationIndex]
                     local dotKey = tostring(location.x) .. ":" .. tostring(location.y)
+                        .. ":" .. tostring(areaId)
                     local owner = dotOwners[dotKey]
                     if owner then
                         -- This point already has a frame. Which quest the one
@@ -5759,6 +6243,7 @@ function WorldMapPins:Refresh()
                         end
                     end
                     locationIndex = locationIndex + 1
+                    self:Breathe(1)
                 end
             end
             if areasMode and not complete then
@@ -5772,6 +6257,11 @@ function WorldMapPins:Refresh()
                 -- revealed one must keep its hover while the cursor moves
                 -- from the POI into it.
                 local pinnedArea = isMain or showAllAreas
+                local cellWidth, cellHeight = questTarget.CELL_PERCENT, questTarget.CELL_PERCENT
+                if scene then
+                    cellWidth = cellWidth * scene.boxes[areaId][3]
+                    cellHeight = cellHeight * scene.boxes[areaId][4]
+                end
                 local componentIndex = 1
                 local componentTotal = table.getn(components)
                 while componentIndex <= componentTotal do
@@ -5787,8 +6277,7 @@ function WorldMapPins:Refresh()
                             if area then
                                 ApplyObjectiveStyle(area, false)
                                 if Client.PositionWorldMapArea(
-                                    area, areaX, areaY,
-                                    questTarget.CELL_PERCENT, questTarget.CELL_PERCENT) then
+                                    area, areaX, areaY, cellWidth, cellHeight) then
                                     area.unrealQuestQuest = quest
                                     area.unrealQuestSharedQuests = nil
                                     area.unrealQuestIsMain = false
@@ -5807,6 +6296,7 @@ function WorldMapPins:Refresh()
                             end
                         end
                         cellIndex = cellIndex + 1
+                        self:Breathe(1)
                     end
 
                     componentIndex = componentIndex + 1
@@ -5829,7 +6319,8 @@ function WorldMapPins:Refresh()
             end
 
             local markerPin = nil
-            if MARKER_RENDER_ENABLED and markerComponent and markerIndex <= MAX_MARKERS then
+            if MARKER_RENDER_ENABLED and markerComponent
+                and markerIndex <= (scene and self.SCENE_MARKERS.quests or MAX_MARKERS) then
                 local markerX, markerY = mapContext:DatabaseToCurrentMap(
                     areaId, markerComponent.x, markerComponent.y, report)
                 if markerX and markerY then
@@ -5864,9 +6355,11 @@ function WorldMapPins:Refresh()
                 assignIndex = assignIndex + 1
             end
         end
-        questIndex = questIndex + 1
+        jobIndex = jobIndex + 1
+        self:Breathe(usedIds > 0 and 20 or 2)
     end
     if areaContours then areaContours:FinishPass() end
+    self:Breathe(self.SCENE_UNITS_PER_TICK)
 
     local giverMarkerIndex = 1
     -- The patrol set records successfully placed markers, not merely database
@@ -5882,10 +6375,11 @@ function WorldMapPins:Refresh()
         if eligibility then
             eligibility:RefreshPlayer()
         end
-        local givers = database:GetAreaQuestGivers(areaId, MAX_GIVER_LOCATIONS)
+        local givers = self:SceneGivers(scene, areaId, database)
         local giverIndex = 1
         local giverTotal = table.getn(givers)
-        while giverIndex <= giverTotal and giverMarkerIndex <= MAX_GIVER_MARKERS do
+        local giverLimit = scene and self.SCENE_MARKERS.givers or MAX_GIVER_MARKERS
+        while giverIndex <= giverTotal and giverMarkerIndex <= giverLimit do
             local giver = givers[giverIndex]
             local availableQuestIds = {}
             local lowLevel = false
@@ -5894,7 +6388,8 @@ function WorldMapPins:Refresh()
                     giver.questIds, activeQuestIds, questHistory, eligibility, rebuildConfig)
             end
             if table.getn(availableQuestIds) > 0 then
-                local markerX, markerY = mapContext:DatabaseToCurrentMap(areaId, giver.x, giver.y, report)
+                local markerX, markerY = mapContext:DatabaseToCurrentMap(
+                    giver.areaId, giver.x, giver.y, report)
                 if markerX and markerY then
                     local pin = self:GetGiverPin(giverMarkerIndex)
                     if pin then
@@ -5917,21 +6412,24 @@ function WorldMapPins:Refresh()
                 end
             end
             giverIndex = giverIndex + 1
+            self:Breathe(1)
         end
     end
+    self:Breathe(self.SCENE_UNITS_PER_TICK)
 
     -- Turn-in "?" markers. This pass needs no readiness gate of its own: it
     -- walks the quest log, not the database, and every resolved or ambiguous
     -- candidate set it reads exists only after the title index is ready -- a
     -- condition Refresh checked above.
     local turnInMarkerIndex = 1
-    local turnInPoints = CollectTurnInPoints(
-        database, quests, areaId, ShowInProgressTurnIns(), rebuildConfig)
+    local turnInPoints = self:SceneTurnIns(scene, areaId, database, quests, rebuildConfig)
     local turnInIndex = 1
     local turnInTotal = table.getn(turnInPoints)
-    while turnInIndex <= turnInTotal and turnInMarkerIndex <= MAX_TURNIN_MARKERS do
+    local turnInLimit = scene and self.SCENE_MARKERS.turnIns or MAX_TURNIN_MARKERS
+    while turnInIndex <= turnInTotal and turnInMarkerIndex <= turnInLimit do
         local point = turnInPoints[turnInIndex]
-        local markerX, markerY = mapContext:DatabaseToCurrentMap(areaId, point.x, point.y, report)
+        local markerX, markerY = mapContext:DatabaseToCurrentMap(
+            point.areaId, point.x, point.y, report)
         if markerX and markerY then
             local pin = self:GetTurnInPin(turnInMarkerIndex)
             if pin then
@@ -5956,13 +6454,14 @@ function WorldMapPins:Refresh()
         end
         turnInIndex = turnInIndex + 1
     end
+    self:Breathe(self.SCENE_UNITS_PER_TICK)
 
     -- Draw after both quest-marker passes so a moving quest ender keeps its
     -- route visible while the player is returning to it. Once the last marker
     -- for that NPC is filtered, capped or otherwise not placed, its unit ID is
     -- absent from the set and the path disappears on this same rebuild.
-    local patrolSegments = self:CollectPatrolSegments(
-        database, visiblePatrolUnitIds, areaId)
+    local patrolSegments = self:CollectScenePatrols(
+        database, visiblePatrolUnitIds, areaId, scene)
     local patrolTargetIndex, patrolFailures = self:DrawPatrolHoverTargets(
         mapContext, areaId, patrolSegments, report)
     pinFailures = pinFailures + patrolFailures
@@ -5979,8 +6478,8 @@ function WorldMapPins:Refresh()
         objectivePatrolUnitIds[objectiveUnitId] = nil
     end
     local strokeSegments = patrolSegments
-    local objectiveSegments = self:CollectPatrolSegments(
-        database, objectivePatrolUnitIds, areaId)
+    local objectiveSegments = self:CollectScenePatrols(
+        database, objectivePatrolUnitIds, areaId, scene)
     local objectiveSegmentTotal = table.getn(objectiveSegments)
     if objectiveSegmentTotal > 0 then
         strokeSegments = {}
@@ -6015,13 +6514,15 @@ function WorldMapPins:Refresh()
     -- A pin hover held across this rebuild keeps its route: the scene may now
     -- draw that creature itself, in which case this hides the separate copy.
     self:DrawHoverPatrol()
+    self:Breathe(self.SCENE_UNITS_PER_TICK)
 
-    self.visibleCount = HidePoolFrom(self.pool, markerIndex)
-    self.areaVisibleCount = HidePoolFrom(self.areaPool, areaIndex)
-    self.giverVisibleCount = HidePoolFrom(self.giverPool, giverMarkerIndex)
-    self.patrolVisibleCount = HidePoolFrom(self.patrolPool, patrolTargetIndex)
-    self.strokeVisibleCount = HidePoolFrom(self.strokePool, patrolStrokeIndex)
-    self.turnInVisibleCount = HidePoolFrom(self.turnInPool, turnInMarkerIndex)
+    self.visibleCount = HidePoolFrom(self.pool, markerIndex, true)
+    self.areaVisibleCount = HidePoolFrom(self.areaPool, areaIndex, true)
+    self.giverVisibleCount = HidePoolFrom(self.giverPool, giverMarkerIndex, true)
+    self.patrolVisibleCount = HidePoolFrom(self.patrolPool, patrolTargetIndex, true)
+    self.strokeVisibleCount = HidePoolFrom(self.strokePool, patrolStrokeIndex, true)
+    self.turnInVisibleCount = HidePoolFrom(self.turnInPool, turnInMarkerIndex, true)
+    self:Breathe(self.SCENE_UNITS_PER_TICK)
     self:RefreshDotBordersAndFollowedTurnIns()
     self:DrawNavigatorDebugTarget(mapContext, areaId, report)
 
@@ -6105,8 +6606,11 @@ function WorldMapPins:Refresh()
         end
     end
     -- The layer was just rewritten, so every visible marker is re-forced by
-    -- the settle sweep for the next few seconds.
-    self:MarkSettling()
+    -- the settle sweep for the next few seconds. Not behind the marker layer
+    -- (PrepareLayer).
+    if not self.sceneRunning then
+        self:MarkSettling()
+    end
     -- ...and the map-opened check in ReapplyVisiblePools must not run a second
     -- whole pass over what was just placed (the rebuild an opening consumes);
     -- nor the resize and zoom checks, since placement used the current ones.
@@ -6340,8 +6844,8 @@ function WorldMapPins:RefreshContinent(mapContext, questState, report)
     end
 
     self.patrolSceneUnitIds = {}
-    self.visibleCount = HidePoolFrom(self.pool, markerIndex)
-    self.turnInVisibleCount = HidePoolFrom(self.turnInPool, turnInIndex)
+    self.visibleCount = HidePoolFrom(self.pool, markerIndex, true)
+    self.turnInVisibleCount = HidePoolFrom(self.turnInPool, turnInIndex, true)
     self:RefreshDotBordersAndFollowedTurnIns()
     self:MarkPass("rebuild:continent")
     self:MarkSettling()
@@ -6445,7 +6949,9 @@ function WorldMapPins:GetQuestCanvasBounds(quest)
     local u0, v0, u1, v1, count = 1, 1, 0, 0, 0
     local function Take(pin)
         local u, v = pin and pin.unrealQuestMapX, pin and pin.unrealQuestMapY
-        if type(u) ~= "number" or type(v) ~= "number" then
+        if type(u) ~= "number" or type(v) ~= "number"
+            -- unrealMap's seamless map: the shown zone's own markers.
+            or u < 0 or u > 1 or v < 0 or v > 1 then
             return
         end
         if u < u0 then u0 = u end

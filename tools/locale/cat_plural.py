@@ -88,6 +88,22 @@ PLURALS = {
     "OTHER": ("+ %s more markers here", "+ %s autres marqueurs ici",
               "+ ещё %s маркеров здесь", "+ 此处还有 %s 个标记"),
 },
+"DUNGEON_STEPS": {
+    "ONE":   ("%s earlier quest to do first", "%s quete a faire avant",
+              "Сначала нужно выполнить %s задание", None),
+    "FEW":   (None, None, "Сначала нужно выполнить %s задания", None),
+    "MANY":  (None, None, "Сначала нужно выполнить %s заданий", None),
+    "OTHER": ("%s earlier quests to do first", "%s quetes a faire avant",
+              "Сначала нужно выполнить %s заданий", "需先完成 %s 个前置任务"),
+},
+"DUNGEON_MORE_STEPS": {
+    "ONE":   ("... then %s more", "... puis %s autre",
+              "... затем ещё %s", None),
+    "FEW":   (None, None, "... затем ещё %s", None),
+    "MANY":  (None, None, "... затем ещё %s", None),
+    "OTHER": ("... then %s more", "... puis %s autres",
+              "... затем ещё %s", "……然后还有 %s 个"),
+},
 "MAP_MORE_QUESTS": {
     "ONE":   ("+ %s more quest here", "+ %s autre quete ici",
               "+ ещё %s задание здесь", None),

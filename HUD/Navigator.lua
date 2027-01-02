@@ -956,24 +956,28 @@ function Navigator:ComputeQuestDistances()
     return yards
 end
 
-function Navigator:RefreshContext()
-    self.context = nil
-    self:RegisterHostMover()
+local function Describe(target, areaId)
+    return {
+        areaId = areaId,
+        targetX = target.x,
+        targetY = target.y,
+        markArea = target.markArea or areaId,
+        markX = target.markX or target.x,
+        markY = target.markY or target.y,
+        complete = target.complete,
+        targetKind = target.kind,
+        targetTitle = target.quest and target.quest.title,
+        targetTitleKey = target.quest and target.quest.titleKey,
+    }
+end
 
-    local config = Config()
-    if config and config:Get("navigatorEnabled") == false then
-        self.contextReason = "disabledBySetting"
-        return
-    end
-    if not self:RotationSupported() then
-        self.contextReason = "noRotation"
-        return
-    end
-
+-- The nearest eligible node of the followed quest, or of any quest while following
+-- is automatic. Returns the target, the player's area, the followed quest's key and
+-- whether that is automatic; or nil and why.
+function Navigator:SelectTarget(config)
     local mapContext = MapContext()
     if not mapContext then
-        self.contextReason = "noMapContext"
-        return
+        return nil, "noMapContext"
     end
     -- The same gate the map pins and the retired marker use: a uniquely
     -- resolved player area, and a view that can project the player. Sharing it
@@ -981,25 +985,21 @@ function Navigator:RefreshContext()
     -- quest is locatable at all.
     local areaId, _, why = mapContext:GetCurrentZoneView(true)
     if not areaId then
-        self.contextReason = why or "noZoneView"
-        return
+        return nil, why or "noZoneView"
     end
 
     local questTarget = QuestTarget()
     if not questTarget then
-        self.contextReason = "noQuestTarget"
-        return
+        return nil, "noQuestTarget"
     end
     local eastPerPercent, southPerPercent = questTarget:ToYards(areaId, 1, 1)
     if not eastPerPercent or not southPerPercent then
-        self.contextReason = "noZoneDimensions"
-        return
+        return nil, "noZoneDimensions"
     end
 
     local built, sceneWhy = self:EnsureScene(areaId, config)
     if not built then
-        self.contextReason = sceneWhy or "questSceneUnavailable"
-        return
+        return nil, sceneWhy or "questSceneUnavailable"
     end
 
     -- The target order depends on the player's position, unlike the old
@@ -1008,8 +1008,7 @@ function Navigator:RefreshContext()
     -- arrow tick.
     local playerU, playerV = Client.GetPlayerMapPosition("player")
     if not playerU then
-        self.contextReason = "playerNotOnView"
-        return
+        return nil, "playerNotOnView"
     end
     local mainQuest = UQ:GetModule("MainQuest")
     local followingKey = mainQuest and mainQuest:Get() or nil
@@ -1028,9 +1027,31 @@ function Navigator:RefreshContext()
         targetWhy = searchWhy or targetWhy
     end
     if not target then
-        self.contextReason = targetWhy or "noTarget"
+        return nil, targetWhy or "noTarget"
+    end
+    return target, areaId, followingKey, automatic
+end
+
+function Navigator:RefreshContext()
+    self.context = nil
+    self:RegisterHostMover()
+
+    local config = Config()
+    if config and config:Get("navigatorEnabled") == false then
+        self.contextReason = "disabledBySetting"
         return
     end
+    if not self:RotationSupported() then
+        self.contextReason = "noRotation"
+        return
+    end
+
+    local target, areaId, followingKey, automatic = self:SelectTarget(config)
+    if not target then
+        self.contextReason = areaId
+        return
+    end
+    local mainQuest = UQ:GetModule("MainQuest")
 
     if not self:GetFrame() then
         self.contextReason = "noNavigatorFrame"
@@ -1051,18 +1072,26 @@ function Navigator:RefreshContext()
     end
 
     self.contextReason = nil
-    self.context = {
-        areaId = areaId,
-        targetX = target.x,
-        targetY = target.y,
-        markArea = target.markArea or areaId,
-        markX = target.markX or target.x,
-        markY = target.markY or target.y,
-        complete = target.complete,
-        targetKind = target.kind,
-        targetTitle = target.quest and target.quest.title,
-        targetTitleKey = target.quest and target.quest.titleKey,
-    }
+    self.context = Describe(target, areaId)
+end
+
+-- Where the followed quest leads, for the route on the ground (Map/QuestRoute.lua): the
+-- arrow's own target, chosen here when the arrow is off or cannot be drawn. The shape of
+-- `context`, or nil and why.
+local NO_ARROW = { disabledBySetting = true, noRotation = true, noNavigatorFrame = true }
+
+function Navigator:GetFollowTarget()
+    if self.context then
+        return self.context
+    end
+    if not NO_ARROW[self.contextReason] then
+        return nil, self.contextReason
+    end
+    local target, areaId = self:SelectTarget(Config())
+    if not target then
+        return nil, areaId
+    end
+    return Describe(target, areaId)
 end
 
 -- The fast half ---------------------------------------------------------------

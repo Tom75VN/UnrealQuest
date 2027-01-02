@@ -289,6 +289,10 @@ local defaults = {
     -- of minimapPinsClampEdge: it is one arrow for the quest the player chose,
     -- not the incidental markers that switch quietens. See Map/MinimapPins.lua.
     minimapFollowArrow = true,
+    -- The route on the ground to the followed quest, as dots on the world map and
+    -- the minimap. Never drawn where unrealMap draws a route of its own. See
+    -- Map/QuestRoute.lua.
+    questRoute = true,
     -- Keeps the game's own player arrow readable at the centre of the
     -- minimap. Every pin is created in the measured level-120 band, which is
     -- far above the arrow, so a dot standing on the player used to bury it.
@@ -582,6 +586,12 @@ local defaults = {
     settingsRelativePoint = "CENTER",
     settingsX = 0,
     settingsY = 0,
+
+    -- Where the "Dungeon quests" window was dragged; same rule.
+    dungeonPoint = "CENTER",
+    dungeonRelativePoint = "CENTER",
+    dungeonX = 0,
+    dungeonY = 0,
 
     -- Main quest and the HUD waypoint marker ---------------------------------
 

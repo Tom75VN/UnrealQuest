@@ -1045,6 +1045,16 @@ function MapContext:DatabaseToCurrentMap(areaId, x, y, report)
     else
         viewedAreaId, report = self:GetViewedZone()
     end
+    -- unrealMap's seamless map (ContinentPins:SeamlessScene): every zone on
+    -- screen has its place on the shown zone's canvas, mostly outside 0..1.
+    local scene = report and report.seamless
+    if scene then
+        local box = scene.boxes[areaId]
+        if not box then
+            return nil, "differentArea"
+        end
+        return box[1] + x / 100 * box[3], box[2] + y / 100 * box[4]
+    end
     if viewedAreaId ~= areaId then
         return nil, "differentArea"
     end

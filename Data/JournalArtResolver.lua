@@ -24,6 +24,31 @@ local function AreaZoneArt(index, mapContext, areaId)
     return parentId and index[parentId] or nil
 end
 
+-- The instances whose art is listed under an area with another name.
+local INSTANCE_ART = {
+    [109] = "Dungeons\\sunken-temple", -- The Temple of Atal'Hakkar
+    [531] = "Raids\\ahnqiraj", -- Temple of Ahn'Qiraj
+}
+
+-- The art key of a dungeon or raid by its map ID, or nil.
+function Resolver:InstanceArt(mapId)
+    if not self.instanceArt then
+        local mapContext = UQ:GetModule("MapContext")
+        if not mapContext or type(UQ.journalZoneArt) ~= "table" then
+            return nil
+        end
+        self.instanceArt = INSTANCE_ART
+        local areaId, art
+        for areaId, art in pairs(UQ.journalZoneArt) do
+            local instanceMap = mapContext:GetInstanceMapForArea(areaId)
+            if instanceMap then
+                self.instanceArt[instanceMap] = art
+            end
+        end
+    end
+    return self.instanceArt[mapId]
+end
+
 -- Class and profession art (Data/JournalZoneArt.lua) by quest-log header
 -- name, every listed locale's name at once: the header is read in whatever
 -- language the client runs, never the addon's. Built once.

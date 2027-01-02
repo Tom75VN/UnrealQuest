@@ -30,6 +30,12 @@ STRINGS = {
     "/uq quests    текущая модель журнала заданий",
     "/uq quests    当前任务日志模型",
 ),
+"CMD_HELP_DUNGEONS": (
+    "/uq dungeons  open or close the dungeon quests window",
+    "/uq dungeons  ouvrir ou fermer la fenetre des quetes de donjon",
+    "/uq dungeons  открыть или закрыть окно заданий подземелий",
+    "/uq dungeons  打开或关闭地下城任务窗口",
+),
 "CMD_HELP_EVENTS": (
     "/uq events    which quest events this client accepted and fired",
     "/uq events    quels événements de quête ce client a acceptés et déclenchés",

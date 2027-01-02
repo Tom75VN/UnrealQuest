@@ -2402,7 +2402,7 @@ for path in toc_files(os.path.join(ADDONS, "unrealQuest", "unrealQuest.toc")):
 
 check("world data populated", rt.eval("UnrealQuestData ~= nil and UnrealQuestData.quests ~= nil"))
 
-check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '0.10.2'"))
+check("namespace created", rt.eval("UnrealQuest ~= nil and UnrealQuest.version == '1.0.0'"))
 check("slash command registered", rt.eval("SlashCmdList.UNREALQUEST == nil"),
       "should still be nil before init")
 
@@ -7905,10 +7905,11 @@ missing_icons = sorted(set(
         os.path.join(ADDONS, "unrealQuest", "media", "Textures", "Icons", *(name.split("/") )) + ".tga")))
 check("every node icon the table names ships in media/Textures/Icons", not missing_icons,
       ", ".join(missing_icons))
-entrance_icons = ["dungeon-entrance.tga", "raid-entrance.tga"]
+entrance_icons = ["dungeon-entrance.tga", "raid-entrance.tga",
+                  "dungeon-entrance-turning.blp", "raid-entrance-turning.blp"]
 missing_entrance_icons = [name for name in entrance_icons if not os.path.isfile(
     os.path.join(ADDONS, "unrealQuest", "media", "Textures", "Icons", name))]
-check("the dungeon and raid entrance artwork ships as TGA", not missing_entrance_icons,
+check("the dungeon and raid entrance artwork ships", not missing_entrance_icons,
       ", ".join(missing_entrance_icons))
 check("the entrance and node rows sit under the service rows behind one rule", rt.eval("""(function()
     local entrance = getglobal("UnrealQuestNpcFilterRow13")
@@ -8190,6 +8191,38 @@ check("the finder gives dungeon and raid entrances their own map icons",
     end
     return dungeon and raid
 end)()"""))
+check("entrances turn on the world map, and a pin used again shows a whole icon",
+      rt.eval("""(function()
+    local pins, client = UnrealQuest:GetModule('NpcPins'), UnrealQuest.Client
+    local driver = UnrealQuest:GetModule('Driver')
+    local targets, scene, now, open = pins.targets, pins.scene, client.Now, client.IsWorldMapOpen
+    local clock = 100
+    client.Now = function() return clock end
+    client.IsWorldMapOpen = function() return true end
+    pins.scene, pins.targets = nil, pins:BuildTargets(17, { instances = true }, 1)
+    pins:DrawWorldMap()
+    local pin = pins.worldPool[1]
+    local seen, count, step = {}, 0, 0
+    local result = pins.worldVisible == 3 and string.find(pin.unrealQuestTexture:GetTexture(), 'dungeon-entrance-turning', 1, true) ~= nil
+    while step < 128 do
+        clock = clock + 4 / 64
+        result = pins:TurnEntrances() and result
+        if not seen[pin.unrealQuestPicture] then count = count + 1 end
+        seen[pin.unrealQuestPicture] = true
+        step = step + 1
+    end
+    result = result and count == 64 and seen[0] and seen[63]
+        and driver.jobsByName['map.entranceturn'].active and driver.jobsByName['map.entranceturn'].moveHeld
+    client.IsWorldMapOpen = function() return false end
+    pins:TurnEntrances()
+    result = result and not driver.jobsByName['map.entranceturn'].active
+    client.SetWorldMapPinTexture(pin, client.NPC_SERVICE_ICON_ROOT .. 'vendor')
+    result = result and pin.unrealQuestPicture == nil
+    client.Now, client.IsWorldMapOpen = now, open
+    pins.targets, pins.scene, pins.dirty = targets, scene, true
+    pins:Refresh()
+    return result and true or false
+end)()"""))
 # The source VMaNGOS creature.map field decides which creatures are globally
 # instance-only. Hakkari Priest is the one such ranked creature whose reduced
 # record still carries outdoor-map coordinates.
@@ -8319,6 +8352,27 @@ check("clearing the last category hides both pin pools", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('NpcPins')
     return pins.worldVisible == 0 and pins.minimapVisible == 0
 end)()"""))
+rt.execute("""
+    UQ_TEST_ANCHOR = CreateFrame('Button', nil, WorldMapFrame)
+    UQ_TEST_ENTRIES = { { key = 'questMarkers', label = 'Quest markers', checked = true } }
+    UnrealQuest.Client.ShowNpcFilterMenu(UQ_TEST_ANCHOR, UQ_TEST_ENTRIES, nil, 'below')
+""")
+check("the map's Filters menu is on the map, out of reach of the HUD veil", rt.eval("""(function()
+    local menu = UnrealQuestWorldMapFilterMenu
+    local row = UnrealQuestNpcFilterGridRow1
+    return menu and menu:IsShown() and menu.parent == WorldMapFrame
+        and row.parent == menu and not UnrealQuestNpcFilterMenu:IsShown()
+        and UnrealQuest.Client.IsNpcFilterMenuShown(UQ_TEST_ANCHOR)
+end)()"""))
+rt.execute("""
+    UnrealQuest.Client.ShowNpcFilterMenu(UnrealQuestTrackerNpcFinder, UQ_TEST_ENTRIES)
+""")
+check("the spyglass menu takes over from the map's menu", rt.eval("""(function()
+    return UnrealQuestNpcFilterMenu:IsShown()
+        and not UnrealQuestWorldMapFilterMenu:IsShown()
+        and not UnrealQuestNpcFilterGridRow1:IsShown()
+end)()"""))
+rt.execute("UnrealQuest.Client.HideNpcFilterMenu()")
 
 print("quest vendor points")
 # "Give Gerard a Drink" (16) wants one Refreshing Spring Water, which nothing in
@@ -11756,7 +11810,9 @@ check("quest areas carry numbered POI circle markers", rt.eval("""(function()
     return pins.visibleCount > 0 and marker ~= nil and marker.shown == true
         and marker.width == UnrealQuest.Client.WORLD_MAP_QUEST_POI_SIZE and marker.height == UnrealQuest.Client.WORLD_MAP_QUEST_POI_SIZE
         -- Glow (+2) and circle (+3) both clear a dot (+1) over the cells (+0).
+        -- The followed quest's number is lifted above that.
         and marker.frameLevel == pins.areaPool[1].frameLevel + 4
+            + (marker.unrealQuestNumberLift or 0)
         and marker.mouseEnabled ~= false
         and marker.unrealQuestTexture.path
             == UnrealQuest.Client.WORLD_MAP_QUEST_POI_NUMBER_TEXTURE
@@ -11844,6 +11900,20 @@ check("quest numbers past the atlas are written as text over a transparent glyph
 end)()"""))
 check("quest-number badge refuses values below 1", rt.eval(
     "UnrealQuest.Client.SetWorldMapQuestNumber(UQ_TEST_QUEST_POI_MARKER, 0, false) == false"))
+check("the followed quest number sits above the others, and comes back down", rt.eval("""(function()
+    local client = UnrealQuest.Client
+    local marker = UQ_TEST_QUEST_POI_MARKER
+    local glow = marker.unrealQuestGlowLayer
+    client.SetWorldMapQuestNumber(marker, 3, false)
+    local own, under = marker:GetFrameLevel(), glow:GetFrameLevel()
+    local lift = client.FOLLOWED_QUEST_NUMBER_LIFT
+    client.SetWorldMapQuestNumber(marker, 3, true)
+    client.SetWorldMapQuestNumber(marker, 3, true)
+    local raised = marker:GetFrameLevel() == own + lift
+        and glow:GetFrameLevel() == under + lift and under + lift > own
+    client.SetWorldMapQuestNumber(marker, 3, false)
+    return raised and marker:GetFrameLevel() == own and glow:GetFrameLevel() == under
+end)()"""))
 check("stable map refresh reapplies cached area positions", rt.eval("""(function()
     local pins = UnrealQuest:GetModule('WorldMapPins')
     local area = pins and pins.areaPool[1]
@@ -15469,6 +15539,86 @@ check("mobile dialogue centres the card with its panel", rt.eval("""(function()
     UQ_TEST_SCREEN_WIDTH, UQ_TEST_SCREEN_HEIGHT = priorWidth, priorScreen
     return grouped and alone
 end)()"""))
+# The option rows beside the card stay inside a mobile screen in every theme:
+# the card moves left, then the rows narrow, then they go under the card.
+check("mobile dialogue options never leave the screen", rt.eval("""(function()
+    local Client = UnrealQuest.Client
+    local frame = UnrealQuestDialogueFrame
+    local scroll = UnrealQuestDialogueOptionsScroll
+    local priorAndroid, priorWidth, priorTheme = IsAndroidClient, UIParent.width, frame.unrealQuestTheme
+    local priorMode, priorHeight = frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight
+    local priorRows, priorCard = frame.unrealQuestSideRows, frame.unrealQuestCard
+    local priorFit = frame.unrealQuestFitWidth
+    UQ_TEST_SIDE = ''
+    local function Android(on)
+        IsAndroidClient = on and function() return 1 end or nil
+        Client.ForgetSymbol("IsAndroidClient")
+        frame.unrealQuestTheme = nil
+    end
+    local function Lay(theme, screen, rows)
+        UIParent.width = screen
+        frame.unrealQuestTheme = nil
+        frame.unrealQuestFitWidth = nil
+        Client.SetQuestDialogueTheme(frame, theme)
+        frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight = false, 120
+        frame.unrealQuestSideRows, frame.unrealQuestCard = rows, "conversation"
+        Client.LayQuestDialogueCard(frame)
+        Client.LayoutQuestDialogue(frame)
+    end
+    local themes = { 'parchment', 'horde-light', 'alliance-light', 'alliance', 'horde', 'minimal' }
+    local screens = { 1024, 1184, 1365, 1520, 1706, 1834 }
+    local ok, moved, narrowed, under = true, 0, 0, 0
+    Android(true)
+    for _, theme in ipairs(themes) do
+        for _, screen in ipairs(screens) do
+            for _, rows in ipairs({ 2, 8 }) do
+                Lay(theme, screen, rows)
+                local unit = Client.QUEST_DIALOGUE_UNIT
+                local x, half = frame.point[4], frame:GetWidth() / 2
+                local left, right
+                if scroll.point[1] == 'TOP' then
+                    under = under + 1
+                    left = x - scroll:GetWidth() / 2
+                    right = x + scroll:GetWidth() / 2 + (rows > 5 and 56 * unit or 0)
+                else
+                    left = x - half
+                    right = x + half + scroll.point[4] + scroll:GetWidth()
+                        + (rows > 5 and 56 * unit or 0)
+                    if x < 0 then moved = moved + 1 end
+                    if UnrealQuestDialogueRow1:GetWidth() < 329 * unit then narrowed = narrowed + 1 end
+                end
+                if left < -screen / 2 or right > screen / 2 then
+                    ok = false
+                    UQ_TEST_SIDE = UQ_TEST_SIDE .. theme .. '@' .. screen .. ' '
+                end
+            end
+        end
+    end
+    -- 16:9 keeps the rows on the right in the large themes too.
+    Lay('alliance', 1365, 2)
+    local beside = scroll.point[1] == 'LEFT'
+    -- Quest pages and desktop keep the centred card and full rows.
+    frame.unrealQuestElementsMode = true
+    Client.LayoutQuestDialogue(frame)
+    local quest = frame.point[4] == 0
+    Android(false)
+    Lay('parchment', 800, 2)
+    local desktop = frame.point[4] == 0 and scroll.point[1] == 'LEFT'
+        and math.abs(UnrealQuestDialogueRow1:GetWidth() - 330 * Client.QUEST_DIALOGUE_UNIT) < 0.01
+    UIParent.width = priorWidth
+    IsAndroidClient = priorAndroid
+    Client.ForgetSymbol("IsAndroidClient")
+    frame.unrealQuestTheme = nil
+    Client.SetQuestDialogueTheme(frame, priorTheme)
+    frame.unrealQuestElementsMode, frame.unrealQuestElementsHeight = priorMode, priorHeight
+    frame.unrealQuestSideRows, frame.unrealQuestCard = priorRows, priorCard
+    frame.unrealQuestFitWidth = priorFit
+    Client.LayQuestDialogueCard(frame)
+    Client.LayoutQuestDialogue(frame)
+    UQ_TEST_SIDE = UQ_TEST_SIDE .. 'moved ' .. moved .. ' narrowed ' .. narrowed .. ' under ' .. under
+        .. ' beside ' .. tostring(beside) .. ' quest ' .. tostring(quest) .. ' desktop ' .. tostring(desktop)
+    return ok and moved > 0 and narrowed > 0 and under > 0 and beside and quest and desktop
+end)()"""), str(rt.eval("UQ_TEST_SIDE")))
 # Objective dots grow with a zoomed map on mobile only (user report
 # 2026-12-02: too small to read on a phone); desktop keeps them at their size.
 check("objective dots grow under a zoomed map on mobile only", rt.eval("""(function()
@@ -15974,6 +16124,48 @@ check("quest number icons hide while the mobile map moves",
     Client.worldMapNumbersHidden = nil
     Client.worldMapZoomCache = nil
     return not owner and not layer and withheld and restored and desktopOwner
+end)()"""))
+# The followed quest blinks three times per map opening, then rests at full
+# opacity, a ring hidden mid-breath included.
+check("followed quest blinks three times per map opening, then rests",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local names = { 'pool', 'visibleCount', 'followedTurnInPool',
+        'followedTurnInVisibleCount', 'dotBorderPool', 'dotBorderVisibleCount',
+        'focusDimApplied', 'followBlinkStart', 'followBlinkKey', 'followBlinkDone' }
+    local prior = {}
+    for _, name in ipairs(names) do prior[name] = pins[name] end
+    local priorOpen, priorBlink = Client.IsWorldMapOpen, rawget(pins, 'BlinkPin')
+    local open, writes = true, 0
+    Client.IsWorldMapOpen = function() return open end
+    pins.BlinkPin = function(_, pin, alpha) pin.alpha = alpha; writes = writes + 1 end
+    local ring, hiddenRing = { alpha = 1 }, { alpha = 0.3 }
+    pins.pool, pins.visibleCount = {}, 0
+    pins.followedTurnInPool, pins.followedTurnInVisibleCount = { ring, hiddenRing }, 1
+    pins.dotBorderPool, pins.dotBorderVisibleCount = {}, 0
+    pins.focusDimApplied, pins.followBlinkStart = false, nil
+    local function run()
+        local fades, low = 0, false
+        for _ = 1, 200 do
+            UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.05
+            pins:RunFollowBlink()
+            if ring.alpha < 0.4 and not low then fades, low = fades + 1, true end
+            if ring.alpha > 0.8 then low = false end
+        end
+        local before = writes
+        pins:RunFollowBlink()
+        return fades, ring.alpha == 1 and writes == before
+    end
+    local first, rested = run()
+    local hiddenRestored = hiddenRing.alpha == 1
+    open = false
+    pins:RunFollowBlink()
+    open = true
+    local second, restedAgain = run()
+    Client.IsWorldMapOpen, pins.BlinkPin = priorOpen, priorBlink
+    for _, name in ipairs(names) do pins[name] = prior[name] end
+    return first == 3 and rested and hiddenRestored and second == 3 and restedAgain
 end)()"""))
 # "Hide markers while dragging the map" is off by default: a drag then hides
 # nothing, on mobile or desktop.
@@ -24595,6 +24787,24 @@ check("a dungeon or raid quest page shows that instance's own art", rt.eval("""(
     return caverns == 'Dungeons\\\\wailing-caverns' and kraul == 'Dungeons\\\\razorfen-kraul'
         and core == 'Raids\\\\molten-core'
 end)()"""))
+check("the mobile journal's header button opens the full-screen dungeon page in its place, and its button goes back", rt.eval("""(function()
+    local journal = UnrealQuest:GetModule('MobileJournal')
+    local window, page = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest:GetModule('MobileDungeons')
+    local Client = UnrealQuest.Client
+    local button = UnrealQuestMobileJournalDungeons
+    if not button or not button:IsShown() or button.label.text ~= UnrealQuest.L('DUNGEON_TITLE') then
+        return false
+    end
+    local mobile = Client.IsMobile
+    Client.IsMobile = function() return true end
+    button:GetScript('OnClick')()
+    local opened = window.shown and page.shown and not journal.shown and window.window == nil
+        and UnrealQuestMobileDungeons:IsShown() and UnrealQuestMobileDungeons.allPoints == UIParent
+    UnrealQuestMobileDungeonsJournal:GetScript('OnClick')()
+    Client.IsMobile, window.view = mobile, nil
+    return opened and journal.shown and not window.shown and not page.shown
+        and not UnrealQuestMobileDungeons:IsShown()
+end)()"""))
 rt.execute("""
     function UQ_TEST_JOURNAL_TAP(row)
         local list = UnrealQuestMobileJournalListArea
@@ -29042,6 +29252,425 @@ check("the red reward warning goes away once a reward is picked", rt.eval("""(fu
     frame.unrealQuestTheme = theme
     return warned and calm
 end)()"""))
+# unrealMap's marker layer: hidden with one call for a move, then prepared a
+# share per frame; a change of zone rebuilds the scene behind it the same way.
+check("markers are prepared behind unrealMap's marker layer",
+      rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('WorldMapPins')
+    local Client = UnrealQuest.Client
+    local driver = UnrealQuest:GetModule('Driver')
+    local prior, priorMap, priorOpen = UnrealUI, unrealMap, Client.IsWorldMapOpen
+    local priorSlots, priorView = pins.LAYER_SLOTS_PER_TICK, pins.VIEW_SLOTS_PER_TICK
+    local priorUnits = pins.SCENE_UNITS_PER_TICK
+    local Z = { zoom = 3, version = 1, move = 0 }
+    UnrealUI = {
+        WorldMapZoomState = function() return Z.zoom, Z.version, Z.move end,
+        WorldMapZoomWindow = function() return Z.l, Z.t, Z.r, Z.b end,
+        WorldMapZoomView = function() return true end,
+    }
+    Client.IsWorldMapOpen = function() return true end
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+
+    pins.dirty = true
+    pins:Refresh()
+    want(not pins:SceneStale(), 'a settled scene is not stale')
+    -- Chosen before the first marker, never after.
+    local frames, asked = Client.worldMapMarkerFrames, 0
+    local layer = CreateFrame('Frame', 'UQTestMarkerLayer', WorldMapFrame)
+    layer:SetWidth(WorldMapButton:GetWidth()) layer:SetHeight(WorldMapButton:GetHeight())
+    unrealMap = { MapWindow = {
+        MarkerLayer = function(owner, hooks)
+            asked = asked + 1
+            return owner == 'unrealQuest' and hooks == Client.worldMapLayerHooks and layer
+        end,
+        MarkersHideOnMove = function() return true end,
+    } }
+    Client.ForgetSymbol('unrealMap')
+    want(Client.GetWorldMapMarkerCanvas() == Client.GetWorldMapCanvas() and asked == 0, 'late layer')
+    Client.worldMapMarkerFrames = {}
+    want(Client.GetWorldMapMarkerCanvas() == layer, 'layer taken')
+    Client.worldMapMarkerFrames = frames
+    want(Client.WorldMapLayerHides(), 'hides')
+
+    local hooks = Client.worldMapLayerHooks
+    local function window(x, y, zoom)
+        Z.zoom, Z.move = zoom or Z.zoom, Z.move + 1
+        Z.version = Z.version + (zoom and 1 or 0)
+        Z.l, Z.t, Z.r, Z.b = x - 0.5 / Z.zoom, y - 0.5 / Z.zoom, x + 0.5 / Z.zoom, y + 0.5 / Z.zoom
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.03
+        Client.worldMapZoomCache = nil
+    end
+    local function prepare(limit)
+        local steps, done = 0, false
+        while not done and steps < (limit or 4000) do
+            done = hooks.prepare(steps == 0)
+            steps = steps + 1
+            UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.01
+        end
+        return steps, done
+    end
+    local groups = { { 'pool', 'visibleCount' }, { 'areaPool', 'areaVisibleCount' },
+        { 'dotBorderPool', 'dotBorderVisibleCount' }, { 'giverPool', 'giverVisibleCount' },
+        { 'turnInPool', 'turnInVisibleCount' } }
+    -- Every marker in the window is on the layer and shown, no other one is.
+    local function audit(what)
+        local seen = 0
+        for _, group in ipairs(groups) do for i = 1, pins[group[2]] do
+            local f = pins[group[1]][i]
+            local x, y = f.unrealQuestMapX, f.unrealQuestMapY
+            if type(x) == 'number' and not f.unrealQuestSuppressed then
+                local inside = x >= Z.l and x <= Z.r and y >= Z.t and y <= Z.b
+                if inside then seen = seen + 1 end
+                if (f.shown and true or false) ~= inside or inside and not f.point then
+                    want(false, what .. ': ' .. group[1] .. i)
+                    return seen
+                end
+            end
+        end end
+        return seen
+    end
+
+    pins.LAYER_SLOTS_PER_TICK, pins.VIEW_SLOTS_PER_TICK = 5, 5
+    pins.SCENE_UNITS_PER_TICK = 5
+    local cx, cy, markers = nil, nil, 0
+    for _, group in ipairs(groups) do
+        markers = markers + pins[group[2]]
+        if not cx and pins[group[2]] > 0 then
+            cx, cy = pins[group[1]][1].unrealQuestMapX, pins[group[1]][1].unrealQuestMapY
+        end
+    end
+    want(markers > 5, 'fixture: ' .. markers .. ' markers')
+
+    -- A zoom: every marker placed again for its new scale, in shares.
+    hooks.hide()
+    want(Client.worldMapMarkersHidden and driver.moveHold, 'held while moving')
+    window(cx, cy, 4)
+    local rebuilds = pins.rebuildCount
+    local steps, done = prepare()
+    want(done and steps > 4, 'zoom in shares: ' .. steps)
+    want(audit('zoom') > 0, 'zoom shows something')
+    want(not driver.moveHold and not Client.worldMapMarkersHidden, 'released')
+    want(pins.rebuildCount == rebuilds, 'a zoom rebuilds nothing')
+
+    -- A drag, cut short by another one: nothing is lost and nothing rebuilt.
+    local light, full = pins.lightRestores or 0, pins.fullReapplies or 0
+    hooks.hide()
+    window(cx + 0.2, cy)
+    prepare(2)
+    hooks.hide()
+    want(not pins.sceneThread and not pins.restoring, 'cut short')
+    window(cx, cy + 0.1)
+    steps, done = prepare()
+    want(done, 'after the second drag')
+    audit('drag')
+    want(pins.rebuildCount == rebuilds and not pins.dirty, 'a drag rebuilds nothing')
+    hooks.hide()
+    window(cx, cy)
+    full = pins.fullReapplies
+    prepare()
+    want(pins.fullReapplies == full and audit('light drag') > 0, 'same scale: only the window')
+    -- What the next refresh finds left to do: nothing.
+    pins:Refresh()
+    want(pins.fullReapplies == full and pins.rebuildCount == rebuilds, 'nothing forced afterwards')
+
+    -- Another scene: built in shares, the same as in one go.
+    pins.dirty = true
+    pins:Refresh()
+    local function census()
+        local text = ''
+        for _, group in ipairs(groups) do
+            text = text .. group[1] .. pins[group[2]] .. ' '
+            for i = 1, pins[group[2]] do
+                local f = pins[group[1]][i]
+                text = text .. tostring(f.unrealQuestMapX) .. ',' .. tostring(f.unrealQuestMapY) .. ' '
+            end
+        end
+        return text
+    end
+    local whole = census()
+    rebuilds = pins.rebuildCount
+    hooks.hide()
+    window(cx, cy)
+    pins.dirty = true
+    prepare(3)
+    want(pins.sceneThread ~= nil, 'rebuild in shares')
+    pins:Refresh()
+    want(pins.rebuildCount == rebuilds + 1, 'no second rebuild inside the first')
+    hooks.hide()
+    want(pins.dirty, 'a rebuild cut short starts over')
+    steps, done = prepare()
+    want(done and steps > 6, 'rebuild steps: ' .. steps)
+    want(census() == whole, 'the same scene')
+    audit('rebuild')
+    want(not pins.sceneError, tostring(pins.sceneError))
+
+    -- No worker is ever collected: the client keeps the state of each.
+    local threads = pins.sceneThreads
+    local made = table.getn(threads)
+    want(made >= 2 and pins.idleSceneThread == threads[made], 'workers kept: ' .. made)
+    hooks.hide()
+    window(cx, cy, 5)
+    steps, done = prepare()
+    want(done and table.getn(threads) == made, 'the finished worker is used again')
+    hooks.hide()
+    window(cx, cy, 4)
+    prepare(2)
+    local cut = pins.sceneThread
+    hooks.hide()
+    want(cut and threads[made] == cut and not pins.idleSceneThread, 'a cut worker is kept')
+    window(cx, cy, 5)
+    steps, done = prepare()
+    want(done and table.getn(threads) == made + 1, 'then a new one')
+    local ended, fine = pins:StepScene(function() error('uq test') end)
+    want(ended and fine == false and pins.sceneError and threads[made + 1]
+        and not pins.idleSceneThread and not pins.sceneThread, 'a failed worker is kept')
+    pins.sceneError = nil
+    -- At the limit: in one go, and the same scene.
+    local limit = pins.SCENE_THREAD_LIMIT
+    pins.SCENE_THREAD_LIMIT = made + 1
+    hooks.hide()
+    window(cx, cy, 4)
+    pins.dirty = true
+    steps, done = prepare()
+    want(done and steps == 3 and table.getn(threads) == made + 1, 'limit steps: ' .. steps)
+    want(census() == whole, 'the same scene at the limit')
+    audit('limit')
+    ended, fine = pins:StepScene(function() error('uq test') end)
+    want(ended and fine == false and pins.sceneError, 'an error at the limit')
+    pins.sceneError = nil
+    pins.SCENE_THREAD_LIMIT = limit
+
+    -- The map closed in between.
+    hooks.hide()
+    hooks.closed()
+    want(not driver.moveHold and not Client.worldMapMarkersHidden, 'closed')
+
+    pins.LAYER_SLOTS_PER_TICK, pins.VIEW_SLOTS_PER_TICK = priorSlots, priorView
+    pins.SCENE_UNITS_PER_TICK = priorUnits
+    UnrealUI, unrealMap, Client.IsWorldMapOpen = prior, priorMap, priorOpen
+    Client.ForgetSymbol('unrealMap')
+    Client.worldMapMarkerLayer = nil
+    Client.worldMapZoomCache = nil
+    pins.dirty = true
+    pins:Refresh()
+    UQ_TEST_LAYER_DIAG = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_LAYER_DIAG")))
+# unrealMap's seamless map: the scene of every zone on screen, on the canvas of
+# the one the client shows; every icon and the followed quest's area in a wide view.
+check("every zone of unrealMap's seamless map shows its markers",
+      rt.eval("""(function()
+    local UQ = UnrealQuest
+    local Client = UQ.Client
+    local pins, state = UQ:GetModule('WorldMapPins'), UQ:GetModule('QuestState')
+    local npc, contours = UQ:GetModule('NpcPins'), UQ:GetModule('AreaContours')
+    local vendors, continent = UQ:GetModule('QuestVendorPins'), UQ:GetModule('ContinentPins')
+    local config = UQ:GetModule('Config')
+    local prior, priorMap, priorOpen = UnrealUI, unrealMap, Client.IsWorldMapOpen
+    local ordered, history = state.GetOrderedQuests, npc.Selection
+    local dots, areas = config:Get('mapObjectiveDots'), config:Get('mapObjectiveAreas')
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    -- Elwynn is shown: its canvas is the unit, in yards.
+    local HOST = { 0, 1535.42, -7939.58, 3470.83, 2314.58 }
+    local S = { on = true }
+    UnrealUI = nil
+    unrealMap = { MapWindow = {
+        ZoomState = function() return S.zoom < 1 and 1.002 or S.zoom, S.version, S.version end,
+        ZoomWindow = function() return 0, 0, 1, 1 end,
+        SeamlessMarkers = function()
+            if S.on then return S.l, S.t, S.r, S.b, S.zoom, 'Elwynn', (S.b - S.t) * HOST[5] end
+        end,
+        SeamlessIconScale = function() return S.icons or 1 end,
+        SeamlessBox = function(c, west, north, w, h)
+            if c ~= HOST[1] then return nil end
+            return (HOST[2] - west) / HOST[4], (HOST[3] - north) / HOST[5], w / HOST[4], h / HOST[5]
+        end,
+    } }
+    Client.ForgetSymbol('unrealMap')
+    Client.IsWorldMapOpen = function() return true end
+    S.version = 5000
+    local function window(l, t, zoom)
+        S.l, S.t, S.r, S.b, S.zoom = l, t, l + 1 / zoom, t + 1 / zoom, zoom
+        S.version = S.version + 1
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 1
+        Client.worldMapZoomCache = nil
+        pins:Refresh() npc:Refresh() vendors:Refresh()
+    end
+    local function quest(id, complete)
+        return { questId = id, title = 'q' .. id, titleKey = 'q' .. id, matchConfidence = 'unique',
+            isComplete = complete, objectives = {}, level = 10 }
+    end
+    -- Wolves in Elwynn, trappers in Westfall, one in the Barrens, one handed in at Westfall.
+    local log = { quest(33), quest(12), quest(844), quest(12, 1) }
+    log[4].titleKey = 'done'
+    state.GetOrderedQuests = function() return log end
+    npc.Selection = function() return { flightMasters = true, vendors = true, repair = true }, 3, 'uqtest', {} end
+    config:Set('mapObjectiveDots', true)
+    config:Set('mapObjectiveAreas', false)
+    pins.dirty, npc.dirty, vendors.dirty = true, true, true
+
+    -- Where a pin stands, from the window: placed right, shown only inside it.
+    local function audit(pool, count, what)
+        local inside = 0
+        for i = 1, count do
+            local f = pool[i]
+            local x, y = f.unrealQuestMapX, f.unrealQuestMapY
+            local on = x >= S.l and x <= S.r and y >= S.t and y <= S.b
+            if on then inside = inside + 1 end
+            if (f.shown and true or false) ~= on then want(false, what .. i .. ' shown ' .. tostring(f.shown)) return end
+        end
+        return inside
+    end
+    -- Westfall is west of Elwynn: both on screen at 0.5.
+    window(-0.9, -0.3, 0.5)
+    local scene = continent:SeamlessScene()
+    want(scene and not scene.wide and scene.boxes[12] and scene.boxes[40] and not scene.boxes[17], 'scene')
+    local at, beyond = {}, 0
+    for i = 1, pins.areaVisibleCount do
+        local f = pins.areaPool[i]
+        at[f.unrealQuestQuest.titleKey] = (at[f.unrealQuestQuest.titleKey] or 0) + 1
+        if f.unrealQuestMapX < 0 then beyond = beyond + 1 end
+        want(not f.unrealQuestAreaCell, 'dots only')
+    end
+    want((at.q33 or 0) > 5 and (at.q12 or 0) > 5 and not at.q844, 'dots of both zones '
+        .. tostring(at.q33) .. ' ' .. tostring(at.q12))
+    want(beyond > 5, 'dots beside the shown zone')
+    want((audit(pins.areaPool, pins.areaVisibleCount, 'dot') or 0) > 10, 'dots on screen')
+    local first = pins.areaPool[1]
+    want(math.abs(first.unrealQuestZoomScale - 2) < 0.001, 'icons keep their size '
+        .. tostring(first.unrealQuestZoomScale))
+    -- Smaller once unrealMap says so: numbers most, the other icons less, dots never.
+    -- It only says so after a zoom, which places everything again.
+    S.icons = 0.25
+    window(-0.9, -0.3, 0.4)
+    local giver, service = pins.giverPool[1], npc.worldPool[1]
+    want(math.abs(first.unrealQuestZoomScale - 2.5) < 0.001, 'dots keep their size')
+    want(math.abs(giver.unrealQuestZoomScale - 1.25) < 0.001
+        and math.abs(service.unrealQuestZoomScale - 1.25) < 0.001, 'icons shrink '
+        .. tostring(giver.unrealQuestZoomScale) .. ' ' .. tostring(service.unrealQuestZoomScale))
+    want(math.abs(Client.WorldMapPinZoom({ unrealQuestNumberIcon = true }, 0, 0) - 1.6) < 0.001, 'numbers shrink')
+    S.icons = nil
+    window(-0.9, -0.3, 0.5)
+    want(math.abs(giver.unrealQuestZoomScale - 2) < 0.001, 'icons as before')
+    -- Straight from the data: a Westfall point on Elwynn's canvas.
+    local spawn = UQ:GetModule('Database'):GetEntityLocations('unit', 95, 40)[1]
+    local wantX = (HOST[2] - (3016.67 - spawn.x / 100 * 3500)) / HOST[4]
+    local wantY = (HOST[3] - (-9400 - spawn.y / 100 * 2333.33)) / HOST[5]
+    local found = false
+    for i = 1, pins.areaVisibleCount do
+        local f = pins.areaPool[i]
+        if math.abs(f.unrealQuestMapX - wantX) < 1e-6 and math.abs(f.unrealQuestMapY - wantY) < 1e-6 then found = true end
+    end
+    want(found, 'a point of Westfall in its place')
+    local westfall = 0
+    for i = 1, pins.giverVisibleCount do
+        if pins.giverPool[i].unrealQuestGiver.areaId ~= 12 then westfall = westfall + 1 end
+    end
+    want(pins.giverVisibleCount > westfall and westfall > 0, 'givers of other zones ' .. westfall)
+    want(pins.turnInVisibleCount >= 1, 'a turn-in in Westfall')
+    local zones = {}
+    for i = 1, npc.worldVisible do zones[npc.worldPool[i].unrealQuestNpcTarget.areaId] = true end
+    want(zones[12] and zones[40], 'services of both zones')
+    want(audit(npc.worldPool, npc.worldVisible, 'service') == npc.worldVisible, 'services on screen only')
+    -- A pan over the same zones draws the same scene.
+    local rebuilds, key = pins.rebuildCount, scene.key
+    window(-0.88, -0.28, 0.5)
+    want(continent:SeamlessScene().key ~= key or pins.rebuildCount == rebuilds, 'a pan rebuilds nothing')
+    -- Farther out: more markers.
+    local near = pins.giverVisibleCount + pins.areaVisibleCount
+    window(-1.1, -0.9, 0.36)
+    want(pins.giverVisibleCount + pins.areaVisibleCount > near, 'more zones, more markers')
+    UQ_TEST_NEAR = table.getn(continent:SeamlessScene().areaIds) .. ' zones, ' .. pins.giverVisibleCount .. ' givers, '
+        .. pins.areaVisibleCount .. ' dots, ' .. npc.worldVisible .. ' services'
+    UQ_TEST_GIVERS, UQ_TEST_SERVICES = pins.giverVisibleCount, npc.worldVisible
+
+    -- A wide view: every icon, and areas in place of the dots; only the followed
+    -- quest's stays drawn (user report, 2026-12-30: another quest's was).
+    local mainQuest = UQ:GetModule('MainQuest')
+    local isMain, showAll = mainQuest.IsMain, config:Get('mapShowAllAreas')
+    mainQuest.IsMain = function(_, key) return key == 'q12' end
+    config:Set('mapShowAllAreas', false)
+    pins.dirty = true
+    window(-2, -6, 0.1)
+    local drawn, hidden = {}, {}
+    for i = 1, pins.areaVisibleCount do
+        local f = pins.areaPool[i]
+        local list = f.unrealQuestHoverOnly and hidden or drawn
+        list[f.unrealQuestQuest.titleKey] = true
+        if not f.unrealQuestAreaCell then want(false, 'no dot when wide') break end
+    end
+    want(drawn.q12 and not drawn.q33 and hidden.q33, 'the followed quest alone has its area')
+    want(pins.giverVisibleCount > 0 and npc.worldVisible > 0 and pins.visibleCount >= 2
+        and pins.turnInVisibleCount >= 1, 'every icon when wide')
+    want(pins.giverVisibleCount >= UQ_TEST_GIVERS and npc.worldVisible >= UQ_TEST_SERVICES,
+        'no icon lost farther out')
+    UQ_TEST_NEAR = UQ_TEST_NEAR .. '; wide: ' .. table.getn(continent:SeamlessScene().areaIds)
+        .. ' zones, ' .. pins.giverVisibleCount .. ' givers, ' .. npc.worldVisible .. ' services'
+    -- The player's own option shows them all.
+    config:Set('mapShowAllAreas', true)
+    window(-2, -6, 0.1)
+    want(continent:SeamlessScene().wide, 'wide')
+    -- Drawn small, an area is built coarser: ready within some frames, few pieces.
+    local pieces, ticks = 0, 0
+    while table.getn(contours.buildQueue) > 0 and ticks < 2000 do
+        ticks = ticks + 1
+        local entry = table.remove(contours.buildQueue, 1)
+        entry.queued = nil
+        if entry.pending and not contours:StepPending(entry) then
+            table.insert(contours.buildQueue, entry)
+        end
+    end
+    for i = 1, contours:GetVisibleCount() do pieces = pieces + contours.groups[i].visible end
+    want(ticks < 100 and pieces > 0 and pieces < 800, 'a light wide view: ' .. ticks .. ' ticks, '
+        .. pieces .. ' pieces')
+    want(pins.areaVisibleCount > 0 and contours:GetVisibleCount() >= 2, 'areas in a wide view')
+    for i = 1, pins.areaVisibleCount do
+        local f = pins.areaPool[i]
+        if not f.unrealQuestAreaCell or f.unrealQuestHoverOnly then want(false, 'no dot, every area') break end
+    end
+    want(pins.patrolVisibleCount == 0 and pins.strokeVisibleCount == 0, 'no route when wide')
+    mainQuest.IsMain = isMain
+    config:Set('mapShowAllAreas', showAll)
+
+    -- A spawn listed on two overlapping maps is drawn once.
+    local shared, sharedArea = nil, nil
+    for id, record in pairs(UnrealQuestData.units) do
+        local list = {}
+        for _, c in ipairs(record.coords or {}) do
+            if c[3] == 267 then table.insert(list, { x = c[1], y = c[2], sourceType = 'unit', sourceId = id }) end
+        end
+        if table.getn(list) > 0 then
+            local kept = table.getn(continent:WithoutRepeats(list, 267))
+            if kept < table.getn(list) then shared = (shared or 0) + table.getn(list) - kept end
+        end
+    end
+    want(shared and shared > 100, 'spawns of Alterac and Hillsbrad ' .. tostring(shared))
+
+    -- One zone at a time again: the shown zone's own scene.
+    S.on = false
+    window(0, 0, 1)
+    want(not continent:SeamlessScene(), 'no scene')
+    for i = 1, pins.areaVisibleCount do
+        local f = pins.areaPool[i]
+        if f.unrealQuestMapX < 0 or f.unrealQuestMapX > 1 or f.unrealQuestQuest.titleKey ~= 'q33' then
+            want(false, 'only the shown zone') break
+        end
+    end
+    want(pins.areaVisibleCount > 5 and first.unrealQuestZoomScale == 1, 'as before')
+
+    state.GetOrderedQuests, npc.Selection = ordered, history
+    config:Set('mapObjectiveDots', dots) config:Set('mapObjectiveAreas', areas)
+    UnrealUI, unrealMap, Client.IsWorldMapOpen = prior, priorMap, priorOpen
+    Client.ForgetSymbol('unrealMap')
+    Client.worldMapZoomCache = nil
+    pins.dirty, npc.dirty, vendors.dirty = true, true, true
+    pins:Refresh() npc:Refresh() vendors:Refresh()
+    UQ_TEST_LAYER_DIAG = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_LAYER_DIAG")))
+print("    seamless map:", rt.eval("tostring(UQ_TEST_NEAR)"))
 rt.execute("""
     UQ_TEST_FRAME_DUMP = UnrealQuestDB.frameDump
     local dumped = CreateFrame('Frame', 'UQTestDumpFrame', UIParent)
@@ -29057,6 +29686,960 @@ check("a saved frame dump holds no backslash", rt.eval("""(function()
         if string.find(line, '\\\\', 1, true) then return false end
     end
     return true
+end)()"""))
+
+print("dungeon quests")
+check("every dungeon and raid has a quest list the bundled data knows", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    if table.getn(database:GetInstanceList(0)) ~= 19 or table.getn(database:GetInstanceList(1)) ~= 7 then
+        return false
+    end
+    for mapId in pairs(UnrealQuestData.instances) do
+        local ids = database:GetDungeonQuestIds(mapId)
+        if table.getn(ids) == 0 then return false end
+        for _, id in ipairs(ids) do
+            if not database:GetQuest(id) then return false end
+        end
+    end
+    -- filed by the dungeon alone: its objects and shared creatures say nothing
+    local found = {}
+    for _, id in ipairs(database:GetDungeonQuestIds(43)) do found[id] = true end
+    return found[962] and found[914] and not found[166]
+end)()"""))
+rt.execute("""
+    UQ_TEST_DUNGEON = {}
+    local env = UQ_TEST_DUNGEON
+    local eligibility = UnrealQuest:GetModule('QuestEligibility')
+    env.model = UnrealQuest:GetModule('DungeonQuests')
+    -- A level 20 human warrior with nothing done and nothing in the log.
+    env.saved = { eligibility.RefreshPlayer, eligibility.raceId, eligibility.raceBit,
+        eligibility.classBit, eligibility.level, eligibility.faction, eligibility.resolved }
+    eligibility.RefreshPlayer = function() return true end
+    eligibility.raceId, eligibility.raceBit, eligibility.classBit = 1, 1, 1
+    eligibility.level, eligibility.faction, eligibility.resolved = 20, 'Alliance', true
+    env.done = {}
+    env.snapshot = { live = {}, active = {}, eligibility = eligibility,
+        history = { IsDone = function(self, id) return env.done[id] end } }
+    env.status = function(id) return env.model:GetStatus(id, env.snapshot) end
+    env.has = function(mapId, id)
+        for _, row in ipairs((env.model:GetQuests(mapId, env.snapshot))) do
+            if row.questId == id then return row end
+        end
+    end
+""")
+check("a dungeon lists only the quests of this character's faction", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    -- 962 Serpentbloom is Horde only; 959 Trouble at the Docks is for both.
+    return env.has(36, 166) ~= nil and env.has(43, 962) == nil and env.has(43, 959) ~= nil
+end)()"""))
+check("a chained dungeon quest names the first quest left and how many", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    env.done = {}
+    local locked = env.status(166)
+    if locked.status ~= 'steps' or locked.steps < 2 or locked.nextId == 166 then return false end
+    -- each step done brings it one closer, down to the quest itself
+    local guard = 0
+    while locked.status == 'steps' and guard < 30 do
+        local before = locked.steps
+        env.done[locked.nextId] = true
+        locked = env.status(166)
+        if locked.status == 'steps' and locked.steps >= before then return false end
+        guard = guard + 1
+    end
+    if locked.status ~= 'available' then return false end
+    env.snapshot.active[166] = true
+    if env.status(166).status ~= 'active' then return false end
+    env.snapshot.active[166] = 'complete'
+    if env.status(166).status ~= 'ready' then return false end
+    env.snapshot.active[166] = nil
+    env.done[166] = true
+    local _, done = env.model:GetQuests(36, env.snapshot)
+    return env.status(166).status == 'done' and done >= 1
+end)()"""))
+check("a quest above the character's level says which level it needs", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    local eligibility = env.snapshot.eligibility
+    env.done = {}
+    eligibility.level = 5
+    local status = env.status(168)
+    eligibility.level = 20
+    return status.status == 'level' and status.level == 14 and env.status(168).status == 'available'
+end)()"""))
+check("a giver inside the dungeon is placed at the dungeon, one outside on its zone", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    local outside = env.model:GetPlace(166, 'start')
+    if not outside or not outside.areaId or not outside.x then return false end
+    local mapId, ids
+    for mapId, ids in pairs(UnrealQuestData.dungeon_quests) do
+        for _, id in ipairs(ids) do
+            local place = env.model:GetPlace(id, 'start')
+            if place and place.mapId then
+                return UnrealQuest:GetModule('Database'):GetInstanceEntrance(place.mapId) ~= nil
+            end
+        end
+    end
+    return false
+end)()"""))
+check("the dungeon window opens on a dungeon, draws its quests and closes", rt.eval("""(function()
+    local window = UnrealQuest:GetModule('DungeonWindow')
+    local client = UnrealQuest.Client
+    local priorOpen, priorClose, closes = client.IsWorldMapOpen, client.CloseWorldMap, 0
+    client.IsWorldMapOpen = function() return true end
+    client.CloseWorldMap = function() closes = closes + 1 return true end
+    local opened = window:Open(36)
+    client.IsWorldMapOpen, client.CloseWorldMap = priorOpen, priorClose
+    if not opened or closes ~= 1 or window.mapId ~= 36 or window.instanceType ~= 0 then
+        return false
+    end
+    if table.getn(window.quests) == 0 or not window.questId then return false end
+    if not client.IsObjectShown(window.window) then return false end
+    -- nine cards of the nineteen, the last one reached by scrolling, no further
+    if not client.IsObjectShown(window.instanceRows[9].button)
+        or not client.IsObjectShown(window.instanceBar.thumb) then return false end
+    for _ = 1, 30 do window:ScrollInstances(1) end
+    if window.instanceOffset ~= 10
+        or window.instanceRows[9].name:GetText() == '' then return false end
+    -- a raid from the other tab, then the end of a long list
+    window:Open(531)
+    if window.instanceType ~= 1 or client.IsObjectShown(window.instanceRows[8].button)
+        or client.IsObjectShown(window.instanceBar.thumb) then
+        return false
+    end
+    local total = table.getn(window.quests)
+    for _ = 1, total + 1 do window:ScrollQuests(1) end
+    if window.questOffset ~= math.max(0, total - 6) then return false end
+    window:Close()
+    for _, region in ipairs(window.widgets) do
+        for _, part in ipairs(region.uuiParts or { region }) do
+            if client.IsObjectShown(part) then return false end
+        end
+    end
+    return not client.IsObjectShown(window.window)
+end)()"""))
+check("dungeons and raids are named in the addon's language", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    local prior, language = UnrealQuest.GetLanguage, 'zhCN'
+    UnrealQuest.GetLanguage = function() return language end
+    local known, ok = {}, true
+    for mapId, record in pairs(UnrealQuestData.instances) do
+        local name = database:GetInstanceName(mapId)
+        -- a Chinese name of its own for each, none left in English
+        if name == record.name or string.byte(name) < 128 or known[name] then ok = false end
+        known[name] = true
+    end
+    ok = ok and database:GetInstanceName(43) == '\\229\\147\\128\\229\\154\\142\\230\\180\\158\\231\\169\\180'
+        and database:GetInstanceName(531)
+            == '\\229\\174\\137\\229\\133\\182\\230\\139\\137\\231\\165\\158\\230\\174\\191'
+    language = 'frFR'
+    -- French is folded to plain letters, as its quest titles are
+    ok = ok and database:GetInstanceName(189) == 'Monastere ecarlate'
+        and database:GetInstanceName(531) == "Temple d'Ahn'Qiraj"
+    language = 'enUS'
+    ok = ok and database:GetInstanceName(43) == 'Wailing Caverns'
+        and database:GetInstanceName(531) == "Temple of Ahn'Qiraj"
+    UnrealQuest.GetLanguage = prior
+    return ok
+end)()"""))
+check("every dungeon and raid has a banner of its own", rt.eval("""(function()
+    local art, seen = UnrealQuest:GetModule('JournalArtResolver'), {}
+    for mapId in pairs(UnrealQuestData.dungeon_quests) do
+        local slug = art:InstanceArt(mapId)
+        if not slug or seen[slug] then return false end
+        seen[slug] = true
+    end
+    return art:InstanceArt(1) == nil
+end)()"""))
+check("a dungeon quest's rewards name items with an icon, given ones first", rt.eval("""(function()
+    local database = UnrealQuest:GetModule('Database')
+    local rewards = database:GetDungeonQuestRewards(166)
+    if table.getn(rewards) ~= 3 or not rewards[1].choice or rewards[1].itemId ~= 6087 then
+        return false
+    end
+    if table.getn(database:GetDungeonQuestRewards(1)) ~= 0 then return false end
+    for questId in pairs(UnrealQuestData.dungeon_rewards) do
+        local list, choosing = database:GetDungeonQuestRewards(questId), false
+        if table.getn(list) == 0 or table.getn(list) > 6 then return false end
+        for _, reward in ipairs(list) do
+            if not reward.icon or not reward.quality or reward.count < 1 then return false end
+            if choosing and not reward.choice then return false end
+            choosing = reward.choice
+        end
+    end
+    return true
+end)()"""))
+check("the dungeon window draws every quest's detail inside its panel", rt.eval("""(function()
+    local window, client = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest.Client
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    for mapId in pairs(UnrealQuestData.dungeon_quests) do
+        window:Open(mapId)
+        want(window.mapId == mapId, 'opens ' .. mapId)
+        local visible = false
+        for _, row in ipairs(window.instanceRows) do
+            if client.IsObjectShown(row.button) and row.look == 'selected' then visible = true end
+        end
+        want(visible, 'its card in view ' .. mapId)
+        for _, quest in ipairs(window.quests) do
+            window.questId = quest.questId
+            window:Refresh()
+            local rewards = table.getn(UnrealQuest:GetModule('Database')
+                :GetDungeonQuestRewards(quest.questId))
+            local shown = 0
+            for _, slot in ipairs(window.rewards) do
+                if client.IsObjectShown(slot.button) then
+                    shown = shown + 1
+                    want(slot.button.point[4] + 36 <= 580 - 12 - 150 or
+                        not client.IsObjectShown(window.mapButton), 'rewards clear of the button')
+                end
+            end
+            want(shown == rewards, 'rewards of ' .. quest.questId)
+            local goal = window.facts[4].value
+            if goal:GetText() ~= '' then
+                local _, lines = string.gsub(goal:GetText(), '\\n', '')
+                want(-goal.point[5] + (lines + 1) * 12 <= 239 - 12, 'goal of ' .. quest.questId)
+            end
+        end
+        window:Close()
+    end
+    UQ_TEST_DUNGEON_DRAW = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_DUNGEON_DRAW")))
+check("on Android the dungeon page fills the screen, follows the finger and shows rewards on a tap", rt.eval("""(function()
+    local window, page = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest:GetModule('MobileDungeons')
+    local client, database = UnrealQuest.Client, UnrealQuest:GetModule('Database')
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    local names = { 'IsMobile', 'GetMobileJournalScale', 'GetCursorPixels', 'IsCursorOnObject', 'Now' }
+    local prior = {}
+    for _, name in ipairs(names) do prior[name] = client[name] end
+    local now, cursorX, cursorY, over, scale = 100, 0, 0, nil, 1
+    local screen
+    client.IsMobile = function() return true end
+    client.Now = function() return now end
+    client.GetCursorPixels = function() return cursorX, cursorY end
+    client.IsCursorOnObject = function(frame) return over ~= nil and frame == over.clip end
+    client.GetMobileJournalScale = function() return screen[1], screen[2], screen[3] end
+
+    -- a 4:3 tablet and a tall phone
+    for _, shape in ipairs({ { 0.68, 1500, 1125 }, { 0.8, 2091, 941 } }) do
+        screen = shape
+        local s, W, H = shape[1], shape[2], shape[3]
+        for mapId in pairs(UnrealQuestData.dungeon_quests) do
+            window:Open(mapId)
+            want(window.mapId == mapId and page.shown and page.s == s, 'opens ' .. mapId)
+            local last = 0
+            for _, column in ipairs(page.columns) do
+                want(column.x > last and column.barX > column.x + column.width
+                    and column.y + column.view < H and column.view > 400, 'columns ' .. W)
+                last = column.barX + 16
+            end
+            want(last < W, 'in the screen ' .. W)
+            -- the chosen card is in view, every row has one frame
+            local chosen = false
+            for index, row in pairs(page.cards.rows) do
+                if row:IsShown() then
+                    want(row.unrealQuestSubject == window.instances[index], 'its own card')
+                    if row.slices.family == 'Row_Selected' then chosen = true end
+                end
+            end
+            want(chosen, 'its card in view ' .. mapId)
+            for _, quest in ipairs(window.quests) do
+                window:SelectQuest(quest.questId)
+                local rewards = database:GetDungeonQuestRewards(quest.questId)
+                want(page.rewardCount == table.getn(rewards), 'rewards of ' .. quest.questId)
+                for index, reward in ipairs(rewards) do
+                    local row = page.rewards[index]
+                    want(row:IsShown() and row.unrealQuestSubject.itemId == reward.itemId
+                        and row.top + 76 <= page.page.content, 'reward row of ' .. quest.questId)
+                end
+                want(not page.rewards[table.getn(rewards) + 1]
+                    or not page.rewards[table.getn(rewards) + 1]:IsShown(), 'no row left over')
+                want(page.boxText.text ~= '' and page.map:IsShown() == (window.target ~= nil),
+                    'what to do for ' .. quest.questId)
+            end
+            window:Close()
+            want(not UnrealQuestMobileDungeons:IsShown(), 'closes')
+        end
+
+        -- a finger going up brings the later cards in, exactly as far
+        window:Open(36)
+        page.cards.scroll = 0
+        page:Scroll(page.cards, 0, true)
+        -- the rows out of view are drawn ahead, one a frame, then nothing is
+        for _ = 1, 80 do now = now + 0.016 page:Tick() end
+        want(page.cards.made == table.getn(window.instances)
+            and page.quests.made >= table.getn(window.quests) and not page:PrepareNext(),
+            'every row is ready')
+        want(page.cards.rows[1]:IsShown() and not page.cards.rows[19]:IsShown(), 'only those in view')
+        local fits, fit, draws, load = 0, client.FitMobileJournalLabel, 0, window.Load
+        client.FitMobileJournalLabel = function(...) fits = fits + 1 return fit(...) end
+        window.Load = function(...) draws = draws + 1 return load(...) end
+        local function Move(units, steps, wait)
+            for _ = 1, steps do
+                now, cursorY = now + wait, cursorY + units / steps * s
+                page:Tick()
+            end
+        end
+        now, over, cursorX = now + 1, page.cards, cursorX + 50
+        page:StepTouch(now)
+        Move(150, 10, 0.05)
+        want(math.abs(page.cards.scroll - 150) < 0.1, 'follows the finger ' .. page.cards.scroll)
+        -- a quest update waits for the finger
+        window.dirty = true
+        Move(300, 10, 0.03)
+        want(fits == 0 and draws == 0 and window.dirty, 'nothing is drawn or read while it moves')
+        Move(-300, 10, 0.03)
+        now = now + 1
+        page:Tick()
+        now = now + 1
+        page:Tick()
+        want(draws == 1 and not window.dirty, 'then it is read')
+        client.FitMobileJournalLabel, window.Load = fit, load
+        local opened = window.mapId
+        local target = page.cards.rows[3]
+        page.draggedAt = now
+        target:GetScript('OnClick')()
+        want(window.mapId == opened, 'the end of a drag is no tap')
+        now = now + 1
+        page:StepTouch(now)
+        over = nil
+        target:GetScript('OnClick')()
+        want(window.mapId == opened, 'no tap outside the list')
+        over = page.cards
+        target:GetScript('OnClick')()
+        want(window.mapId == window.instances[3].mapId, 'a tap chooses')
+        want(math.abs(page.cards.scroll - 150) < 0.1, 'choosing keeps the list where it is')
+        -- a flick glides on, then stops inside the list
+        now, cursorX = now + 1, cursorX + 50
+        page:StepTouch(now)
+        Move(200, 5, 0.016)
+        local dragged = page.cards.scroll
+        for _ = 1, 300 do now = now + 0.016 page:StepTouch(now) end
+        want(page.cards.scroll > dragged and page.cards.scroll <= page.cards.max
+            and page.cards.velocity == 0, 'a flick glides')
+
+        -- a tap on a reward shows it until the next touch
+        local found
+        for _, quest in ipairs(window.quests) do
+            if not found and table.getn(database:GetDungeonQuestRewards(quest.questId)) > 0 then
+                found = quest
+            end
+        end
+        window:SelectQuest(found.questId)
+        now, over = now + 1, page.page
+        local reward = page.rewards[1]
+        reward:GetScript('OnClick')()
+        want(page.tip and page.tip.itemId == reward.unrealQuestSubject.itemId
+            and page.catcher:IsShown() and GameTooltip:IsShown(), 'a tap shows the reward')
+        page.catcher:GetScript('OnClick')()
+        want(not page.tip and not page.catcher:IsShown() and not GameTooltip:IsShown(),
+            'the next tap hides it')
+        now = now + 1
+        reward:GetScript('OnClick')()
+        now, cursorX = now + 1, cursorX + 60
+        page:Tick()
+        want(not page.tip, 'a drag hides it')
+
+        -- a raid from the other tab, then the red X
+        now = now + 1
+        page.tabs[1]:GetScript('OnClick')()
+        want(window.instanceType == 1 and page.tabs[1].slices.family == 'Tab_Selected'
+            and page.cards.scroll == 0, 'the raids')
+        page.close:GetScript('OnClick')()
+        want(not window.shown and not page.shown, 'the X closes')
+    end
+    for _, name in ipairs(names) do client[name] = prior[name] end
+    window.view = nil
+    UQ_TEST_DUNGEON_MOBILE = table.concat(problems, ' | ', 1, math.min(table.getn(problems), 12))
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_DUNGEON_MOBILE")))
+check("a bevelled box closes around its corners, and hides either part", rt.eval("""(function()
+    local art = UnrealQuest.Client.Art
+    local owner = CreateFrame('Frame', nil, UIParent)
+    local panel = art.Panel(owner, 10, 20, 200, 60, 1, { 0, 0, 0 }, { 1, 1, 1 })
+    local function At(piece) return piece.points[1][4], -piece.points[1][5] end
+    local x, y = At(panel.line[1])
+    local endX, endY = At(panel.line[9])
+    if x ~= 10 or y ~= 20 or endX + panel.line[9].width ~= 210
+        or endY + panel.line[9].height ~= 80 or panel.line[5] then return false end
+    local middle = At(panel.line[2])
+    if middle ~= 22 or panel.line[2].width ~= 176 then return false end
+    art.PaintPanel(panel, { 0, 0, 0 }, nil)
+    return panel.fill[1]:IsShown() and panel.fill[5]:IsShown() and not panel.line[1]:IsShown()
+end)()"""))
+check("a gauge fills by its share, and is gone without one", rt.eval("""(function()
+    local art = UnrealQuest.Client.Art
+    local owner = CreateFrame('Frame', nil, UIParent)
+    local gauge = art.Gauge(owner, 0, 0, 90, 18, 'BACKGROUND', 'BORDER')
+    local function Fill() return gauge.fill[1].width + gauge.fill[2].width + gauge.fill[3].width end
+    art.SetGauge(gauge, 0, 'orange')
+    if gauge.fill[1]:IsShown() or not gauge.track[1]:IsShown() then return false end
+    art.SetGauge(gauge, 0.5, 'orange')
+    local half = Fill()
+    art.SetGauge(gauge, 1, 'green')
+    if math.abs(half - 43) > 0.01 or math.abs(Fill() - 86) > 0.01 then return false end
+    art.SetGauge(gauge, nil)
+    return not gauge.fill[1]:IsShown() and not gauge.track[1]:IsShown()
+end)()"""))
+check("a wrapped text breaks between words, and says when it is cut", rt.eval("""(function()
+    local art = UnrealQuest.Client.Art
+    local label = art.Label(CreateFrame('Frame', nil, UIParent), 'GameFontHighlight', 0, 0, {1, 1, 1})
+    local lines, cut = art.Wrap(label, 'aaaa bbbb cccc\\n\\ndddd', 45, 5)
+    if lines ~= 3 or cut or label:GetText() ~= 'aaaa bbbb\\ncccc\\ndddd' then return false end
+    -- the second byte of the Russian capital R is no space
+    art.Wrap(label, 'a \\208\\160\\208\\176', 200, 5)
+    if label:GetText() ~= 'a \\208\\160\\208\\176' then return false end
+    lines, cut = art.Wrap(label, 'aaaa bbbb cccc dddd', 50, 1)
+    return lines == 1 and cut and string.find(label:GetText(), '%.%.%.$') ~= nil
+        and label.width == nil
+end)()"""))
+check("Show on map closes the window and opens the giver's zone", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    local window = UnrealQuest:GetModule('DungeonWindow')
+    local context, client = UnrealQuest:GetModule('MapContext'), UnrealQuest.Client
+    local priorShow, priorPark, priorMap, asked = context.ShowAreas, context.ParkView, client.OpenWorldMap, nil
+    context.ShowAreas = function(self, areas) asked = areas[1] return areas[1], 'alreadyViewed' end
+    client.OpenWorldMap = function() return true end
+    window:Open(36)
+    window.target = window:MapTarget({ questId = 168, status = env.status(168) })
+    local expected = env.model:GetPlace(168, 'start').areaId
+    local ok = window:ShowOnMap()
+    context.ShowAreas, context.ParkView, client.OpenWorldMap = priorShow, priorPark, priorMap
+    return ok and not window.shown and asked == expected
+end)()"""))
+check("the window says what to do now, whatever the quest's status", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    local window, client = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest.Client
+    local model, eligibility = env.model, env.snapshot.eligibility
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    local function has(text, part) return string.find(text or '', part, 1, true) ~= nil end
+    local priorSnapshot = model.Snapshot
+    model.Snapshot = function() return env.snapshot end
+    env.done = {}
+    local function draw(questId)
+        window:Open(36)
+        window.questId = questId
+        window:Refresh()
+        return window.doText:GetText()
+    end
+    local function row(questId)
+        for index, quest in ipairs(window.quests) do
+            if quest.questId == questId then
+                window.questOffset = math.max(0, index - 6)
+                window:DrawQuests()
+                return window.questRows[index - window.questOffset].status:GetText()
+            end
+        end
+    end
+    local giver = model:GetPlace(168, 'start')
+    local zone = UnrealQuest:GetModule('Database'):GetZoneName(giver.areaId)
+
+    want(has(draw(168), giver.name) and has(row(168), zone), 'to take: who and where')
+    want(window.action.kind == 'take' and window.target.kind == 'take'
+        and window.target.x == giver.x and window.mapButton:IsShown(), 'its target')
+    want(window.detailStatus:GetText() == UnrealQuest.L('DUNGEON_STATUS_NOT_TAKEN'), 'not taken yet')
+    eligibility.level = 5
+    want(has(draw(168), '14') and window.action.kind == 'level', 'the level first')
+    eligibility.level = 20
+
+    env.snapshot.active[168], env.snapshot.live[168] = true, { questId = 168, isComplete = 0 }
+    want(draw(168) ~= '' and window.action.kind == 'work' and window.target
+        and window.target.kind == 'work', 'in the log: its goal')
+    env.snapshot.active[168], env.snapshot.live[168].isComplete = 'complete', 1
+    local ender = model:GetPlace(168, 'end')
+    want(has(draw(168), ender.name) and window.action.kind == 'hand', 'done: who to hand it to')
+    env.snapshot.active[168], env.snapshot.live[168] = nil, nil
+
+    -- an earlier quest: named in the row, in the sentence and first in the order
+    local status = env.status(166)
+    local title = UnrealQuest.GetQuestDisplayTitle(status.nextId)
+    want(has(draw(166), title) and has(row(166), title), 'the earlier quest')
+    want(window.action.first and window.target.questId == status.nextId, 'its place is shown')
+    want(table.getn(status.order) == status.steps + 1 and status.order[1] == status.nextId
+        and status.order[status.steps + 1] == 166, 'the whole order')
+    want(has(window.facts[1].value:GetText(), '1. ' .. title)
+        and window.facts[2].value:GetText() ~= '', 'the order drawn')
+    env.snapshot.active[status.nextId] = true
+    env.snapshot.live[status.nextId] = { questId = status.nextId, isComplete = 0 }
+    draw(166)
+    want(window.action.first and window.action.kind == 'work', 'the earlier quest under way')
+    env.snapshot.active[status.nextId], env.snapshot.live[status.nextId] = nil, nil
+
+    -- a quest an item starts says what drops it, and where
+    local letter = model:GetPlace(373, 'start')
+    want(letter and letter.mapId == 36 and has(letter.name, 'Edwin VanCleef'), 'the item dropped inside')
+    -- no sentence is cut, and a known place always has its button
+    for mapId in pairs(UnrealQuestData.dungeon_quests) do
+        window:Open(mapId)
+        for _, quest in ipairs(window.quests) do
+            window.questId = quest.questId
+            window:Refresh()
+            want(not window.doText.unrealQuestWrapCut and window.doText:GetText() ~= '', 'sentence of ' .. quest.questId)
+            local at = window.action.place
+            -- the Ruins of Ahn'Qiraj (509) have no recorded door
+            want(not at or not (at.areaId or at.mapId) or at.mapId == 509 or window.target ~= nil, 'button of ' .. quest.questId)
+        end
+    end
+    window:Close()
+    model.Snapshot = priorSnapshot
+    UQ_TEST_DUNGEON_DO = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_DUNGEON_DO")))
+check("Show on map marks the place, zooms on it with unrealMap and forgets it once done", rt.eval("""(function()
+    local env = UQ_TEST_DUNGEON
+    local window, guide = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest:GetModule('MapGuide')
+    local context, client = UnrealQuest:GetModule('MapContext'), UnrealQuest.Client
+    local model, zones = env.model, UnrealQuest:GetModule('ContinentPins')
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    local prior = { context.ShowAreas, context.ParkView, context.GetViewedZone, client.OpenWorldMap,
+        client.IsWorldMapOpen, client.Now, unrealMap, zones.SeamlessScene, model.Snapshot,
+        client.worldMapMarkersHidden }
+    local clock, viewed, held, fits = 1000, nil, 0, {}
+    client.Now = function() return clock end
+    client.OpenWorldMap = function() return true end
+    client.IsWorldMapOpen = function() return true end
+    client.worldMapMarkersHidden = nil
+    context.ShowAreas = function(self, areas) viewed = areas[1] return viewed, 'alreadyViewed' end
+    context.GetViewedZone = function() return viewed, { viewedAreaId = viewed } end
+    zones.SeamlessScene = function() return nil end
+    model.Snapshot = function() return env.snapshot end
+    unrealMap = { MapWindow = {
+        SeamlessHold = function() held = held + 1 end,
+        ZoomFitCanvas = function(u0, v0, u1, v1, zoom)
+            table.insert(fits, { u0, v0, u1, v1, zoom })
+            return true
+        end } }
+    env.done = {}
+
+    window:Open(36)
+    window.target = window:MapTarget({ questId = 168, status = env.status(168) })
+    local place = model:GetPlace(168, 'start')
+    want(window:ShowOnMap() and guide.target.areaId == place.areaId, 'shows')
+    want(guide.icon and guide.icon:IsShown() and guide.ring:IsShown(), 'marked')
+    if guide.icon then
+        want(math.abs(guide.icon.unrealQuestMapX - place.x / 100) < 0.0001, 'at the giver')
+        want(string.find(guide.icon.unrealQuestText:GetText(), place.name, 1, true), 'named')
+    end
+    guide:StepFocus()
+    want(held == 1 and table.getn(fits) == 0, 'not before the map is laid out')
+    clock = clock + 0.15
+    guide:StepFocus()
+    local fit = fits[1]
+    want(fit and fit[1] == fit[3] and math.abs(fit[1] - place.x / 100) < 0.0001
+        and math.abs(fit[2] - place.y / 100) < 0.0001 and fit[5] >= 2 and fit[5] <= 4, 'zooms on it')
+    guide:StepFocus()
+    want(guide.focus == nil and guide.ring.unrealQuestFlashActive, 'then pulses')
+    UnrealQuest:GetModule('WorldMapPins'):StopFlash()
+
+    -- another zone: no mark; the seamless map: its place on the shared canvas
+    viewed = 1
+    guide:Refresh()
+    want(not guide.icon:IsShown(), 'not on another zone')
+    zones.SeamlessScene = function() return { boxes = { [place.areaId] = { 0.5, 0, 1, 1 } } } end
+    guide.lastWorldDrawAt = nil
+    guide:Refresh()
+    want(guide.icon:IsShown()
+        and math.abs(guide.icon.unrealQuestMapX - 0.5 - place.x / 100) < 0.0001, 'seamless')
+    zones.SeamlessScene = function() return nil end
+
+    -- kept until the quest is taken
+    guide:Check()
+    want(guide.target ~= nil, 'kept')
+    env.snapshot.active[168] = true
+    guide:Check()
+    want(guide.target == nil and not guide.icon:IsShown(), 'gone once taken')
+    env.snapshot.active[168] = nil
+
+    -- no zoom without unrealMap, the mark all the same; a click removes it
+    unrealMap = nil
+    window:Open(36)
+    window.target = window:MapTarget({ questId = 168, status = env.status(168) })
+    window:ShowOnMap()
+    clock = clock + 0.15
+    guide:StepFocus()
+    guide:StepFocus()
+    want(table.getn(fits) == 1 and guide.focus == nil and guide.icon:IsShown(), 'without unrealMap')
+    UnrealQuest:GetModule('WorldMapPins'):StopFlash()
+    guide.icon:GetScript('OnClick')()
+    want(guide.target == nil and not guide.icon:IsShown(), 'click removes')
+
+    -- a giver inside: the dungeon's door
+    window.mapId = 43
+    local inside = window:MapTarget({ questId = 1, status = { status = 'item', nextId = 1 } })
+    for mapId, ids in pairs(UnrealQuestData.dungeon_quests) do
+        for _, id in ipairs(ids) do
+            local at = model:GetPlace(id, 'start')
+            if at and at.mapId and not inside then
+                window.mapId = mapId
+                inside = window:MapTarget({ questId = id, status = { status = 'available', nextId = id } })
+            end
+        end
+    end
+    want(inside and (inside.icon == 'dungeon' or inside.icon == 'raid') and inside.x, 'the door')
+
+    context.ShowAreas, context.ParkView, context.GetViewedZone = prior[1], prior[2], prior[3]
+    client.OpenWorldMap, client.IsWorldMapOpen, client.Now = prior[4], prior[5], prior[6]
+    unrealMap, zones.SeamlessScene, model.Snapshot = prior[7], prior[8], prior[9]
+    client.worldMapMarkersHidden = prior[10]
+    UQ_TEST_GUIDE = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_GUIDE")))
+check("clicking a dungeon marker opens that dungeon's quests, with a hint on hover", rt.eval("""(function()
+    local pins = UnrealQuest:GetModule('NpcPins')
+    local window = UnrealQuest:GetModule('DungeonWindow')
+    local pin = { unrealQuestNpcTarget = { sourceType = 'instance', sourceId = 389,
+        name = 'Ragefire Chasm', categories = {}, details = {} } }
+    local lines = pins:TooltipLines(pin.unrealQuestNpcTarget, true)
+    if lines[table.getn(lines)].text ~= UnrealQuest.L('DUNGEON_MARKER_HINT') then return false end
+    if not pins:OpenDungeonQuests(pin) or window.mapId ~= 389 then return false end
+    window:Close()
+    pin.unrealQuestNpcTarget = { sourceType = 'unit', sourceId = 8889 }
+    return not pins:OpenDungeonQuests(pin) and not window.shown
+end)()"""))
+check("/uq dungeons opens and closes the window", rt.eval("""(function()
+    local window = UnrealQuest:GetModule('DungeonWindow')
+    SlashCmdList.UNREALQUEST('dungeons')
+    local opened = window.shown
+    SlashCmdList.UNREALQUEST('dungeons')
+    return opened and not window.shown
+end)()"""))
+check("the quest log header button opens the window, and follows the log's layout", rt.eval("""(function()
+    local window, client = UnrealQuest:GetModule('DungeonWindow'), UnrealQuest.Client
+    local problems = {}
+    local function want(ok, what) if not ok then table.insert(problems, what) end end
+    local host, list, detail = UnrealUI, UnrealUIQuestLogListPanel, UnrealUIQuestLogDetailPanel
+    local shown, width = QuestLogFrame:IsShown(), QuestLogFrame:GetWidth()
+    local art, mobile = QuestLogFrame.unrealQuestStandaloneQuestLog, client.IsMobile
+    UnrealUI, UnrealUIQuestLogListPanel, UnrealUIQuestLogDetailPanel = nil, nil, nil
+    QuestLogFrame.unrealQuestStandaloneQuestLog = true
+    QuestLogFrame:SetWidth(676)
+
+    QuestLogFrame:Hide()
+    window:RefreshLogButton()
+    want(not window.logButton or not window.logButton:IsShown(), 'hidden with the log closed')
+    QuestLogFrame:Show()
+    QuestLogFrame:GetScript('OnShow')()
+    local button = window.logButton
+    want(button and button:IsShown(), 'there on the first frame')
+    if button then
+        want(button.unrealQuestLabel:GetText() == UnrealQuest.L('DUNGEON_TITLE'), 'label')
+        want(button.point[2] == QuestLogFrame and button.point[5] == -37
+            and button:GetHeight() == 26 and button.unrealQuestSkin == 'red', 'art strip')
+        -- clear of the flag row: five flags of 20, 4 apart, 16 from the edge
+        want(button.point[4] + button:GetWidth() + 8 <= 676 - 16 - 5 * 24 + 4, 'clear of the flags')
+        local point = button.point
+        window:RefreshLogButton()
+        want(button.point == point, 'a poll does not place it again')
+        button:GetScript('OnClick')()
+        want(window.shown, 'opens')
+        button:GetScript('OnClick')()
+        want(not window.shown, 'closes')
+
+        UnrealUI = { activeThemeStyle = 'modern', GetActiveThemeStyle = function() return 'modern' end }
+        UnrealUIQuestLogListPanel, UnrealUIQuestLogDetailPanel = list or {}, detail or {}
+        window:RefreshLogButton()
+        want(button.point[5] == -26 and button:GetHeight() == 20
+            and button.unrealQuestSkin == nil, 'flat unrealUI log')
+        QuestLogFrame:SetWidth(340)
+        window:RefreshLogButton()
+        want(not button:IsShown(), 'hidden with the details folded')
+        QuestLogFrame:SetWidth(676)
+        window:RefreshLogButton()
+        want(button:IsShown(), 'back with the details')
+        QuestLogFrame:Hide()
+        window:RefreshLogButton()
+        want(not button:IsShown(), 'hidden with the log')
+
+        QuestLogFrame:Show()
+        window.logButton = nil
+        client.IsMobile = function() return true end
+        want(not window:RefreshLogButton() and not window.logButton, 'nothing on mobile')
+        client.IsMobile, window.logButton = mobile, button
+    end
+
+    UnrealUI, UnrealUIQuestLogListPanel, UnrealUIQuestLogDetailPanel = host, list, detail
+    QuestLogFrame.unrealQuestStandaloneQuestLog = art
+    QuestLogFrame:SetWidth(width)
+    if shown then QuestLogFrame:Show() else QuestLogFrame:Hide() end
+    UQ_TEST_LOG_BUTTON = table.concat(problems, ' | ')
+    return table.getn(problems) == 0
+end)()"""), str(rt.eval("UQ_TEST_LOG_BUTTON")))
+rt.execute("""
+    local saved, eligibility = UQ_TEST_DUNGEON.saved, UnrealQuest:GetModule('QuestEligibility')
+    eligibility.RefreshPlayer, eligibility.raceId, eligibility.raceBit = saved[1], saved[2], saved[3]
+    eligibility.classBit, eligibility.level = saved[4], saved[5]
+    eligibility.faction, eligibility.resolved = saved[6], saved[7]
+""")
+
+# --- the route to the followed quest (Map/QuestRoute.lua) ----------------------
+#
+# The player, the target and the open map are stand-ins; roads, dots and layers are real.
+rt.execute("""
+    local UQ = UnrealQuest
+    local Client = UQ.Client
+    local route, context = UQ:GetModule('QuestRoute'), UQ:GetModule('MapContext')
+    local navigator, main = UQ:GetModule('Navigator'), UQ:GetModule('MainQuest')
+    local t = { x = 0.412, y = 0.648, area = 12, viewed = 12, open = false,
+        target = { markArea = 12, markX = 25.8, markY = 89.8, targetTitleKey = 'a',
+            targetKind = 'objective' } }
+    t.saved = { context.GetCurrentZoneView, context.GetViewedZone, navigator.GetFollowTarget,
+        main.IsAutomatic, main.Get, Client.IsWorldMapOpen, unrealMap, UQ_TEST_IN_INSTANCE }
+    UQ_TEST_IN_INSTANCE = nil
+    context.GetCurrentZoneView = function()
+        if not t.area then return nil, {}, 'otherZone' end
+        return t.area, { playerX = t.x, playerY = t.y }
+    end
+    context.GetViewedZone = function() return t.viewed end
+    navigator.GetFollowTarget = function()
+        if not t.area then return nil, 'otherZone' end
+        return t.target, not t.target and 'noQuests' or nil
+    end
+    main.IsAutomatic = function() return false end
+    main.Get = function() return t.followed or 'a' end
+    Client.IsWorldMapOpen = function() return t.open end
+    unrealMap = nil
+    UQ_TEST_ROUTE = t
+    -- One pass of everything, a little later.
+    function t.Pass(count)
+        local i
+        for i = 1, count or 1 do
+            UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.3
+            route:Plan()
+            local roads = UQ:GetModule('Driver').jobsByName['route.roads']
+            while roads and roads.active do roads.callback() end
+            route:Plan()
+            route:DrawMinimap()
+            if route.following then route:FollowWorldMap() end
+        end
+        return route:GetStatus()
+    end
+    -- Dots on show in a pool.
+    function t.Shown(pool)
+        local shown, index = 0, nil
+        for index = 1, table.getn(pool.slots) do
+            if pool.slots[index].region.shown then shown = shown + 1 end
+        end
+        return shown
+    end
+    route:Stop('test')
+    route.player = nil
+""")
+check("the route follows the roads and puts dots on the minimap", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    route:Plan()
+    -- The roads are read in slices, and nothing is drawn before the way is known.
+    local waits = route.state == 'readingRoads' and not route.known
+    local status = t.Pass()
+    local pool, far, index = route.minimapDots, 0, nil
+    for index = 1, pool.count do
+        local slot = pool.slots[index]
+        far = math.max(far, math.sqrt(slot.x * slot.x + slot.y * slot.y) + slot.side / 2)
+    end
+    local layer = pool.parent
+    return waits and status.state == 'path' and status.points > 15 and status.minimap > 5
+        and t.Shown(pool) == pool.count and far <= 68.001
+        and layer:GetName() == 'UnrealQuestMinimapRoute' and layer.parent == Minimap
+        and layer.frameLevel == Minimap.frameLevel + 1 and layer.mouseEnabled == false
+        and status.world == 0
+end)()"""), str(rt.eval("UnrealQuest:GetModule('QuestRoute').state")))
+check("the route on the world map paints itself, then its lights run", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    t.open = true
+    local first = t.Pass().world
+    local pool = route.worldDots
+    local painting = pool.since and not pool.done
+    local index
+    for index = 1, 40 do
+        UQ_TEST_CLOCK = UQ_TEST_CLOCK + 0.1
+        route:FollowWorldMap()
+    end
+    local canvas = WorldMapButton:GetWidth()
+    local inside = true
+    for index = 1, pool.count do
+        local slot = pool.slots[index]
+        inside = inside and slot.x > 0 and slot.x < canvas and slot.y < 0
+    end
+    local running = pool.done and pool.lit > 0
+    -- Closed: nothing stays bound, and the next opening paints it again.
+    t.open = false
+    t.Pass()
+    return first > 15 and painting and running and inside
+        and pool.parent.frameLevel < 120 and pool.parent.mouseEnabled == false
+        and t.Shown(pool) == 0 and route.worldVisible == 0 and not pool.since
+        and not UnrealQuest:GetModule('Driver').jobsByName['map.route'].active
+end)()"""))
+check("unrealMap's own route is never doubled", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    t.open = true
+    local before = t.Pass()
+    unrealMap = { Search = { Navigation = { running = true, stops = { {} } } } }
+    -- The very next drawing of the minimap already leaves it out.
+    route:DrawMinimap()
+    local atOnce = t.Shown(route.minimapDots) == 0
+    local guided = t.Pass()
+    local clean = t.Shown(route.worldDots) == 0 and t.Shown(route.minimapDots) == 0
+    -- Paused, unrealMap still draws it on the world map, not on the minimap.
+    unrealMap.Search.Navigation.running = false
+    local paused = t.Pass(2)
+    local cleanMap = t.Shown(route.worldDots) == 0
+    unrealMap.Search.Navigation.stops = {}
+    local free = t.Pass(2)
+    -- An unrealMap without routes.
+    unrealMap = {}
+    local old = t.Pass()
+    unrealMap = nil
+    t.open = false
+    return before.world > 0 and before.minimap > 0 and atOnce
+        and guided.state == 'unrealMap' and guided.world == 0 and guided.minimap == 0 and clean
+        and paused.minimap > 0 and paused.world == 0 and cleanMap
+        and free.world > 0 and free.minimap > 0 and old.world > 0
+end)()"""))
+check("the route option turns both maps off and drops the roads", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    local config, roads = UnrealQuest:GetModule('Config'), UnrealQuest:GetModule('RoadGraph')
+    local default = config:Get('questRoute') == true
+    t.open = true
+    t.Pass()
+    local ready = roads:Prepare(0) == true
+    config:Set('questRoute', false)
+    local off = t.Pass()
+    local dropped = roads:Prepare(0) == false
+    roads:Drop()
+    config:Set('questRoute', true)
+    local on = t.Pass()
+    t.open = false
+    return default and ready and off.state == 'disabled' and off.world == 0 and off.minimap == 0
+        and dropped and on.minimap > 0 and on.world > 0
+end)()"""))
+check("the route is amber to hand a quest in, and changes with the quest followed", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    t.Pass()
+    local blue = route.minimapDots.tint[1][1]
+    local target = t.target
+    t.target = { markArea = 12, markX = 42, markY = 65.9 - 30, targetTitleKey = 'b',
+        targetKind = 'turnin', complete = true }
+    t.followed = 'b'
+    t.Pass()
+    local amber = route.minimapDots.tint[1][1]
+    local goal = route.goal.key
+    t.target, t.followed = target, nil
+    t.Pass()
+    return blue == 0.16 and amber == 1 and goal == 'b:turnin' and route.goal.key == 'a:objective'
+end)()"""))
+check("the route keeps its destination, and ends among the quest's creatures", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    local target, x, y = t.target, t.x, t.y
+    t.Pass()
+    local north, revision = route.goal.north, route.revision
+    -- Another point, hardly nearer: nothing moves.
+    t.target = { markArea = 12, markX = 26.2, markY = 89, targetTitleKey = 'a', targetKind = 'objective' }
+    t.Pass()
+    local kept = route.goal.north == north and route.revision == revision
+    -- Far nearer: the route goes there.
+    t.target = { markArea = 12, markX = 41.2, markY = 75, targetTitleKey = 'a', targetKind = 'objective' }
+    t.Pass()
+    local nearer = route.goal.north ~= north
+    -- There; then a creature 60 yards off, then one 300 yards off.
+    t.x, t.y = 0.412, 0.749
+    local there = t.Pass()
+    t.target = { markArea = 12, markX = 41.2, markY = 74.9 + 60 / 23.1458, targetTitleKey = 'a', targetKind = 'objective' }
+    local among = t.Pass()
+    t.target = { markArea = 12, markX = 41.2, markY = 74.9 + 300 / 23.1458, targetTitleKey = 'a', targetKind = 'objective' }
+    local left = t.Pass()
+    t.target, t.x, t.y = target, x, y
+    return kept and nearer and there.state == 'there' and there.minimap == 0
+        and among.state == 'there' and among.minimap == 0 and left.minimap > 0
+end)()"""))
+check("the route stays while the open map shows another zone, and only then", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    t.open = true
+    local here = t.Pass()
+    t.area, t.viewed = nil, 40
+    local away = t.Pass(600)
+    -- Another quest followed meanwhile: the old route leads nowhere.
+    t.followed = 'b'
+    local other = t.Pass()
+    t.followed, t.area, t.viewed = nil, 12, 12
+    t.Pass()
+    -- Closed without a position, in an instance, and with nothing followed.
+    t.open, t.area = false, nil
+    local closed = t.Pass()
+    t.area, UQ_TEST_IN_INSTANCE = 12, true
+    local instance = t.Pass()
+    UQ_TEST_IN_INSTANCE = nil
+    local target = t.target
+    t.target = nil
+    local none = t.Pass()
+    t.target = target
+    return here.world > 0 and away.minimap == here.minimap and away.state == 'path'
+        and other.minimap == 0 and closed.minimap == 0 and instance.minimap == 0
+        and none.minimap == 0 and t.Pass().minimap > 0
+end)()"""))
+check("no route leads over the sea, nor turns with the minimap", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    local target = t.target
+    t.target = { markArea = 14, markX = 50, markY = 50, targetTitleKey = 'a', targetKind = 'objective' }
+    local sea = t.Pass()
+    -- Another zone of the same continent, on foot.
+    t.target = { markArea = 40, markX = 56, markY = 47, targetTitleKey = 'a', targetKind = 'objective' }
+    local beyond = t.Pass()
+    UQ_TEST_CVARS.rotateMinimap = '1'
+    local rotating = t.Pass()
+    UQ_TEST_CVARS.rotateMinimap = '0'
+    t.target = target
+    return sea.state == 'otherContinent' and sea.minimap == 0
+        and beyond.state == 'path' and beyond.minimap > 0 and rotating.minimap == 0
+end)()"""))
+check("walking the route needs no new path and no more dots", rt.eval("""(function()
+    local t, route = UQ_TEST_ROUTE, UnrealQuest:GetModule('QuestRoute')
+    local x, y = t.x, t.y
+    t.Pass()
+    local path, index = route.path, nil
+    local zone = { north = -7939.58, west = 1535.42, width = 3470.83, height = 2314.58 }
+    local most, revision = 0, route.revision
+    for index = 1, table.getn(path) do
+        t.x = (zone.west - path[index][2]) / zone.width
+        t.y = (zone.north - path[index][1]) / zone.height
+        t.Pass()
+        most = math.max(most, table.getn(route.minimapDots.slots))
+    end
+    t.x, t.y = x, y
+    return most <= 64 and route.revision - revision <= 3
+end)()"""))
+rt.execute("""
+    local UQ, t = UnrealQuest, UQ_TEST_ROUTE
+    local context, main = UQ:GetModule('MapContext'), UQ:GetModule('MainQuest')
+    UQ:GetModule('QuestRoute'):Stop('test')
+    context.GetCurrentZoneView, context.GetViewedZone = t.saved[1], t.saved[2]
+    UQ:GetModule('Navigator').GetFollowTarget = t.saved[3]
+    main.IsAutomatic, main.Get, UQ.Client.IsWorldMapOpen = t.saved[4], t.saved[5], t.saved[6]
+    unrealMap, UQ_TEST_IN_INSTANCE = t.saved[7], t.saved[8]
+""")
+check("the navigator hands its target to the route, arrow on or off", rt.eval("""(function()
+    local navigator, config = UnrealQuest:GetModule('Navigator'), UnrealQuest:GetModule('Config')
+    local select, shown = navigator.SelectTarget, config:Get('navigatorEnabled')
+    navigator.SelectTarget = function()
+        return { x = 10, y = 20, markArea = 40, markX = 30, markY = 35, kind = 'turnin', complete = true,
+            quest = { title = 'T', titleKey = 't' } }, 12, 't', false
+    end
+    config:Set('navigatorEnabled', false)
+    navigator:RefreshContext()
+    local off = navigator:GetFollowTarget()
+    navigator.SelectTarget = function() return nil, 'noQuests' end
+    local none, why = navigator:GetFollowTarget()
+    navigator.SelectTarget = select
+    config:Set('navigatorEnabled', shown)
+    navigator:Refresh()
+    local pins = UnrealQuest:GetModule('ContinentPins')
+    local continent, north, west = pins:ToWorldYards(12, 42, 65)
+    local u0, v0, uYard, vYard = pins:YardsToCanvas(12, continent)
+    return (navigator.context == nil or navigator:GetFollowTarget() == navigator.context)
+        and continent == 2 and math.abs(u0 - west * uYard - 0.42) < 1e-6
+        and math.abs(v0 - north * vYard - 0.65) < 1e-6 and pins:YardsToCanvas(14, 2) == nil
+        and off.markArea == 40 and off.markY == 35 and off.targetTitleKey == 't' and off.complete
+        and none == nil and why == 'noQuests'
 end)()"""))
 
 print()

@@ -128,6 +128,7 @@ local function GeneralItems()
     Section(items, UQ.L("SETTINGS_TOUCH_MINIMAP"))
     Toggle(items, "minimapPinsClampEdge", "SETTINGS_MINIMAP_CLAMP", "SETTINGS_MINIMAP_CLAMP_NOTE")
     Toggle(items, "minimapPinsBelowArrow", "SETTINGS_MINIMAP_ARROW_TOP")
+    Toggle(items, "questRoute", "SETTINGS_QUEST_ROUTE")
     Toggle(items, "minimapFollowArrow", "SETTINGS_MINIMAP_FOLLOW_ARROW")
     Stepper(items, "minimapObjectiveDotScale", "SETTINGS_MINIMAP_DOT_SIZE", 50, 150, 5,
         "MinimapPins", "ApplyObjectiveDotSize")

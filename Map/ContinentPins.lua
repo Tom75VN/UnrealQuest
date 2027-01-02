@@ -15,7 +15,7 @@ view already has, so a number here is the same control as on a zone map.
 GEOMETRY. The bundled database stores zone percentages and this client has no
 API that places a zone coordinate on its continent (docs/CLIENT-COMPATIBILITY.md,
 "continent projection"; GetWorldLocMapPosition projects onto the cosmic layer
-only). The rectangles below are the Vanilla 1.12 WorldMapArea rows, the same
+only; unrealMap's seamless map is the exception, see SeamlessScene). The rectangles below are the Vanilla 1.12 WorldMapArea rows, the same
 values unrealMap's terrain layer already aligns its atlas with: per zone the
 west edge, north edge, width and height in world yards. Every width/height pair
 matches Database/minimap.lua (GetZoneYards) for the same area id, which is what
@@ -162,6 +162,34 @@ function ContinentPins:ToZonePercent(fromArea, x, y, toArea)
     return (to[2] - worldY) / to[4] * 100, (to[3] - worldX) / to[5] * 100
 end
 
+-- A point of a zone map in world yards: the continent (1 Kalimdor, 2 Eastern
+-- Kingdoms), then north and west. nil for an area without a rectangle.
+function ContinentPins:ToWorldYards(areaId, x, y)
+    local zone = ZONES[areaId] or CITIES[areaId]
+    if not zone or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    local north, west = ToWorld(zone, x, y)
+    return zone[1], north, west
+end
+
+-- How the map showing `viewedArea` places world yards of `continent`, in fractions of
+-- its canvas: u = u0 - west * uYard, v = v0 - north * vYard. Returns u0, v0, uYard,
+-- vYard, or nil when that continent is not on it.
+function ContinentPins:YardsToCanvas(viewedArea, continent)
+    if Client.GetWorldMapZoom().seamless then
+        local u0, v0, wide, high = Client.GetSeamlessBox(continent, 0, 0, 1, 1)
+        if u0 then
+            return u0, v0, wide, high
+        end
+    end
+    local zone = ZONES[viewedArea] or CITIES[viewedArea]
+    if not zone or zone[1] ~= continent then
+        return nil
+    end
+    return zone[2] / zone[4], zone[3] / zone[5], 1 / zone[4], 1 / zone[5]
+end
+
 -- The other areas with a rectangle on `areaId`'s continent, in a stable order;
 -- nil when `areaId` has none.
 function ContinentPins:GetSameContinentAreas(areaId)
@@ -182,6 +210,241 @@ function ContinentPins:GetSameContinentAreas(areaId)
     Add(CITIES)
     table.sort(areaIds)
     return areaIds
+end
+
+-- unrealMap's seamless map -----------------------------------------------------
+--
+-- It shows several zones at once while the client still has one selected. The
+-- quest, service and vendor layers then draw the scene of every zone on screen,
+-- placed through these rectangles (Client.GetSeamlessBox). A wide view keeps every
+-- icon and draws quest areas in place of the dots (user request, 2026-12-30).
+
+-- A window taller than this many yards is a wide view. The Barrens, the tallest
+-- zone, is 6756: a whole zone always keeps its dots.
+ContinentPins.WIDE_YARDS = 7800
+
+-- What is on that map now: { areaIds, boxes, coarse, wide, key }, or nil on any
+-- other map. boxes[areaId] = { left, top, width, height } in fractions of the
+-- shown zone's canvas; coarse[areaId]: how many times fewer steps a quest area
+-- needs there than on the zone's own map. The same table comes back until a zone enters or leaves the
+-- window, the shown zone changes or the view becomes wide; never written after.
+function ContinentPins:SeamlessScene()
+    local zoom = Client.GetWorldMapZoom()
+    if not zoom.seamless then
+        self.seamlessScene, self.seamlessAt = nil, nil
+        return nil
+    end
+    local at = self.seamlessAt
+    if at and at.l == zoom.l and at.t == zoom.t and at.r == zoom.r
+        and at.b == zoom.b and at.host == zoom.seamless then
+        return self.seamlessScene
+    end
+    at = at or {}
+    self.seamlessAt = at
+    at.l, at.t, at.r, at.b, at.host = zoom.l, zoom.t, zoom.r, zoom.b, zoom.seamless
+    if not self.rectangleAreas then
+        local all = {}
+        local areaId
+        for areaId in pairs(ZONES) do table.insert(all, areaId) end
+        for areaId in pairs(CITIES) do table.insert(all, areaId) end
+        table.sort(all)
+        self.rectangleAreas = all
+    end
+    local wide = zoom.yards > self.WIDE_YARDS
+    local key = zoom.seamless .. (wide and ":wide" or ":near")
+    local areaIds, boxes, coarse = {}, {}, {}
+    local index = 1
+    local total = table.getn(self.rectangleAreas)
+    while index <= total do
+        local areaId = self.rectangleAreas[index]
+        local row = ZONES[areaId] or CITIES[areaId]
+        local l, t, w, h = Client.GetSeamlessBox(row[1], row[2], row[3], row[4], row[5])
+        if l and l < zoom.r and l + w > zoom.l and t < zoom.b and t + h > zoom.t then
+            table.insert(areaIds, areaId)
+            boxes[areaId] = { l, t, w, h }
+            local share = row[5] / zoom.yards
+            coarse[areaId] = share <= 0.25 and 8 or share <= 0.5 and 4
+                or share <= 0.75 and 2 or 1
+            key = key .. ":" .. areaId .. "/" .. coarse[areaId]
+        end
+        index = index + 1
+    end
+    local scene = self.seamlessScene
+    if not scene or scene.key ~= key then
+        scene = { areaIds = areaIds, boxes = boxes, coarse = coarse,
+            wide = wide, key = key }
+        self.seamlessScene = scene
+    end
+    return scene
+end
+
+-- The areas of `scene` that hold any point of these quests, in the scene's
+-- order: objectives (every use target and item source included), or where they
+-- are handed in.
+function ContinentPins:QuestSceneAreas(scene, questIds, complete)
+    local database = Database()
+    local found, held = {}, {}
+    if not database then
+        return found
+    end
+    local cache = self.questAreaCache
+    if not cache then
+        cache = {}
+        self.questAreaCache = cache
+    end
+    local function Hold(areaIds)
+        local index = 1
+        local total = table.getn(areaIds)
+        while index <= total do
+            held[areaIds[index]] = true
+            index = index + 1
+        end
+    end
+    local index = 1
+    local total = table.getn(questIds)
+    while index <= total do
+        local questId = questIds[index]
+        if complete then
+            -- Not kept: it depends on the player's faction, unknown at first.
+            Hold(database:GetQuestAreaIds(questId, true))
+        else
+            -- Static data, one short list per quest seen in the log.
+            local areas = cache[questId]
+            if not areas then
+                areas = { database:GetQuestAreaIds(questId, false),
+                    database:GetQuestItemUseAreaIds(questId) }
+                cache[questId] = areas
+            end
+            Hold(areas[1])
+            Hold(areas[2])
+        end
+        index = index + 1
+    end
+    index = 1
+    total = table.getn(scene.areaIds)
+    while index <= total do
+        if held[scene.areaIds[index]] then
+            table.insert(found, scene.areaIds[index])
+        end
+        index = index + 1
+    end
+    return found
+end
+
+-- Zone maps overlap, and the data lists a spawn near a border once per map. Two
+-- records of one source nearer than this many yards are the same spawn: the
+-- database rounds to 0.1%, up to 9 yards apart on the largest maps.
+local SAME_SPAWN_YARDS = 12
+local MAX_SPAWN_CACHE = 1500
+
+-- The points ("x:y") of one source in `areaId` that a lower area id lists too,
+-- or false. The lower id draws them, whatever is on screen, so a quest area
+-- keeps its shape while the map moves.
+local function RepeatedSpawns(database, sourceType, sourceId, areaId)
+    local record
+    if sourceType == "unit" then
+        record = database:GetUnit(sourceId)
+    elseif sourceType == "object" then
+        record = database:GetObject(sourceId)
+    end
+    local zone = ZONES[areaId] or CITIES[areaId]
+    local coords = type(record) == "table" and record.coords
+    if not zone or type(coords) ~= "table" then
+        return false
+    end
+    local others = {}
+    local index = 1
+    local total = table.getn(coords)
+    while index <= total do
+        local point = coords[index]
+        local other = point[3] ~= areaId and type(point[3]) == "number"
+            and point[3] < areaId and (ZONES[point[3]] or CITIES[point[3]])
+        if other and other[1] == zone[1] then
+            local worldX, worldY = ToWorld(other, point[1], point[2])
+            table.insert(others, { worldX, worldY })
+        end
+        index = index + 1
+    end
+    local otherTotal = table.getn(others)
+    if otherTotal == 0 then
+        return false
+    end
+    local repeated = false
+    index = 1
+    while index <= total do
+        local point = coords[index]
+        if point[3] == areaId then
+            local worldX, worldY = ToWorld(zone, point[1], point[2])
+            local otherIndex = 1
+            while otherIndex <= otherTotal do
+                local dx = others[otherIndex][1] - worldX
+                local dy = others[otherIndex][2] - worldY
+                if dx * dx + dy * dy <= SAME_SPAWN_YARDS * SAME_SPAWN_YARDS then
+                    repeated = repeated or {}
+                    repeated[point[1] .. ":" .. point[2]] = true
+                    otherIndex = otherTotal
+                end
+                otherIndex = otherIndex + 1
+            end
+        end
+        index = index + 1
+    end
+    return repeated
+end
+
+-- `points` ({ x, y, sourceType, sourceId } of one area) without those another
+-- zone's scene draws; the same list when there are none.
+function ContinentPins:WithoutRepeats(points, areaId)
+    local database = Database()
+    if not database then
+        return points
+    end
+    local cache = self.spawnCache
+    if not cache or self.spawnCacheCount >= MAX_SPAWN_CACHE then
+        cache = {}
+        self.spawnCache, self.spawnCacheCount = cache, 0
+    end
+    local kept = nil
+    local index = 1
+    local total = table.getn(points)
+    while index <= total do
+        local point = points[index]
+        local drop = false
+        if type(point.sourceId) == "number" and point.sourceType then
+            local key = point.sourceType .. point.sourceId .. ":" .. areaId
+            local repeated = cache[key]
+            if repeated == nil then
+                repeated = RepeatedSpawns(database, point.sourceType, point.sourceId, areaId)
+                cache[key] = repeated
+                self.spawnCacheCount = self.spawnCacheCount + 1
+            end
+            drop = repeated and repeated[point.x .. ":" .. point.y] or false
+        end
+        if drop and not kept then
+            kept = {}
+            local copyIndex = 1
+            while copyIndex < index do
+                kept[copyIndex] = points[copyIndex]
+                copyIndex = copyIndex + 1
+            end
+        elseif kept and not drop then
+            table.insert(kept, point)
+        end
+        index = index + 1
+    end
+    return kept or points
+end
+
+-- For the layers that place their own points: the canvas fractions of one, and
+-- whether it is inside the window. nil when its area is not on screen.
+function ContinentPins:ScenePoint(scene, areaId, x, y)
+    local box = scene.boxes[areaId]
+    if not box or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    local zoom = Client.GetWorldMapZoom()
+    local u, v = box[1] + x / 100 * box[3], box[2] + y / 100 * box[4]
+    return u, v, u >= zoom.l and u <= zoom.r and v >= zoom.t and v <= zoom.b
 end
 
 -- Zone percentage (0..100) to map UV (0..1) on `continent` (1 or 2, or 0 for

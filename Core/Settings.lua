@@ -1319,6 +1319,8 @@ local function BuildWorldMapSection(page)
 
     page.Checkbox("hideUnlearnedProfessionQuests", UQ.L("SETTINGS_HIDE_PROFESSION_QUESTS"), nil,
         { width = TEXT_WIDTH, advance = CHECKBOX_ADVANCE })
+    page.Checkbox("questRoute", UQ.L("SETTINGS_QUEST_ROUTE"), nil,
+        { width = TEXT_WIDTH, advance = CHECKBOX_ADVANCE })
     page.Checkbox("nameplateQuestIcon", UQ.L("SETTINGS_NAMEPLATE_QUEST_ICON"), nil,
         { width = pairWidth, advance = 0 })
     page.Checkbox("minimapFollowArrow", UQ.L("SETTINGS_MINIMAP_FOLLOW_ARROW"), nil,

@@ -59,6 +59,7 @@ local HELP_KEYS = {
     "CMD_HELP_CONFIG_BUTTON",
     "CMD_HELP_STATUS",
     "CMD_HELP_QUESTS",
+    "CMD_HELP_DUNGEONS",
     "CMD_HELP_EVENTS",
     "CMD_HELP_MAP",
     "CMD_HELP_MAP_STYLE",
@@ -2330,6 +2331,13 @@ local function Handler(message)
         ShowMap(target)
     elseif command == "minimap" then
         ShowMinimap(target)
+    elseif command == "dungeons" or command == "dungeon" then
+        local window = UQ:GetModule("DungeonWindow")
+        if not window then
+            Line(UQ.L("CMD_MODULE_MISSING_REQUIRED"))
+        else
+            window:Toggle()
+        end
     elseif command == "db" or command == "database" then
         ShowDatabase()
     elseif command == "tooltip" then

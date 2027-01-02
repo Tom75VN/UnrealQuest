@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.0.0
+
+### Added
+
+- Dungeon quests: new window with every dungeon and raid quest, your progress and rewards. Open it from the quest log.
+- World map and minimap: dots lead to your followed quest along the roads, yellow once it can be turned in.
+- Options: "Route to the followed quest" (on). Hidden while Unreal Map shows its own route.
+- Dungeon quests: each quest says what to do now, and "Show on map" marks the spot. Unreal Map also zooms in on it.
+
+#### Desktop
+
+- Dungeon quests: also open it from the world map.
+
+#### Mobile
+
+- Dungeon quests: full-screen page made for touch, in the quest journal's style. Swipe the lists, tap a reward to see it.
+
+### Changed
+
+- World map: on Unreal Map's seamless map, every zone on screen shows its markers at any zoom.
+- World map: zoomed far out on that map, your followed quest's area replaces the dots.
+- World map: with Unreal Map, many markers no longer slow down dragging and zooming.
+- World map: on Unreal Map's seamless map, quest numbers and icons get smaller as you zoom out.
+- World map: the followed quest blinks 3 times when the map opens, then stays still.
+- World map: dungeon and raid entrances are larger, turning portals, blue for dungeons and green for raids.
+- World map and minimap: clearer silver, gold and red rank stars.
+
+### Fixed
+
+- World map: your followed quest's number was sometimes hidden under other quest numbers.
+
+#### Desktop
+
+- World map: with Unreal Map or unrealUI, the Filters menu sometimes lost its background and checkboxes.
+
+#### Mobile
+
+- Quest dialogue: the choices to the right of the card ran off the edge of the screen.
+
 ## 0.10.2
 
 ### Changed

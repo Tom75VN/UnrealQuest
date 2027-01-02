@@ -66,6 +66,7 @@ local SHOW_PASSES = {
     { "QuestLogButtons", "Refresh" },
     { "QuestLogRewards", "Refresh" },
     { "GearAdvisor", "RefreshQuestLog" },
+    { "DungeonWindow", "RefreshLogButton" },
 }
 
 -- Same pixel of slack the flag row gives the pane before it hides

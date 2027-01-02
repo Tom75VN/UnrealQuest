@@ -280,6 +280,9 @@ function QuestVendorPins:BuildTargets(areaId)
                                 target = {
                                     x = location.x,
                                     y = location.y,
+                                    areaId = areaId,
+                                    sourceType = "unit",
+                                    sourceId = row.unitId,
                                     unitId = row.unitId,
                                     name = row.unitName,
                                     icon = presentation.icon,
@@ -578,6 +581,7 @@ function QuestVendorPins:AppendFlashTargets(targets, questId)
 end
 
 function QuestVendorPins:DrawWorldMap()
+    local scene = UQ:GetModule("WorldMapPins")
     local visible = 0
     -- The world map's "Quest markers" layer (Map/WorldMapPins.lua) takes
     -- these quest pins with it; the minimap keeps them.
@@ -590,7 +594,12 @@ function QuestVendorPins:DrawWorldMap()
     local total = table.getn(self.targets)
     while index <= total do
         local target = self.targets[index]
-        local pin = self:GetWorldPin(visible + 1)
+        local x, y, inView = target.x / 100, target.y / 100, true
+        if self.scene then
+            x, y, inView = UQ:GetModule("ContinentPins"):ScenePoint(
+                self.scene, target.areaId, target.x, target.y)
+        end
+        local pin = inView and self:GetWorldPin(visible + 1)
         if pin then
             pin.unrealQuestVendorTarget = target
             -- While the map's pulse owns the pin (Map/WorldMapPins.lua,
@@ -606,13 +615,15 @@ function QuestVendorPins:DrawWorldMap()
                 Client.SetWorldMapPinTexture(pin, Client.MINIMAP_OBJECTIVE_TEXTURE)
                 Client.SetWorldMapPinColor(pin, target.red, target.green, target.blue)
             end
-            if Client.PositionWorldMapPin(pin, target.x / 100, target.y / 100) then
+            if Client.PositionWorldMapPin(pin, x, y) then
                 visible = visible + 1
             else
                 Client.HideObject(pin)
             end
         end
         index = index + 1
+        -- A share per frame behind unrealMap's marker layer.
+        if scene and scene.sceneRunning then scene:Breathe(1) end
     end
     self.worldVisible = HidePoolFrom(self.worldPool, visible + 1)
 end
@@ -687,6 +698,31 @@ function QuestVendorPins:Signature()
         .. "|" .. tostring(config and config:Get("translateQuestTitles"))
 end
 
+-- The vendors of every zone of unrealMap's seamless map (`scene`); then the bag
+-- items they depend on.
+function QuestVendorPins:SceneTargets(scene)
+    local targets, bagItemIds = {}, nil
+    local continentPins = UQ:GetModule("ContinentPins")
+    local areaIndex = 1
+    local areaTotal = table.getn(scene.areaIds)
+    while areaIndex <= areaTotal do
+        local areaId = scene.areaIds[areaIndex]
+        local found
+        found, bagItemIds = self:BuildTargets(areaId)
+        found = continentPins:WithoutRepeats(found, areaId)
+        local index = 1
+        local total = table.getn(found)
+        while index <= total do
+            table.insert(targets, found[index])
+            index = index + 1
+        end
+        local pins = UQ:GetModule("WorldMapPins")
+        if pins and pins.sceneRunning then pins:Breathe(20) end
+        areaIndex = areaIndex + 1
+    end
+    return targets, bagItemIds
+end
+
 function QuestVendorPins:Refresh()
     if not Enabled() then
         -- Hidden once, then left alone until the layer is switched back on:
@@ -718,16 +754,21 @@ function QuestVendorPins:Refresh()
     end
 
     local signature = self:Signature()
-    if self.dirty or self.lastAreaId ~= viewedAreaId
+    local continentPins = UQ:GetModule("ContinentPins")
+    local scene = viewedAreaId and continentPins and continentPins:SeamlessScene() or nil
+    if self.dirty or self.lastAreaId ~= viewedAreaId or self.scene ~= scene
         or self.lastPlayerAreaId ~= playerAreaId
         or self.lastSignature ~= signature then
         local relevantBagItemIds = nil
-        if viewedAreaId then
+        if scene then
+            self.targets, relevantBagItemIds = self:SceneTargets(scene)
+        elseif viewedAreaId then
             self.targets, relevantBagItemIds = self:BuildTargets(viewedAreaId)
         else
             self.targets = {}
         end
-        if playerAreaId and playerAreaId == viewedAreaId then
+        self.scene = scene
+        if playerAreaId and playerAreaId == viewedAreaId and not scene then
             self.minimapTargets = self.targets
         elseif playerAreaId then
             local playerTargets, playerBagItemIds = self:BuildTargets(playerAreaId)

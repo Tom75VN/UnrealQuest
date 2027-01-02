@@ -13,7 +13,8 @@ open it (MobileJournal:Open), and a stock Quest Log the client shows is hidden
 again and replaced by it: at once from its own OnShow (OnNativeLogShown),
 within one poll (CLOSED_INTERVAL) otherwise.
 
-  header  emblem, "Quest Log", "N / M Quests", close
+  header  emblem, "Quest Log", "N / M Quests", "Dungeon quests"
+          (Quest/DungeonWindow.lua, which takes the journal's place), close
   left    All / Zone tabs (no Tracked tab: mobile follows one
           quest, it has no tracked set) and a search field; the quests under their
           quest-log headers (a tap on a header folds it), "[level] title" in
@@ -272,6 +273,12 @@ function MobileJournal:OnTap(button)
     end
     if action == "close" then
         self:Close()
+        return
+    elseif action == "dungeons" then
+        -- The window takes the journal's place; a failed open keeps the journal.
+        if UQ:GetModule("DungeonWindow"):Open() then
+            self:Close()
+        end
         return
     elseif action == "tab" then
         self.tab = subject
@@ -537,6 +544,10 @@ function MobileJournal:Build()
     self.title = Label(root, "GameFontNormalLarge")
     self.count = Label(root, "GameFontHighlight")
     self.close = self:IconButton("Close", root, "Close", "close")
+    local database = UQ:GetModule("Database")
+    if UQ:GetModule("DungeonWindow") and database and database.available then
+        self.dungeons = self:FacedButton("Dungeons", root, "Button_Dark", "dungeons")
+    end
 
     local left = Client.CreateMobileJournalPanel(NAME .. "List", root, 1)
     local right = Client.CreateMobileJournalPanel(NAME .. "Quest", root, 1)
@@ -641,7 +652,16 @@ function MobileJournal:Layout()
     Pin(self.title, "LEFT", root, "TOPLEFT", spec.TITLE_X, -spec.HEADER_HEIGHT / 2)
     local closeX = W - spec.CLOSE_RIGHT - spec.CLOSE_WIDTH
     At(self.close, closeX, spec.CLOSE_TOP, spec.CLOSE_WIDTH, spec.CLOSE_HEIGHT)
-    Pin(self.count, "RIGHT", root, "TOPLEFT", closeX - spec.COUNT_GAP, -spec.HEADER_HEIGHT / 2)
+    local countRight = closeX - spec.COUNT_GAP
+    if self.dungeons then
+        local x = countRight - spec.DUNGEON_WIDTH
+        At(self.dungeons, x, (spec.HEADER_HEIGHT - spec.DUNGEON_HEIGHT) / 2,
+            spec.DUNGEON_WIDTH, spec.DUNGEON_HEIGHT)
+        Client.PlaceMobileJournalSlices(self.dungeons.slices, self.dungeons, S(spec.DUNGEON_HEIGHT))
+        Pin(self.dungeons.label, "CENTER", self.dungeons, "CENTER", 0, 2)
+        countRight = x - spec.COUNT_GAP
+    end
+    Pin(self.count, "RIGHT", root, "TOPLEFT", countRight, -spec.HEADER_HEIGHT / 2)
 
     local panelHeight = H - spec.PANEL_TOP - spec.PANEL_BOTTOM
     At(self.left, spec.MARGIN, spec.PANEL_TOP, spec.LEFT_WIDTH, panelHeight)
@@ -1350,6 +1370,10 @@ function MobileJournal:DrawHeader(total)
     local text = capacity and UQ.L("MOBILE_JOURNAL_COUNT", total, capacity)
         or UQ.L("MOBILE_JOURNAL_COUNT_ONLY", total)
     Fit(self.count, text, spec.COUNT_SIZE, 520, Color("cream"))
+    if self.dungeons then
+        Fit(self.dungeons.label, UQ.L("DUNGEON_TITLE"), spec.DUNGEON_SIZE,
+            spec.DUNGEON_WIDTH - 40, Color("cream"))
+    end
 end
 
 local function TabLabel(key)

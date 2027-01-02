@@ -32,6 +32,8 @@ AreaContours.PROFILE = {
 -- rows per driver tick instead; the finished geometry is byte-for-byte the
 -- same as the synchronous path.
 local BUILD_ROWS_PER_TICK = 4
+-- One per quest and zone; one built coarser for unrealMap's seamless map takes
+-- less of it (StoreLayout).
 local PATCH_CACHE_LIMIT = 64
 AreaContours.patchCache = {}
 AreaContours.patchCacheCount = 0
@@ -375,8 +377,9 @@ end
 
 -- One hull in iso units, with every edge bucketed into the rows whose slab
 -- (row centre +- reach) it can touch, so a row only visits nearby edges.
-local function IsoPolygon(polygon, reach)
-    local cellPercent = MAP_SIZE / GRID
+local function IsoPolygon(polygon, reach, grid)
+    grid = grid or GRID
+    local cellPercent = MAP_SIZE / grid
     local rows = {}
     local minY, maxY = nil, nil
     local total = table.getn(polygon)
@@ -393,7 +396,7 @@ local function IsoPolygon(polygon, reach)
         if not minY or low < minY then minY = low end
         if not maxY or high > maxY then maxY = high end
         local row = math.max(0, math.floor((low - reach) / Y_SCALE - 0.5))
-        local last = math.min(GRID - 1, math.ceil((high + reach) / Y_SCALE - 0.5))
+        local last = math.min(grid - 1, math.ceil((high + reach) / Y_SCALE - 0.5))
         while row <= last do
             rows[row] = rows[row] or {}
             table.insert(rows[row], edge)
@@ -513,13 +516,14 @@ end
 -- Returns { left, top, right, bottom, distanceLeft, distanceRight } patches
 -- in grid cells. The texture spans distanceLeft..distanceRight across its
 -- width.
-local function BeginProfileBuild(self, locations, padding)
+local function BeginProfileBuild(self, locations, padding, grid)
     -- Nothing is computed here: the clusters, each cluster's hull and the
     -- grid rows are separate steps (StepProfileBuild), so a newly accepted
     -- quest never puts the whole build in one frame (accept-stutter trace on
     -- MuMu, 2026-12-08: about 380k Lua instructions in one tick).
     return {
         patches = {},
+        grid = grid or GRID,
         reach = -PROFILE_D_MIN + 0.01,
         locations = locations,
         padding = padding,
@@ -542,7 +546,7 @@ local function PrepareProfileBuild(build)
     if build.clusterIndex <= build.clusterTotal then
         table.insert(build.polygons, IsoPolygon(ExpandedHull(
             build.clusters[build.clusterIndex], build.padding or HULL_PADDING),
-            build.reach))
+            build.reach, build.grid))
         build.clusterIndex = build.clusterIndex + 1
         return false
     end
@@ -565,7 +569,7 @@ local function PrepareProfileBuild(build)
     end
     local reach = build.reach
     build.row = math.max(0, math.floor((minY - reach) / Y_SCALE - 0.5))
-    build.lastRow = math.min(GRID - 1, math.ceil((maxY + reach) / Y_SCALE - 0.5))
+    build.lastRow = math.min(build.grid - 1, math.ceil((maxY + reach) / Y_SCALE - 0.5))
     build.prepared = true
     return true
 end
@@ -627,7 +631,7 @@ local function StepProfileBuild(build, rowBudget)
         while rangeIndex <= table.getn(cellRanges) do
             local range = cellRanges[rangeIndex]
             local firstX = math.max(0, range[1])
-            local last = math.min(GRID - 1, range[2])
+            local last = math.min(build.grid - 1, range[2])
             local values = {}
             local count = 0
             local x = firstX
@@ -753,7 +757,7 @@ end
 -- view, "edge" when the window crosses it.
 local function CropState(entry, zoom)
     local bounds = entry.bounds
-    if not bounds or zoom.zoom <= 1 then
+    if not bounds or not zoom.cropped then
         return "whole"
     end
     if bounds[3] <= zoom.l or bounds[1] >= zoom.r
@@ -874,23 +878,24 @@ local function ProfileU(distance)
     return (0.5 + Clamp(amount, 0, 1) * (PROFILE_SIZE - 1)) / PROFILE_SIZE
 end
 
-local function BuildPatchRecords(mapContext, areaId, report, patches)
+local function BuildPatchRecords(mapContext, areaId, report, patches, grid)
     local records = {}
+    grid = grid or GRID
     local index = 1
     local total = table.getn(patches)
     while index <= total do
         local patch = patches[index]
         local left = math.max(0, patch[1])
         local top = math.max(0, patch[2])
-        local right = math.min(GRID, patch[3])
-        local bottom = math.min(GRID, patch[4])
+        local right = math.min(grid, patch[3])
+        local bottom = math.min(grid, patch[4])
         if right > left and bottom > top then
             local x1, y1 = mapContext:DatabaseToCurrentMap(
-                areaId, left * MAP_SIZE / GRID,
-                top * MAP_SIZE / GRID, report)
+                areaId, left * MAP_SIZE / grid,
+                top * MAP_SIZE / grid, report)
             local x2, y2 = mapContext:DatabaseToCurrentMap(
-                areaId, right * MAP_SIZE / GRID,
-                bottom * MAP_SIZE / GRID, report)
+                areaId, right * MAP_SIZE / grid,
+                bottom * MAP_SIZE / grid, report)
             if x1 and y1 and x2 and y2 and x2 > x1 and y2 > y1 then
                 table.insert(records, {
                     x1, y1, x2, y2, ProfileU(patch[5]), ProfileU(patch[6]),
@@ -954,7 +959,20 @@ function AreaContours:DrawQuest(quest, locations, areaId, report, mapContext,
     entry.hovered = self.hoverTest and self.hoverTest(quest) and true or false
     entry.pinned = pinned and true or false
     entry.flashShown = nil
-    local geometryChanged = entry.layoutKey ~= key
+    -- On unrealMap's seamless map the records also depend on the shown zone.
+    local scene = report and report.seamless
+    local box = scene and scene.boxes[areaId]
+    -- A zone drawn small takes a coarser grid: far fewer patches, and an edge as
+    -- thick on screen.
+    local grid = nil
+    if box and scene.coarse[areaId] > 1 then
+        grid = GRID / scene.coarse[areaId]
+        key = key .. "|grid" .. grid
+    end
+    local boxLeft, boxTop, boxWidth = box and box[1], box and box[2], box and box[3]
+    local geometryChanged = entry.layoutKey ~= key or entry.boxLeft ~= boxLeft
+        or entry.boxTop ~= boxTop or entry.boxWidth ~= boxWidth
+    entry.boxLeft, entry.boxTop, entry.boxWidth = boxLeft, boxTop, boxWidth
     local styleChanged = SelectStyle(entry)
     entry.frame.unrealQuestQuest = quest
     entry.frame.unrealQuestAreaContour = true
@@ -966,11 +984,12 @@ function AreaContours:DrawQuest(quest, locations, areaId, report, mapContext,
         local cached = self.patchCache[key]
         if cached then
             entry.pending = nil
-            entry.patches = BuildPatchRecords(mapContext, areaId, report, cached)
+            entry.patches = BuildPatchRecords(mapContext, areaId, report, cached,
+                grid)
         else
             entry.pending = {
                 key = key, locations = ordered, areaId = areaId,
-                report = report, mapContext = mapContext,
+                report = report, mapContext = mapContext, grid = grid,
             }
             self:QueueBuild(entry)
         end
@@ -987,7 +1006,7 @@ function AreaContours:DrawQuest(quest, locations, areaId, report, mapContext,
     return failures
 end
 
-local function StoreLayout(self, key, patches)
+local function StoreLayout(self, key, patches, grid)
     if self.patchCache[key] then
         return self.patchCache[key]
     end
@@ -996,20 +1015,20 @@ local function StoreLayout(self, key, patches)
         self.patchCacheCount = 0
     end
     self.patchCache[key] = patches
-    self.patchCacheCount = self.patchCacheCount + 1
+    self.patchCacheCount = self.patchCacheCount + (grid or GRID) / GRID
     return patches
 end
 
 -- One in-progress build is shared by the world map and minimap. Both may ask
 -- for the same newly accepted quest before either surface has cached it.
-function AreaContours:BeginLayoutBuild(key, ordered)
+function AreaContours:BeginLayoutBuild(key, ordered, grid)
     local cached = self.patchCache[key]
     if cached then
         return nil, cached
     end
     local build = self.layoutBuilds[key]
     if not build then
-        build = BeginProfileBuild(self, ordered, HULL_PADDING)
+        build = BeginProfileBuild(self, ordered, HULL_PADDING, grid)
         build.key = key
         self.layoutBuilds[key] = build
     end
@@ -1028,7 +1047,7 @@ function AreaContours:StepLayoutBuild(build, rowBudget)
         build, rowBudget or BUILD_ROWS_PER_TICK)
     if done then
         self.layoutBuilds[build.key] = nil
-        patches = StoreLayout(self, build.key, patches)
+        patches = StoreLayout(self, build.key, patches, build.grid)
         return true, patches
     end
     return false, nil
@@ -1040,7 +1059,8 @@ local function FinishPending(entry, patches)
         return 0
     end
     entry.patches = BuildPatchRecords(
-        pending.mapContext, pending.areaId, pending.report, patches)
+        pending.mapContext, pending.areaId, pending.report, patches,
+        pending.grid)
     entry.pending = nil
     return ApplyEntry(entry)
 end
@@ -1052,7 +1072,7 @@ function AreaContours:BuildPending(entry)
         return 0
     end
     return FinishPending(entry,
-        self:BuildLayout(pending.key, pending.locations))
+        self:BuildLayout(pending.key, pending.locations, pending.grid))
 end
 
 function AreaContours:StepPending(entry)
@@ -1065,13 +1085,14 @@ function AreaContours:StepPending(entry)
         local build = pending.build
         if not build then
             build, patches = self:BeginLayoutBuild(
-                pending.key, pending.locations)
+                pending.key, pending.locations, pending.grid)
             pending.build = build
         end
         if not patches then
             local done
+            -- A coarser row holds as many times fewer cells.
             done, patches = self:StepLayoutBuild(
-                build, BUILD_ROWS_PER_TICK)
+                build, BUILD_ROWS_PER_TICK * GRID / build.grid)
             if not done then
                 return false, 0
             end
@@ -1151,6 +1172,7 @@ function AreaContours:HideAll()
 end
 
 function AreaContours:Reapply(resized)
+    local pins = UQ:GetModule("WorldMapPins")
     local index = 1
     while index <= self.visibleCount do
         local entry = self.groups[index]
@@ -1158,6 +1180,10 @@ function AreaContours:Reapply(resized)
             ApplyShown(entry)
         elseif resized then
             ApplyEntry(entry)
+            -- A share per frame behind unrealMap's marker layer.
+            if pins and pins.sceneRunning then
+                pins:Breathe(table.getn(entry.patches or {}) / 3)
+            end
         else
             ApplyShown(entry)
         end
@@ -1264,13 +1290,13 @@ function AreaContours:LayoutPatches(quest, areaId, locations)
 end
 
 -- Computes (and caches) one layout's grid patches.
-function AreaContours:BuildLayout(key, ordered)
+function AreaContours:BuildLayout(key, ordered, grid)
     local patches = self.patchCache[key]
     if patches then
         return patches
     end
     local build
-    build, patches = self:BeginLayoutBuild(key, ordered)
+    build, patches = self:BeginLayoutBuild(key, ordered, grid)
     while not patches do
         local done
         done, patches = self:StepLayoutBuild(build, GRID)

@@ -931,7 +931,8 @@ local function BuildView(mode)
             index = index + 1
         end
         SetClickActions(view, ListClickAction(view, "closeGossip"))
-        if view.hasNextPage then view.rows = {} end
+        -- Their number still places the card (Client.FitQuestDialogueSideRows).
+        if view.hasNextPage then view.rowsToCome, view.rows = table.getn(view.rows), {} end
     elseif mode == "greeting" then
         view.speakerRole = UQ.L("DIALOGUE_ROLE_QUEST_GIVER")
         local body = ReadSourceText("greeting", Client.GetQuestDialogueGreetingText) or ""
@@ -957,7 +958,7 @@ local function BuildView(mode)
             index = index + 1
         end
         SetClickActions(view, ListClickAction(view, "closeQuest"))
-        if view.hasNextPage then view.rows = {} end
+        if view.hasNextPage then view.rowsToCome, view.rows = table.getn(view.rows), {} end
     else
         local liveTitle = Client.GetQuestGiverTitle() or ""
         local quest, database, language = QuestContext(liveTitle)
